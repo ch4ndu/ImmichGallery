@@ -10,7 +10,6 @@ import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -72,11 +71,8 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
 import coil3.compose.LocalPlatformContext
-import coil3.compose.rememberAsyncImagePainter
 import coil3.request.ImageRequest
 import coil3.request.crossfade
-import coil3.size.Precision
-import coil3.size.Size
 import com.github.panpf.zoomimage.CoilZoomAsyncImage
 import com.github.panpf.zoomimage.rememberCoilZoomState
 import com.udnahc.immichgallery.LocalAppActive
@@ -153,7 +149,6 @@ private val log = logging("AssetPageContent")
 private const val THUMBNAIL_HIDE_DELAY_MS = 500L
 private const val IMAGE_CROSSFADE_MS = 200
 private const val PHOTO_LAYER_HANDOFF_FADE_MS = 100
-private const val THUMBNAIL_DECODE_SIZE = 256
 
 internal data class StillImageLoadState(
     val url: String,
@@ -245,7 +240,7 @@ internal fun AssetPage(
     // genuine open/dismiss animations (LocalPhotoBoundsTween = true). Pager
     // swipes re-fire a zero-duration sharedElement transition that would
     // otherwise flip isTransitionActive for one frame — causing the layer
-    // switch to briefly render the blurry 256 px thumbnail instead of the
+    // switch to briefly render the transition thumbnail instead of the
     // sharp full image. Gating here keeps the full image mounted across
     // mid-overlay sharedElement no-ops.
     val useTween = LocalPhotoBoundsTween.current
@@ -404,7 +399,7 @@ private fun StillAssetPage(
                 )
                 ImageContent(
                     url = asset.originalUrl,
-                    thumbnailCacheKey = asset.thumbnailCacheKey,
+                    thumbnailSource = asset.thumbnailSource(),
                     loadState = imageLoadState,
                     onLoadStateChanged = { update ->
                         imageLoadState = update(imageLoadState)
@@ -432,7 +427,7 @@ private fun StillAssetPage(
         ) {
             ImageContent(
                 url = asset.originalUrl,
-                thumbnailCacheKey = asset.thumbnailCacheKey,
+                thumbnailSource = asset.thumbnailSource(),
                 loadState = imageLoadState,
                 onLoadStateChanged = { update ->
                     imageLoadState = update(imageLoadState)
@@ -538,10 +533,14 @@ internal fun SlideshowAssetPage(
             }
         } else if (stillRequest != null) {
             key(stillRequest) {
+                val presentation = LocalThumbnailPresentation.current
+                val placeholderKey = remember(presentation, asset) {
+                    presentation?.presented(asset.thumbnailSource())?.key?.key ?: asset.thumbnailCacheKey
+                }
                 KenBurnsImage(url = imageUrl,
                     progress = { if (request != null) progress() else outgoing?.progress ?: 0f },
                     motionEnabled = slideshowConfig?.motion == SlideshowMotion.PAN_AND_ZOOM,
-                    thumbnailCacheKey = asset.thumbnailCacheKey,
+                    thumbnailCacheKey = placeholderKey,
                     onReady = { request?.let { onEvent(it, SlideshowMediaEvent.ImageReady) } },
                     onError = { request?.let { onEvent(it, SlideshowMediaEvent.Failed) } })
             }
@@ -747,7 +746,8 @@ private fun SharedPhotoThumbnailLayer(
     }
     ThumbnailImageLayer(
         asset = asset,
-        modifier = sharedModifier.alpha(if (coverThumbnail) 0f else 1f)
+        modifier = sharedModifier.alpha(if (coverThumbnail) 0f else 1f),
+        drawImage = !coverThumbnail
     )
 }
 
@@ -755,29 +755,25 @@ private fun SharedPhotoThumbnailLayer(
 private fun ThumbnailImageLayer(
     asset: Asset,
     modifier: Modifier,
+    drawImage: Boolean
 ) {
-    Box(modifier = modifier) {
-        if (LocalAppActive.current) {
-            val thumbnailContext = LocalPlatformContext.current
-            val thumbnailRequest =
-                remember(thumbnailContext, asset.thumbnailUrl, asset.thumbnailCacheKey) {
-                    ImageRequest.Builder(thumbnailContext)
-                        .data(asset.thumbnailUrl)
-                        .size(Size(THUMBNAIL_DECODE_SIZE, THUMBNAIL_DECODE_SIZE))
-                        .precision(Precision.EXACT)
-                        .memoryCacheKey(asset.thumbnailCacheKey)
-                        .diskCacheKey(asset.thumbnailCacheKey)
-                        .build()
-                }
-            val painter = rememberAsyncImagePainter(model = thumbnailRequest)
-            Image(
-                painter = painter,
-                contentDescription = asset.fileName,
-                contentScale = ContentScale.Fit,
-                modifier = Modifier.fillMaxSize()
-            )
-        } else {
-            Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surfaceVariant))
+    Box(modifier = modifier.fillMaxSize()) {
+        if (drawImage && LocalAppActive.current) {
+            val source = asset.thumbnailSource()
+            val displayed = LocalThumbnailPresentation.current?.presented(source)
+            if (displayed != null) {
+                ThumbnailBitmap(displayed.image, asset.fileName, ContentScale.Fit, Modifier.matchParentSize())
+            } else {
+                AdaptiveThumbnail(
+                    source = source,
+                    contentDescription = asset.fileName,
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier.matchParentSize(),
+                    viewerFallback = true
+                )
+            }
+        } else if (drawImage) {
+            Box(Modifier.matchParentSize().background(MaterialTheme.colorScheme.surfaceVariant))
         }
     }
 }
@@ -1005,7 +1001,7 @@ internal fun DetailBottomHandle(
 @Composable
 private fun ImageContent(
     url: String,
-    thumbnailCacheKey: String,
+    thumbnailSource: ThumbnailSource,
     loadState: StillImageLoadState,
     onLoadStateChanged: ((StillImageLoadState) -> StillImageLoadState) -> Unit,
     onTap: () -> Unit,
@@ -1015,15 +1011,18 @@ private fun ImageContent(
     val requestIdentity = loadState.requestIdentity
     log.d { "ImageContent: loading <redacted>" }
 
-    // Use the cached thumbnail as a placeholder so a slow network doesn't
-    // leave a blank frame between the end of the shared-element transition
-    // and the full-resolution image arriving. The short crossfade smooths
-    // the thumbnail→original handoff.
     val context = LocalPlatformContext.current
-    val imageRequest = remember(context, url, thumbnailCacheKey, loadState.retryNonce) {
+    val environment = thumbnailEnvironment()
+    val loader = environment.loader
+    val presentation = LocalThumbnailPresentation.current
+    val sizes = rememberUpdatedState(environment.sizes)
+    val imageRequest = remember(context, url, thumbnailSource, presentation, loader, loadState.retryNonce) {
         ImageRequest.Builder(context)
             .data(url)
-            .placeholderMemoryCacheKey(thumbnailCacheKey)
+            .placeholder {
+                presentation?.presented(thumbnailSource)?.image
+                    ?: thumbnailSource.viewerFallback(sizes.value)?.cachedIn(loader)?.image
+            }
             .memoryCacheKeyExtra("detailRetryNonce", loadState.retryNonce.toString())
             .crossfade(IMAGE_CROSSFADE_MS)
             .build()
@@ -1034,8 +1033,9 @@ private fun ImageContent(
             message = stringResource(Res.string.detail_failed_image),
             onRetry = { onLoadStateChanged { current -> current.retry(url) } }
         )
-    } else if (LocalAppActive.current) {
+    } else if (LocalAppActive.current && loader != null) {
         CoilZoomAsyncImage(
+            imageLoader = loader,
             model = imageRequest,
             contentDescription = null,
             modifier = modifier.fillMaxSize(),

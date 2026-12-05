@@ -22,6 +22,7 @@ Album/Person detail is documented separately in
 - `AlbumListScreen` is a fixed three-column collection grid. Cards show the
   authenticated cover thumbnail, name, and server asset count; selecting a card
   navigates to `AlbumDetailRoute`.
+- Album covers and picker images decode for their measured size. Asset covers can use a larger preview. People portraits and face pickers use their dedicated face endpoint.
 - Album list cards do not expose photo-row or Mosaic controls.
 
 ## People List

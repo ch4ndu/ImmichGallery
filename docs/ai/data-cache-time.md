@@ -110,6 +110,8 @@ For Timeline cold sync, warm launch, manual refresh, and no-op bucket refresh de
 
 ## Immich API
 
+- The optional authenticated `GET /api/config` supplies thumbnail and preview short-side sizes. Missing or invalid fields fall back independently to 250 and 1440 pixels. Image disk keys distinguish rendition and estimated or reported size; decoded memory keys also include pixel dimensions and scale.
+
 - Auth uses the configured API key as an explicitly attached `x-api-key`
   header. Capture URL and key atomically for each normal request. Candidate
   server ping is anonymous; candidate validation attaches only the entered key

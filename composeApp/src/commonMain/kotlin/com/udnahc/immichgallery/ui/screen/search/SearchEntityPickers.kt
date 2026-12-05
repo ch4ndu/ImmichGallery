@@ -1,6 +1,5 @@
 package com.udnahc.immichgallery.ui.screen.search
 
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -35,10 +34,6 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.semantics
-import coil3.compose.LocalPlatformContext
-import coil3.compose.rememberAsyncImagePainter
-import coil3.request.ImageRequest
-import coil3.size.Precision
 import com.udnahc.immichgallery.LocalAppActive
 import com.udnahc.immichgallery.domain.model.Album
 import com.udnahc.immichgallery.domain.model.Person
@@ -46,6 +41,8 @@ import com.udnahc.immichgallery.domain.model.SearchLoadState
 import com.udnahc.immichgallery.domain.model.SearchTag
 import com.udnahc.immichgallery.domain.model.TagConstraint
 import com.udnahc.immichgallery.domain.model.valueOrNull
+import com.udnahc.immichgallery.ui.component.AdaptiveThumbnail
+import com.udnahc.immichgallery.ui.component.ThumbnailSource
 import com.udnahc.immichgallery.ui.theme.Dimens
 import immichgallery.composeapp.generated.resources.Res
 import immichgallery.composeapp.generated.resources.clear_search
@@ -68,7 +65,6 @@ import kotlinx.coroutines.withContext
 import org.jetbrains.compose.resources.painterResource
 import org.jetbrains.compose.resources.stringResource
 
-private const val SEARCH_THUMBNAIL_DECODE_SIZE = 256
 
 internal fun projectPeopleOptions(
     options: List<Person>,
@@ -431,15 +427,8 @@ private fun AuthenticatedPickerImage(
         .size(Dimens.searchPickerThumbnailSize)
         .clip(if (circular) CircleShape else MaterialTheme.shapes.small)
     if (LocalAppActive.current && !url.isNullOrBlank()) {
-        val painter = rememberAsyncImagePainter(
-            ImageRequest.Builder(LocalPlatformContext.current)
-                .data(url)
-                .precision(Precision.EXACT)
-                .size(SEARCH_THUMBNAIL_DECODE_SIZE, SEARCH_THUMBNAIL_DECODE_SIZE)
-                .build()
-        )
-        Image(
-            painter = painter,
+        AdaptiveThumbnail(
+            source = ThumbnailSource(url),
             contentDescription = null,
             contentScale = ContentScale.Crop,
             modifier = modifier

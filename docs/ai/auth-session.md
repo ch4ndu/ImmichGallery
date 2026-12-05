@@ -17,6 +17,7 @@ server-status monitoring, logout, or server-scoped cleanup.
 - `SessionStateRepository` owns the application-wide session generation,
   long-lived owner epoch, operation admission, commit validation, and exclusive
   mutation boundary.
+- Thumbnail sizes are read when the current or restored gallery route has an authenticated session. An active logout suspends admission, and a restored Login route clears it. Sizes are retained across gallery destinations. Logout suspends thumbnail loads. When logout fails for the same owner, readmission reuses a completed lookup or restarts an interrupted lookup against the active loader.
 - `CoilImageCacheController` owns the installed singleton image loader and
   rotates it when server-scoped state is cleared.
 - ViewModels call auth UseCases and Actions. They do not access repositories or

@@ -120,8 +120,7 @@ video playback, or desktop viewer shortcuts.
 
 ## Still Images
 
-- Grid/detail thumbnails use a bounded 256 x 256 exact Coil request with stable
-  memory/disk cache keys.
+- The grid captures the displayed image when tapped. The host retains that image for the transition and resolves the returning grid image after paging or resize. The filmstrip uses adaptive requests independently. A missing return bitmap falls back to a bounded thumbnail and does not delay dismissal.
 - Still pages request the edited original URL and use the matching thumbnail as
   the transition/loading source.
 - Still-image load state is scoped to the original URL and retained by the

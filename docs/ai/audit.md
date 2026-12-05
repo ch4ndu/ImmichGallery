@@ -45,7 +45,7 @@ For standard row packing or justified row audits, also load `docs/ai/row-packing
 - Lazy layouts use stable keys.
 - No business logic should happen in composables.
 - Shared patterns are reused or extracted instead of duplicated.
-- Thumbnail cells use `rememberAsyncImagePainter` with bounded request size and `Precision.EXACT`.
+- Check thumbnail rendition choice, bounded decoding, and resize behavior against the shared rules in [Photo And Media UI](ui.md#photo-and-media-ui).
 - Shared element transitions preserve the `lastSelectedAssetId` style exit-content pattern.
 
 ## Compose Recomposition And Performance Checks

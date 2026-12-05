@@ -1,6 +1,5 @@
 package com.udnahc.immichgallery.ui.component
 
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -44,11 +43,6 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.tooling.preview.Preview
-import coil3.compose.LocalPlatformContext
-import coil3.compose.rememberAsyncImagePainter
-import coil3.request.ImageRequest
-import coil3.size.Precision
-import coil3.size.Size
 import com.udnahc.immichgallery.domain.model.AssetDetail
 import com.udnahc.immichgallery.domain.model.AssetDetailPerson
 import com.udnahc.immichgallery.ui.theme.Dimens
@@ -87,7 +81,6 @@ import org.jetbrains.compose.resources.stringResource
 
 private const val BYTES_PER_KB = 1_024.0
 private const val BYTES_PER_MB = 1_048_576.0
-private const val THUMBNAIL_DECODE_SIZE = 256
 
 /** [captureDateTime] is the current source Asset.createdAt used by Timeline grouping. */
 @OptIn(ExperimentalMaterial3Api::class)
@@ -398,15 +391,8 @@ private fun PeopleRow(
                     .width(Dimens.personAvatarSize)
                     .clickable(onClick = onClick)
             ) {
-                val painter = rememberAsyncImagePainter(
-                    model = ImageRequest.Builder(LocalPlatformContext.current)
-                        .data(person.thumbnailUrl)
-                        .precision(Precision.EXACT)
-                        .size(Size(THUMBNAIL_DECODE_SIZE, THUMBNAIL_DECODE_SIZE))
-                        .build()
-                )
-                Image(
-                    painter = painter,
+                AdaptiveThumbnail(
+                    source = ThumbnailSource(person.thumbnailUrl),
                     contentDescription = person.name,
                     contentScale = ContentScale.Crop,
                     modifier = Modifier

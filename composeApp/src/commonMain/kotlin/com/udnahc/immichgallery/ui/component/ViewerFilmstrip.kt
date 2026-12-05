@@ -1,6 +1,5 @@
 package com.udnahc.immichgallery.ui.component
 
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -39,11 +38,6 @@ import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
-import coil3.compose.LocalPlatformContext
-import coil3.compose.rememberAsyncImagePainter
-import coil3.request.ImageRequest
-import coil3.size.Precision
-import coil3.size.Size
 import com.udnahc.immichgallery.LocalAppActive
 import com.udnahc.immichgallery.domain.model.Asset
 import com.udnahc.immichgallery.domain.model.AssetType
@@ -58,7 +52,6 @@ import immichgallery.composeapp.generated.resources.viewer_filmstrip_unloaded
 import org.jetbrains.compose.resources.painterResource
 import org.jetbrains.compose.resources.stringResource
 
-private const val FILMSTRIP_THUMBNAIL_DECODE_SIZE = 256
 private const val FILMSTRIP_BACKGROUND_ALPHA = 0.45f
 
 /**
@@ -220,18 +213,8 @@ private fun ViewerFilmstripThumbnail(
                 modifier = Modifier.clearAndSetSemantics { }
             )
         } else {
-            val context = LocalPlatformContext.current
-            val request = remember(context, asset.thumbnailUrl, asset.thumbnailCacheKey) {
-                ImageRequest.Builder(context)
-                    .data(asset.thumbnailUrl)
-                    .size(Size(FILMSTRIP_THUMBNAIL_DECODE_SIZE, FILMSTRIP_THUMBNAIL_DECODE_SIZE))
-                    .precision(Precision.EXACT)
-                    .memoryCacheKey(asset.thumbnailCacheKey)
-                    .diskCacheKey(asset.thumbnailCacheKey)
-                    .build()
-            }
-            Image(
-                painter = rememberAsyncImagePainter(model = request),
+            AdaptiveThumbnail(
+                source = asset.thumbnailSource(),
                 contentDescription = null,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize()

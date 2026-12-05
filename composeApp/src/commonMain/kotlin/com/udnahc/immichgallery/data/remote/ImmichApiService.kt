@@ -20,6 +20,7 @@ import com.udnahc.immichgallery.data.repository.ServerConfigRepository
 import com.udnahc.immichgallery.domain.model.SearchCriteria
 import com.udnahc.immichgallery.domain.model.SearchSuggestionRequest
 import com.udnahc.immichgallery.domain.model.SearchSuggestionType
+import com.udnahc.immichgallery.domain.model.ThumbnailSizes
 import io.ktor.client.HttpClient
 import io.ktor.client.call.body
 import io.ktor.client.request.get
@@ -32,6 +33,9 @@ import io.ktor.http.contentType
 import io.ktor.serialization.JsonConvertException
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerializationException
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.intOrNull
 import kotlinx.datetime.LocalDate
 
 class ImmichApiService(
@@ -217,6 +221,22 @@ class ImmichApiService(
             contentType(ContentType.Application.Json)
             setBody(AdvancedSearchRequestBuilder.buildMetadata(criteria, page, size))
         }.body()
+    }
+
+    internal suspend fun getThumbnailSizes(): ThumbnailSizes {
+        val session = requestSession()
+        val config = httpClient.get("${session.baseUrl}/api/config") {
+            header("x-api-key", session.apiKey)
+        }.body<JsonObject>()
+        val image = config["image"] as? JsonObject
+        fun reportedSize(rendition: String): Int? {
+            val value = (image?.get(rendition) as? JsonObject)?.get("size") as? JsonPrimitive
+            return value?.takeUnless { it.isString }?.intOrNull?.takeIf { it > 0 }
+        }
+        return ThumbnailSizes(
+            reportedThumbnail = reportedSize("thumbnail"),
+            reportedPreview = reportedSize("preview")
+        )
     }
 
     suspend fun getSearchServerFeatures(): SearchServerFeaturesResponse {

@@ -15,6 +15,7 @@ import com.udnahc.immichgallery.data.repository.SearchRepository
 import com.udnahc.immichgallery.data.repository.ServerConfigRepository
 import com.udnahc.immichgallery.data.repository.ServerStatusRepository
 import com.udnahc.immichgallery.data.repository.SessionStateRepository
+import com.udnahc.immichgallery.data.repository.ThumbnailSizesRepository
 import com.udnahc.immichgallery.data.repository.TimelineMosaicCacheRepository
 import com.udnahc.immichgallery.data.repository.TimelineRepository
 import com.udnahc.immichgallery.domain.action.auth.ClearServerConfigAction
@@ -52,6 +53,7 @@ import com.udnahc.immichgallery.domain.usecase.auth.GetCurrentUserUseCase
 import com.udnahc.immichgallery.domain.usecase.auth.GetLoginStatusUseCase
 import com.udnahc.immichgallery.domain.usecase.auth.GetServerUrlUseCase
 import com.udnahc.immichgallery.domain.usecase.auth.GetServerStatusUseCase
+import com.udnahc.immichgallery.domain.usecase.auth.GetThumbnailSizesUseCase
 import com.udnahc.immichgallery.domain.usecase.auth.ValidateServerUseCase
 import com.udnahc.immichgallery.domain.usecase.detail.GetDetailMosaicArtifactsUseCase
 import com.udnahc.immichgallery.domain.usecase.detail.GetDetailMosaicCacheUseCase
@@ -76,6 +78,7 @@ import com.udnahc.immichgallery.domain.usecase.timeline.GetTimelineMosaicSkeleto
 import com.udnahc.immichgallery.ui.navigation.MainScreenViewModel
 import com.udnahc.immichgallery.ui.component.ViewerPreferencesViewModel
 import com.udnahc.immichgallery.ui.navigation.AppStartupViewModel
+import com.udnahc.immichgallery.ui.navigation.ThumbnailSizesViewModel
 import com.udnahc.immichgallery.ui.screen.album.AlbumDetailViewModel
 import com.udnahc.immichgallery.ui.screen.album.AlbumListViewModel
 import com.udnahc.immichgallery.ui.screen.favorites.FavoritesViewModel
@@ -120,6 +123,8 @@ val sharedModule = module {
 
     // Repositories
     single { AuthRepository(get()) }
+    single { ThumbnailSizesRepository(get()) }
+    factory { GetThumbnailSizesUseCase(get(), get()) }
     single { AssetEditsEnricher(get(), get(), get()) }
     single { TimelineRepository(get<AppDatabase>(), get(), get(), get(), get(), get(), get(), get()) }
     single { TimelineMosaicCacheRepository(get(), get(), get(), get()) }
@@ -245,6 +250,7 @@ val sharedModule = module {
     viewModel { ViewerPreferencesViewModel(get(), get()) }
     viewModel { LoginViewModel(get(), get(), get(), get(), get(), get()) }
     viewModel { AppStartupViewModel(get(), get(), get()) }
+    viewModel { ThumbnailSizesViewModel(get()) }
     viewModel { MainScreenViewModel(get(), get(), get(), get(), get(), get(), get(), get()) }
     viewModel {
         TimelineViewModel(

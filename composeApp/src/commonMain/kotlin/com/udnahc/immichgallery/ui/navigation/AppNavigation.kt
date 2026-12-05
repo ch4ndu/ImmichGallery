@@ -6,7 +6,9 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
@@ -18,12 +20,18 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.toRoute
 import androidx.navigation.NavDestination.Companion.hasRoute
+import coil3.SingletonImageLoader
+import coil3.compose.LocalPlatformContext
+import com.udnahc.immichgallery.domain.usecase.auth.GetLoginStatusUseCase
+import com.udnahc.immichgallery.ui.component.LocalThumbnailEnvironment
+import com.udnahc.immichgallery.ui.component.ThumbnailEnvironment
 import com.udnahc.immichgallery.ui.screen.album.AlbumDetailScreen
 import com.udnahc.immichgallery.ui.screen.favorites.FavoritesScreen
 import com.udnahc.immichgallery.ui.screen.login.LoginScreen
 import com.udnahc.immichgallery.ui.screen.memories.MemoriesScreen
 import com.udnahc.immichgallery.ui.screen.people.PersonDetailScreen
 import kotlinx.datetime.LocalDate
+import org.koin.compose.koinInject
 import org.koin.compose.viewmodel.koinViewModel
 import org.lighthousegames.logging.logging
 
@@ -33,15 +41,20 @@ private val log = logging("AppNavigation")
 fun AppNavigation() {
     val viewModel: AppStartupViewModel = koinViewModel()
     val state by viewModel.state.collectAsState()
+    val thumbnailSizes: ThumbnailSizesViewModel = koinViewModel()
 
     when (state.destination) {
         AppStartupDestination.Loading -> AppNavigationLoading()
         AppStartupDestination.Login -> AppNavigationHost(
             startDestination = LoginRoute,
+            thumbnailSizes = thumbnailSizes,
             showLocalNetworkPermissionMessage = state.showLocalNetworkPermissionMessage
         )
 
-        AppStartupDestination.Main -> AppNavigationHost(startDestination = MainRoute)
+        AppStartupDestination.Main -> AppNavigationHost(
+            startDestination = MainRoute,
+            thumbnailSizes = thumbnailSizes
+        )
     }
 }
 
@@ -58,11 +71,13 @@ private fun AppNavigationLoading() {
 @Composable
 private fun AppNavigationHost(
     startDestination: Any,
+    thumbnailSizes: ThumbnailSizesViewModel,
     showLocalNetworkPermissionMessage: Boolean = false
 ) {
     val navController = rememberNavController()
     val rootEntry by navController.currentBackStackEntryAsState()
-    val isMainRoot = rootEntry?.destination?.hasRoute(MainRoute::class) == true
+    val destination = rootEntry?.destination
+    val isMainRoot = destination?.hasRoute(MainRoute::class) == true
     val dateRequests = remember { ViewerTimelineDateRequests(initiallyActive = startDestination == MainRoute) }
     val requestEpoch = dateRequests.sessionEpoch
     val showInTimeline: (LocalDate) -> Unit = remember(dateRequests, navController, requestEpoch) {
@@ -75,91 +90,136 @@ private fun AppNavigationHost(
     }
     log.d { "AppNavigation: startDestination=<redacted>" }
 
-    NavHost(
-        navController = navController,
-        startDestination = startDestination,
-        enterTransition = { fadeIn() },
-        exitTransition = { fadeOut() },
-        popEnterTransition = { fadeIn() },
-        popExitTransition = { fadeOut() }
-    ) {
-        composable<LoginRoute> {
-            LoginScreen(
-                showLocalNetworkPermissionMessage = showLocalNetworkPermissionMessage,
-                onLoginSuccess = {
-                    dateRequests.beginSession()
-                    navController.navigate(MainRoute) {
-                        popUpTo<LoginRoute> { inclusive = true }
+    val isLogin = destination?.hasRoute(LoginRoute::class) == true
+    val isAuthenticatedRoute = isMainRoot ||
+        destination?.hasRoute(AlbumDetailRoute::class) == true ||
+        destination?.hasRoute(PersonDetailRoute::class) == true ||
+        destination?.hasRoute(FavoritesRoute::class) == true ||
+        destination?.hasRoute(MemoriesRoute::class) == true
+    val mainEntry = remember(rootEntry) {
+        if (!isAuthenticatedRoute) null else try {
+            navController.getBackStackEntry<MainRoute>()
+        } catch (_: IllegalArgumentException) {
+            // A restored detail can be current before Main is in the back stack.
+            null
+        }
+    }
+    val mainViewModel = if (mainEntry != null) {
+        koinViewModel<MainScreenViewModel>(viewModelStoreOwner = mainEntry)
+    } else null
+    val mainState = mainViewModel?.screenState?.collectAsState()?.value
+    val isLoggedIn: GetLoginStatusUseCase = koinInject()
+    val canAdmit = isAuthenticatedRoute && mainState?.acceptsNavigation != false && isLoggedIn() &&
+        (!showLocalNetworkPermissionMessage || thumbnailSizes.loginConfirmed)
+
+    val session by thumbnailSizes.session.collectAsState()
+    LaunchedEffect(rootEntry, canAdmit, session == null, thumbnailSizes) {
+        if (rootEntry == null || navController.currentBackStackEntry != rootEntry) return@LaunchedEffect
+        when {
+            isLogin -> thumbnailSizes.endSession()
+            // Check the live value as logout starts before its next collected UI frame.
+            canAdmit && mainViewModel?.screenState?.value?.acceptsNavigation != false ->
+                thumbnailSizes.admit()
+            else -> thumbnailSizes.suspendAdmission()
+        }
+    }
+
+    val context = LocalPlatformContext.current
+    val environment = session?.takeIf { canAdmit }?.let {
+        ThumbnailEnvironment(it.ownerEpoch, SingletonImageLoader.get(context), it.sizes)
+    } ?: ThumbnailEnvironment(ownerEpoch = null, loader = null)
+    CompositionLocalProvider(LocalThumbnailEnvironment provides environment) {
+        NavHost(
+            navController = navController,
+            startDestination = startDestination,
+            enterTransition = { fadeIn() },
+            exitTransition = { fadeOut() },
+            popEnterTransition = { fadeIn() },
+            popExitTransition = { fadeOut() }
+        ) {
+            composable<LoginRoute> {
+                LoginScreen(
+                    showLocalNetworkPermissionMessage = showLocalNetworkPermissionMessage,
+                    onLoginSuccess = {
+                        thumbnailSizes.confirmLogin()
+                        dateRequests.beginSession()
+                        navController.navigate(MainRoute) {
+                            popUpTo<LoginRoute> { inclusive = true }
+                        }
                     }
-                }
-            )
-        }
-        composable<MainRoute> {
-            MainScreen(
-                onAlbumClick = { albumId ->
-                    navController.navigate(AlbumDetailRoute(albumId))
-                },
-                onPersonClick = { personId, personName ->
-                    navController.navigate(PersonDetailRoute(personId, personName))
-                },
-                onFavoritesClick = { navController.navigate(FavoritesRoute) },
-                onMemoriesClick = { navController.navigate(MemoriesRoute) },
-                viewerDateRequest = dateRequests.pending.takeIf { isMainRoot },
-                onViewerDateRequestHandled = dateRequests::acknowledge,
-                isViewerDateRequestCurrent = dateRequests::isCurrent,
-                onShowInTimeline = showInTimeline,
-                onLogoutStarted = dateRequests::endSession,
-                onLogoutFailed = dateRequests::beginSession,
-                onLogout = {
-                    dateRequests.endSession()
-                    navController.navigate(LoginRoute) {
-                        popUpTo<MainRoute> { inclusive = true }
+                )
+            }
+            composable<MainRoute> {
+                MainScreen(
+                    onAlbumClick = { albumId ->
+                        navController.navigate(AlbumDetailRoute(albumId))
+                    },
+                    onPersonClick = { personId, personName ->
+                        navController.navigate(PersonDetailRoute(personId, personName))
+                    },
+                    onFavoritesClick = { navController.navigate(FavoritesRoute) },
+                    onMemoriesClick = { navController.navigate(MemoriesRoute) },
+                    viewerDateRequest = dateRequests.pending.takeIf { isMainRoot },
+                    onViewerDateRequestHandled = dateRequests::acknowledge,
+                    isViewerDateRequestCurrent = dateRequests::isCurrent,
+                    onShowInTimeline = showInTimeline,
+                    onLogoutStarted = {
+                        thumbnailSizes.suspendAdmission()
+                        dateRequests.endSession()
+                    },
+                    onLogoutFailed = dateRequests::beginSession,
+                    onLogout = {
+                        thumbnailSizes.endSession()
+                        dateRequests.endSession()
+                        navController.navigate(LoginRoute) {
+                            popUpTo<MainRoute> { inclusive = true }
+                        }
                     }
-                }
-            )
-        }
-        composable<AlbumDetailRoute> { backStackEntry ->
-            val route = backStackEntry.toRoute<AlbumDetailRoute>()
-            AlbumDetailScreen(
-                albumId = route.albumId,
-                onShowInTimeline = showInTimeline,
-                onBack = { navController.popBackStack() },
-                onPersonClick = { personId, personName ->
-                    navController.navigate(PersonDetailRoute(personId, personName))
-                },
-            )
-        }
-        composable<PersonDetailRoute> { backStackEntry ->
-            val route = backStackEntry.toRoute<PersonDetailRoute>()
-            PersonDetailScreen(
-                personId = route.personId,
-                personName = route.personName,
-                onShowInTimeline = showInTimeline,
-                onBack = { navController.popBackStack() },
-                onPersonClick = { personId, personName ->
-                    if (shouldNavigateToPersonDetail(route.personId, personId)) {
+                )
+            }
+            composable<AlbumDetailRoute> { backStackEntry ->
+                val route = backStackEntry.toRoute<AlbumDetailRoute>()
+                AlbumDetailScreen(
+                    albumId = route.albumId,
+                    onShowInTimeline = showInTimeline,
+                    onBack = { navController.popBackStack() },
+                    onPersonClick = { personId, personName ->
+                        navController.navigate(PersonDetailRoute(personId, personName))
+                    },
+                )
+            }
+            composable<PersonDetailRoute> { backStackEntry ->
+                val route = backStackEntry.toRoute<PersonDetailRoute>()
+                PersonDetailScreen(
+                    personId = route.personId,
+                    personName = route.personName,
+                    onShowInTimeline = showInTimeline,
+                    onBack = { navController.popBackStack() },
+                    onPersonClick = { personId, personName ->
+                        if (shouldNavigateToPersonDetail(route.personId, personId)) {
+                            navController.navigate(PersonDetailRoute(personId, personName))
+                        }
+                    },
+                )
+            }
+            composable<FavoritesRoute> {
+                FavoritesScreen(
+                    onShowInTimeline = showInTimeline,
+                    onBack = { navController.popBackStack() },
+                    onPersonClick = { personId, personName ->
                         navController.navigate(PersonDetailRoute(personId, personName))
                     }
-                },
-            )
-        }
-        composable<FavoritesRoute> {
-            FavoritesScreen(
-                onShowInTimeline = showInTimeline,
-                onBack = { navController.popBackStack() },
-                onPersonClick = { personId, personName ->
-                    navController.navigate(PersonDetailRoute(personId, personName))
-                }
-            )
-        }
-        composable<MemoriesRoute> {
-            MemoriesScreen(
-                onShowInTimeline = showInTimeline,
-                onBack = { navController.popBackStack() },
-                onPersonClick = { personId, personName ->
-                    navController.navigate(PersonDetailRoute(personId, personName))
-                }
-            )
+                )
+            }
+            composable<MemoriesRoute> {
+                MemoriesScreen(
+                    onShowInTimeline = showInTimeline,
+                    onBack = { navController.popBackStack() },
+                    onPersonClick = { personId, personName ->
+                        navController.navigate(PersonDetailRoute(personId, personName))
+                    }
+                )
+            }
         }
     }
 }

@@ -1,6 +1,5 @@
 package com.udnahc.immichgallery.ui.screen.album
 
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -32,19 +31,16 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.tooling.preview.Preview
-import coil3.compose.LocalPlatformContext
-import coil3.compose.rememberAsyncImagePainter
-import coil3.request.ImageRequest
-import coil3.size.Precision
-import coil3.size.Size
 import com.udnahc.immichgallery.LocalAppActive
 import com.udnahc.immichgallery.domain.model.Album
 import com.udnahc.immichgallery.domain.model.DEFAULT_GRID_COLUMN_COUNT
+import com.udnahc.immichgallery.ui.component.AdaptiveThumbnail
 import com.udnahc.immichgallery.ui.component.ErrorBanner
 import com.udnahc.immichgallery.ui.component.LoadingErrorContent
 import com.udnahc.immichgallery.ui.component.ScrollbarOverlay
 import com.udnahc.immichgallery.ui.model.asText
 import com.udnahc.immichgallery.ui.model.asTextOrNull
+import com.udnahc.immichgallery.ui.component.ThumbnailSource
 import com.udnahc.immichgallery.ui.theme.Dimens
 import immichgallery.composeapp.generated.resources.Res
 import immichgallery.composeapp.generated.resources.items_count
@@ -52,7 +48,6 @@ import immichgallery.composeapp.generated.resources.loading_albums
 import org.jetbrains.compose.resources.stringResource
 import org.koin.compose.viewmodel.koinViewModel
 
-private const val THUMBNAIL_DECODE_SIZE = 256
 
 @Composable
 fun AlbumListScreen(
@@ -146,15 +141,8 @@ private fun AlbumCard(
     ) {
         Column {
             if (LocalAppActive.current) {
-                val painter = rememberAsyncImagePainter(
-                    model = ImageRequest.Builder(LocalPlatformContext.current)
-                        .data(album.thumbnailUrl)
-                        .precision(Precision.EXACT)
-                        .size(Size(THUMBNAIL_DECODE_SIZE, THUMBNAIL_DECODE_SIZE))
-                        .build()
-                )
-                Image(
-                    painter = painter,
+                AdaptiveThumbnail(
+                    source = ThumbnailSource(album.thumbnailUrl.orEmpty()),
                     contentDescription = album.name,
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.fillMaxWidth().aspectRatio(1f)

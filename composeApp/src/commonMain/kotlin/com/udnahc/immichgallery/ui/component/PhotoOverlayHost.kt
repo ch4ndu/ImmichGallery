@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -157,6 +158,14 @@ fun PhotoOverlayHost(
     ) -> Unit,
     chrome: @Composable BoxScope.(showOverlay: Boolean) -> Unit = {}
 ) {
+    val environment = thumbnailEnvironment()
+    val presentation = remember(environment.ownerEpoch, environment.loader) {
+        ThumbnailPresentation(environment.loader)
+    }
+    DisposableEffect(presentation) {
+        onDispose { presentation.endTransition() }
+    }
+    val latestPresentation = rememberUpdatedState(presentation)
     var selectedAssetId by rememberSaveable { mutableStateOf<String?>(null) }
     var lastSelectedAssetId by rememberSaveable { mutableStateOf<String?>(null) }
 
@@ -217,6 +226,7 @@ fun PhotoOverlayHost(
                     overlayInitialIndex = resolved.initialIndex
                     currentViewedAssetId = null
                     transitionAssetIdForGrid = null
+                    latestPresentation.value.endTransition()
                 }
             }
         } else {
@@ -247,6 +257,7 @@ fun PhotoOverlayHost(
         delay(PHOTO_TRANSITION_DURATION_MS.toLong())
         snapshotFlow { stlTransitionActive }.first { !it }
         overlayAnimActive = false
+        latestPresentation.value.endTransition()
     }
     LaunchedEffect(selectedAssetId, overlayVisible, overlayAnimActive) {
         if (selectedAssetId == null && !overlayVisible && !overlayAnimActive) {
@@ -274,6 +285,8 @@ fun PhotoOverlayHost(
                             onPrepare = latestOnPrepareOverlayDismiss.value,
                             onDismissed = latestOnOverlayDismissed.value,
                             onStartExit = {
+                                latestPresentation.value.captureReturn(returnAssetId)
+                                transitionAssetIdForGrid = returnAssetId
                                 overlayAnimActive = true
                                 overlayInitialIndex = null
                                 selectedAssetId = null
@@ -299,7 +312,10 @@ fun PhotoOverlayHost(
     }
 
     Box(modifier = modifier.fillMaxSize()) {
-        CompositionLocalProvider(LocalPhotoBoundsTween provides overlayAnimActive) {
+        CompositionLocalProvider(
+            LocalPhotoBoundsTween provides overlayAnimActive,
+            LocalThumbnailPresentation provides presentation
+        ) {
             androidx.compose.runtime.key(selectionEpoch) {
                 SharedTransitionLayout(modifier = Modifier.fillMaxSize()) {
                     content(

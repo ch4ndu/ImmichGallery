@@ -5,7 +5,6 @@ import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.ExperimentalSharedTransitionApi
 import androidx.compose.animation.SharedTransitionScope
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
@@ -26,11 +25,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.tooling.preview.Preview
-import coil3.compose.LocalPlatformContext
-import coil3.compose.rememberAsyncImagePainter
-import coil3.request.ImageRequest
-import coil3.size.Precision
-import coil3.size.Size
 import com.udnahc.immichgallery.LocalAppActive
 import com.udnahc.immichgallery.domain.model.Asset
 import com.udnahc.immichgallery.domain.model.AssetType
@@ -45,7 +39,6 @@ import immichgallery.composeapp.generated.resources.stack_count
 import org.jetbrains.compose.resources.painterResource
 import org.jetbrains.compose.resources.stringResource
 
-private const val THUMBNAIL_DECODE_SIZE = 256
 private const val VIDEO_OVERLAY_ALPHA = 0.5f
 private const val STACK_BADGE_ALPHA = 0.6f
 
@@ -93,14 +86,15 @@ fun ThumbnailCell(
                     animatedVisibilityScope = this@AnimatedVisibility,
                     boundsTransform = boundsTransform,
                     renderInOverlayDuringTransition = hoistInOverlay,
-                ).clickable(onClick = onClick)
+                )
             }
-            ThumbnailCellContent(asset = asset, modifier = boxModifier, contentScale = contentScale)
+            ThumbnailCellContent(asset, onClick, boxModifier, contentScale)
         }
     } else {
         ThumbnailCellContent(
             asset = asset,
-            modifier = modifier.clickable(onClick = onClick),
+            onClick = onClick,
+            modifier = modifier,
             contentScale = contentScale
         )
     }
@@ -109,34 +103,25 @@ fun ThumbnailCell(
 @Composable
 private fun ThumbnailCellContent(
     asset: Asset,
+    onClick: () -> Unit,
     modifier: Modifier = Modifier,
     contentScale: ContentScale = ContentScale.Fit
 ) {
-    Box(modifier = modifier) {
-        if (LocalAppActive.current) {
-            val imageModifier = Modifier.matchParentSize()
-            val context = LocalPlatformContext.current
-            // Stabilize the ImageRequest construction so we don't allocate
-            // a new request + Builder per recomposition. ThumbnailCells
-            // compose by the dozen as the user scrolls bands into view; on
-            // every recomposition this constructor used to re-run.
-            val request = remember(context, asset.thumbnailUrl, asset.thumbnailCacheKey) {
-                ImageRequest.Builder(context)
-                    .data(asset.thumbnailUrl)
-                    .size(Size(THUMBNAIL_DECODE_SIZE, THUMBNAIL_DECODE_SIZE))
-                    .precision(Precision.EXACT)
-                    // Stable key so the full-image request can reference this
-                    // cached thumbnail as its placeholder (see AssetPage).
-                    .memoryCacheKey(asset.thumbnailCacheKey)
-                    .diskCacheKey(asset.thumbnailCacheKey)
-                    .build()
-            }
-            val painter = rememberAsyncImagePainter(model = request)
-            Image(
-                painter = painter,
+    val source = remember(asset) { asset.thumbnailSource() }
+    val presentation = LocalThumbnailPresentation.current
+    val active = LocalAppActive.current
+    val thumbnail = if (active) rememberGridThumbnail(source) else null
+    Box(modifier = modifier.clickable {
+        if (thumbnail != null) presentation?.capture(source, thumbnail.displayed)
+        onClick()
+    }) {
+        if (thumbnail != null) {
+            AdaptiveThumbnail(
+                source = source,
                 contentDescription = asset.fileName,
                 contentScale = contentScale,
-                modifier = imageModifier
+                modifier = Modifier.matchParentSize(),
+                gridState = thumbnail
             )
         } else {
             Box(Modifier.matchParentSize().background(MaterialTheme.colorScheme.surfaceVariant))
