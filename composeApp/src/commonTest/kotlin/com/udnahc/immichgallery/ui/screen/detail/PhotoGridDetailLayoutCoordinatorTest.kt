@@ -5,6 +5,8 @@ import com.udnahc.immichgallery.domain.action.auth.DirectSessionOperationRunner
 import com.udnahc.immichgallery.domain.action.auth.RunSessionOperationAction
 import com.udnahc.immichgallery.domain.action.auth.SessionOperationRunner
 import com.udnahc.immichgallery.domain.model.Asset
+import com.udnahc.immichgallery.domain.model.AssetGroupDisplayLabel
+import com.udnahc.immichgallery.domain.model.HeaderItem
 import com.udnahc.immichgallery.domain.model.AssetType
 import com.udnahc.immichgallery.domain.model.DEFAULT_TARGET_ROW_HEIGHT
 import com.udnahc.immichgallery.domain.model.DetailMosaicAggregateGeometryEntry
@@ -62,12 +64,41 @@ import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withContext
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNotEquals
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 class PhotoGridDetailLayoutCoordinatorTest {
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun failedViewConfigSavePreservesTheReadyLayoutCache() = runTest {
+        val originalConfig = ViewConfig(cacheMosaicResults = false)
+        var state = coordinatorState(List(12) { asset("a$it") }, originalConfig)
+        var computations = 0
+        val coordinator = coordinator(this, testScheduler, { state }, { state = it(state) },
+            persistViewConfig = { error("settings write failed") },
+            mosaicEngine = CallbackMosaicSectionComputer { computations++ })
+        coordinator.setAvailableWidth(360f)
+        advanceUntilIdle()
+        val readyComputations = computations
+        assertTrue(readyComputations > 0)
+        val readyItems = state.displayItems
+        assertTrue(readyItems.any { it is MosaicBandItem || it is RowItem })
+
+        val failure = assertFailsWith<IllegalStateException> {
+            coordinator.setViewConfig(originalConfig.copy(mosaicColumnCount = 5))
+        }
+        assertEquals("settings write failed", failure.message)
+        assertEquals(originalConfig, state.viewConfig)
+
+        coordinator.activateForegroundMosaic()
+        advanceUntilIdle()
+        assertEquals(readyComputations, computations)
+        assertEquals(readyItems, state.displayItems)
+    }
+
     @OptIn(ExperimentalCoroutinesApi::class)
     @Test
     fun groupingInvalidationDispatchesBeforeChangingStateAndPreservesCallOrder() = runTest {
@@ -489,7 +520,7 @@ class PhotoGridDetailLayoutCoordinatorTest {
             getState = { state },
             updateState = { transform -> state = transform(state) },
             cacheOwnerType = DetailMosaicCacheOwnerType.ALBUM,
-            readPersistentArtifacts = {
+            readPersistentArtifacts = { _, _, _ ->
                 cacheReadStarted.complete(Unit)
                 releaseCacheRead.await()
                 DetailMosaicArtifacts()
@@ -864,7 +895,7 @@ class PhotoGridDetailLayoutCoordinatorTest {
             getState = { state },
             updateState = { transform -> state = transform(state) },
             cacheOwnerType = DetailMosaicCacheOwnerType.ALBUM,
-            readPersistentArtifacts = {
+            readPersistentArtifacts = { _, _, _ ->
                 detailArtifacts(
                     ownerAssets = assets,
                     sectionIndex = 2,
@@ -904,7 +935,7 @@ class PhotoGridDetailLayoutCoordinatorTest {
             getState = { state },
             updateState = { transform -> state = transform(state) },
             cacheOwnerType = DetailMosaicCacheOwnerType.ALBUM,
-            readPersistentArtifacts = {
+            readPersistentArtifacts = { _, _, _ ->
                 detailArtifacts(
                     ownerAssets = assets,
                     sectionIndex = 2,
@@ -945,7 +976,7 @@ class PhotoGridDetailLayoutCoordinatorTest {
             getState = { state },
             updateState = { transform -> state = transform(state) },
             cacheOwnerType = DetailMosaicCacheOwnerType.ALBUM,
-            readPersistentArtifacts = {
+            readPersistentArtifacts = { _, _, _ ->
                 readCount++
                 DetailMosaicArtifacts()
             },
@@ -1047,7 +1078,7 @@ class PhotoGridDetailLayoutCoordinatorTest {
             getState = { state },
             updateState = { transform -> state = transform(state) },
             cacheOwnerType = DetailMosaicCacheOwnerType.ALBUM,
-            readPersistentArtifacts = {
+            readPersistentArtifacts = { _, _, _ ->
                 detailArtifacts(
                     ownerAssets = assets,
                     sectionIndex = 2,
@@ -1072,6 +1103,132 @@ class PhotoGridDetailLayoutCoordinatorTest {
         assertNotEquals(staleHeight, placeholder.estimatedHeight)
     }
 
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun preemptedSchedulerTokenRetainsTheLastCheckpointForTheSameLayout() = runTest {
+        val scheduler = MosaicWorkScheduler(scope = this)
+        val computer = PausingMosaicSectionComputer()
+        var state = coordinatorState(List(12) { asset("a$it") }, ViewConfig(cacheMosaicResults = false))
+        val coordinator = coordinator(this, testScheduler, { state }, { state = it(state) },
+            mosaicEngine = computer, workScheduler = scheduler)
+        coordinator.setAvailableWidth(360f)
+        runCurrent()
+        computer.started.await()
+        scheduler.cancelOwner("test")
+        advanceUntilIdle()
+        assertEquals(2, computer.calls)
+        assertTrue(checkNotNull(computer.pausedCheckpoint).sourceIndex > 0)
+        assertEquals(computer.pausedCheckpoint, computer.resumedCheckpoint)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun invalidatedSessionGenerationCannotPublishItsLateCheckpoint() = runTest {
+        val computer = PausingMosaicSectionComputer()
+        val sessions = SessionStateRepository()
+        var state = coordinatorState(List(12) { asset("a$it") }, ViewConfig(cacheMosaicResults = false))
+        val coordinator = coordinator(this, testScheduler, { state }, { state = it(state) },
+            mosaicEngine = computer, sessionOperationRunner = RunSessionOperationAction(sessions))
+        coordinator.setAvailableWidth(360f)
+        runCurrent()
+        computer.started.await()
+
+        // Failed replacement keeps the owner but invalidates all work from its former generation.
+        val failure = runCatching { sessions.mutate { error("replacement failed") } }
+        assertTrue(failure.isFailure)
+        assertTrue(state.displayItems.none { it is MosaicBandItem || it is RowItem })
+        coordinator.activateForegroundMosaic()
+        advanceUntilIdle()
+        assertEquals(2, computer.calls)
+        assertEquals(0, computer.resumedCheckpoint?.sourceIndex)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun supersededArtifactReadCannotPruneReplacementGroupsOrStartGroupWork() = runTest {
+        val release = CompletableDeferred<Unit>()
+        val reading = CompletableDeferred<Unit>()
+        val computed = mutableListOf<Float>()
+        var state = coordinatorState(multiMonthAssets(), ViewConfig())
+        val coordinator = coordinator(this, testScheduler, { state }, { state = it(state) },
+            cacheOwnerType = DetailMosaicCacheOwnerType.ALBUM,
+            readPersistentArtifacts = { _, _, _ ->
+                if (!reading.isCompleted) {
+                    reading.complete(Unit)
+                    withContext(NonCancellable) { release.await() }
+                }
+                DetailMosaicArtifacts()
+            },
+            mosaicEngine = CallbackMosaicSectionComputer { computed += it.displayLayoutSpec.availableWidth })
+        coordinator.setAvailableWidth(360f)
+        runCurrent()
+        reading.await()
+        coordinator.setAvailableWidth(480f)
+        runCurrent()
+        assertEquals(listOf(480f, 480f), computed)
+        release.complete(Unit)
+        runCurrent()
+        // The offscreen group keeps the full display cache incomplete. Re-entering must hit
+        // the two replacement group caches, even after the old width's read returns.
+        coordinator.activateForegroundMosaic()
+        advanceUntilIdle()
+        assertEquals(listOf(480f, 480f), computed)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun placeholderHeadersRetainDisplayLabelsAndArtifactReadsUseTheFullOwnerFingerprint() = runTest {
+        val assets = multiMonthAssets() + asset("undated", createdAt = "")
+        val lookups = mutableListOf<Triple<String, Int, Int>>()
+        var state = coordinatorState(assets, ViewConfig())
+        val coordinator = coordinator(this, testScheduler, { state }, { state = it(state) },
+            cacheOwnerType = DetailMosaicCacheOwnerType.ALBUM,
+            readPersistentArtifacts = { lookup, version, fingerprint ->
+                lookups += Triple(fingerprint, version, lookup.displayVersion)
+                DetailMosaicArtifacts()
+            })
+        coordinator.setAvailableWidth(360f)
+        advanceUntilIdle()
+        val pending = state.displayItems.filterIsInstance<PlaceholderItem>().map { it.bucketIndex }.toSet()
+        val headers = state.displayItems.filterIsInstance<HeaderItem>()
+        assertEquals(4, headers.size)
+        assertEquals(4, headers.distinctBy { it.bucketIndex }.size)
+        assertEquals(listOf(AssetGroupDisplayLabel.Month(2026, 1), AssetGroupDisplayLabel.UnknownDate),
+            headers.filter { it.bucketIndex in pending }.map { it.assetGroupDisplayLabel })
+
+        val runtimeReads = lookups.size
+        assertTrue(runtimeReads > 0)
+        coordinator.prepareMosaicViewConfig(ViewConfig()).getOrThrow()
+        assertTrue(lookups.size > runtimeReads)
+        assertEquals(listOf(Triple(assets.detailPersistentFingerprint(), 2, 2)), lookups.distinct())
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun visibilityWakesSleepingRetryWithoutShorteningFailedGroupDeadline() = runTest {
+        val attempts = mutableListOf<Pair<Int, Long>>()
+        val engine = CallbackMosaicSectionComputer { request ->
+            attempts += request.bucketIndex to testScheduler.currentTime
+            if (attempts.size == 1) error("retry the first group")
+        }
+        var state = coordinatorState(multiMonthAssets(), ViewConfig(cacheMosaicResults = false))
+        val coordinator = coordinator(this, testScheduler, { state }, { state = it(state) }, mosaicEngine = engine)
+        coordinator.setAvailableWidth(360f)
+        runCurrent()
+        assertEquals(listOf(0 to 0L, 1 to 0L), attempts)
+        advanceTimeBy(40)
+        coordinator.setVisibleBucketIndexes(listOf(1, 2))
+        runCurrent()
+        assertEquals(2 to 40L, attempts.last())
+        advanceTimeBy(209)
+        runCurrent()
+        assertEquals(listOf(0L), attempts.filter { it.first == 0 }.map { it.second })
+        advanceTimeBy(1)
+        runCurrent()
+        assertEquals(listOf(0L, 250L), attempts.filter { it.first == 0 }.map { it.second })
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
     private fun coordinator(
         scope: CoroutineScope,
         scheduler: TestCoroutineScheduler,
@@ -1081,16 +1238,18 @@ class PhotoGridDetailLayoutCoordinatorTest {
         isPersistentCacheComplete: () -> Boolean = { true },
         readPersistentCache: suspend (DetailMosaicCacheLookup) -> List<DetailMosaicCacheEntry> = { emptyList() },
         upsertPersistentCache: suspend (DetailMosaicCacheEntry) -> Unit = {},
-        readPersistentArtifacts: suspend (DetailMosaicCacheLookup) -> DetailMosaicArtifacts = { lookup ->
+        readPersistentArtifacts: suspend (DetailMosaicCacheLookup, Int, String) -> DetailMosaicArtifacts = { lookup, _, _ ->
             DetailMosaicArtifacts(displayCache = readPersistentCache(lookup))
         },
         upsertPersistentArtifacts: suspend (DetailMosaicArtifactsUpsert) -> Unit = { artifacts ->
             artifacts.displayCache.forEach { upsertPersistentCache(it) }
         },
         mosaicEngine: MosaicSectionComputer = MosaicRenderEngine(),
+        persistViewConfig: suspend (ViewConfig) -> Unit = {},
         mosaicConfigPreparationCoordinator: MosaicConfigPreparationCoordinator = MosaicConfigPreparationCoordinator(),
         sessionOperationRunner: SessionOperationRunner? = null,
-        mosaicRuntimeStateMutex: Mutex = Mutex()
+        mosaicRuntimeStateMutex: Mutex = Mutex(),
+        workScheduler: MosaicWorkScheduler = MosaicWorkScheduler(scope = scope)
     ): PhotoGridDetailLayoutCoordinator<TestDetailState> =
         PhotoGridDetailLayoutCoordinator(
             scope = scope,
@@ -1100,7 +1259,7 @@ class PhotoGridDetailLayoutCoordinatorTest {
             ownerKey = "test",
             logTag = "PhotoGridDetailLayoutCoordinatorTest",
             mosaicConfigPreparationCoordinator = mosaicConfigPreparationCoordinator,
-            mosaicWorkScheduler = MosaicWorkScheduler(scope = scope),
+            mosaicWorkScheduler = workScheduler,
             getState = getState,
             updateState = updateState,
             snapshotOf = { it.asCoordinatorSnapshot() },
@@ -1111,13 +1270,13 @@ class PhotoGridDetailLayoutCoordinatorTest {
             withViewConfig = { state, viewConfig -> state.copy(viewConfig = viewConfig) },
             withDisplayItems = { state, items -> state.withDisplayItems(items) },
             persistTargetRowHeight = { _, _ -> },
-            persistViewConfig = {},
+            persistViewConfig = persistViewConfig,
             cacheOwnerType = cacheOwnerType,
             cacheOwnerId = "test",
             isPersistentCacheComplete = isPersistentCacheComplete,
             readPersistentCache = readPersistentCache,
             upsertPersistentCache = upsertPersistentCache,
-            readPersistentArtifacts = { lookup, _ -> readPersistentArtifacts(lookup) },
+            readPersistentArtifacts = readPersistentArtifacts,
             upsertPersistentArtifacts = upsertPersistentArtifacts,
             mosaicEngine = mosaicEngine,
             layoutRunner = PhotoGridLayoutRunner(scope, StandardTestDispatcher(scheduler)),
@@ -1126,7 +1285,8 @@ class PhotoGridDetailLayoutCoordinatorTest {
             ioDispatcher = StandardTestDispatcher(scheduler),
             sessionOperationRunner = sessionOperationRunner
                 ?: com.udnahc.immichgallery.domain.action.auth.DirectSessionOperationRunner,
-            mosaicRuntimeStateMutex = mosaicRuntimeStateMutex
+            mosaicRuntimeStateMutex = mosaicRuntimeStateMutex,
+            timeSource = scheduler.timeSource
         ).also { it.activateForegroundMosaic() }
 
     private fun TestDetailState.asCoordinatorSnapshot(): PhotoGridDetailLayoutSnapshot =
@@ -1179,7 +1339,7 @@ class PhotoGridDetailLayoutCoordinatorTest {
             cellHeightKey = 6000,
             maxRowHeightKey = 60000,
             spacingKey = 400,
-            displayVersion = 1,
+            displayVersion = DETAIL_MOSAIC_DISPLAY_CACHE_VERSION,
             displayRecords = listOf(
                 MosaicDisplayItemRecord(
                     kind = MosaicDisplayItemRecordKind.MOSAIC_FALLBACK_ROW,
@@ -1243,7 +1403,7 @@ class PhotoGridDetailLayoutCoordinatorTest {
                     cellHeightKey = 6000,
                     maxRowHeightKey = 60000,
                     spacingKey = 400,
-                    geometryVersion = 1,
+                    geometryVersion = DETAIL_MOSAIC_GEOMETRY_VERSION,
                     placeholderHeight = placeholderHeight,
                     displayItemCount = 1,
                     ranges = listOf(
@@ -1267,7 +1427,7 @@ class PhotoGridDetailLayoutCoordinatorTest {
                 cellHeightKey = 6000,
                 maxRowHeightKey = 60000,
                 spacingKey = 400,
-                geometryVersion = 1,
+                geometryVersion = DETAIL_MOSAIC_GEOMETRY_VERSION,
                 placeholderHeight = placeholderHeight,
                 displayItemCount = 1,
                 updatedAt = 0L
@@ -1357,12 +1517,17 @@ private class PausingMosaicSectionComputer : DelegatingTestMosaicSectionComputer
         calls++
         if (calls > 1) resumedCheckpoint = resumeCheckpoint
         return super.computeSection(request, resumeCheckpoint, onProgressChunk, { checkpoint ->
-            onCheckpoint(checkpoint)
             if (calls == 1) {
                 pausedCheckpoint = checkpoint
-                started.complete(Unit)
-                awaitCancellation()
+                if (started.complete(Unit)) {
+                    try {
+                        awaitCancellation()
+                    } finally {
+                        withContext(NonCancellable) { onCheckpoint(checkpoint) }
+                    }
+                }
             }
+            onCheckpoint(checkpoint)
         }, shouldContinue)
     }
 }

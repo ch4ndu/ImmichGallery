@@ -1,32 +1,46 @@
 package com.udnahc.immichgallery.ui.screen.favorites
 
-import com.udnahc.immichgallery.data.model.UserResponse
+import com.udnahc.immichgallery.data.remote.HttpClientFactory
+import com.udnahc.immichgallery.data.remote.ImmichApiService
+import com.udnahc.immichgallery.data.repository.AuthRepository
+import com.udnahc.immichgallery.data.repository.ServerConfigRepository
 import com.udnahc.immichgallery.domain.model.Asset
 import com.udnahc.immichgallery.domain.model.AssetType
+import com.udnahc.immichgallery.domain.model.AuthenticatedUser
 import com.udnahc.immichgallery.domain.model.DEFAULT_TARGET_ROW_HEIGHT
 import com.udnahc.immichgallery.domain.model.GRID_SPACING_DP
 import com.udnahc.immichgallery.domain.model.RowItem
 import com.udnahc.immichgallery.domain.model.packIntoRows
+import com.udnahc.immichgallery.domain.usecase.auth.GetCurrentUserUseCase
 import com.udnahc.immichgallery.domain.usecase.search.FavoritesFailureKind
 import com.udnahc.immichgallery.domain.usecase.search.FavoritesLoadException
 import com.udnahc.immichgallery.domain.usecase.search.FavoritesLoadOutcome
+import com.udnahc.immichgallery.test.TestSettings
 import com.udnahc.immichgallery.ui.model.FavoritesUiMessage
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.test.StandardTestDispatcher
-import kotlinx.coroutines.test.advanceUntilIdle
-import kotlinx.coroutines.test.resetMain
-import kotlinx.coroutines.test.runCurrent
-import kotlinx.coroutines.test.runTest
-import kotlinx.coroutines.test.setMain
+import io.ktor.client.engine.mock.MockEngine
+import io.ktor.client.engine.mock.respond
+import io.ktor.http.HttpHeaders
+import io.ktor.http.headersOf
+import kotlin.coroutines.CoroutineContext
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
+import kotlin.test.assertSame
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Runnable
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.test.setMain
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class FavoritesViewModelTest {
@@ -40,6 +54,24 @@ class FavoritesViewModelTest {
     @AfterTest
     fun tearDown() {
         Dispatchers.resetMain()
+    }
+
+    @Test
+    fun currentUserMapsTheServerOwnerToADomainIdentity() = runTest(dispatcher.scheduler) {
+        val client = HttpClientFactory.create(MockEngine { request ->
+            assertEquals("/api/users/me", request.url.encodedPath)
+            respond("""{"id":"owner","name":"Display name"}""",
+                headers = headersOf(HttpHeaders.ContentType, "application/json"))
+        })
+        try {
+            val config = ServerConfigRepository(TestSettings()).apply {
+                replaceSession("https://immich.example", "test-key")
+            }
+            val currentUser = GetCurrentUserUseCase(AuthRepository(ImmichApiService(client, config)))
+            assertEquals(AuthenticatedUser("owner"), currentUser().getOrThrow())
+        } finally {
+            client.close()
+        }
     }
 
     @Test
@@ -227,7 +259,7 @@ class FavoritesViewModelTest {
 
     @Test
     fun staleOwnerResultCannotStartFavoritesRequest() = runTest(dispatcher.scheduler) {
-        val firstOwner = CompletableDeferred<Result<UserResponse>>()
+        val firstOwner = CompletableDeferred<Result<AuthenticatedUser>>()
         val requestedOwners = mutableListOf<String>()
         var ownerCalls = 0
         val viewModel = viewModel(
@@ -237,10 +269,10 @@ class FavoritesViewModelTest {
                     try {
                         firstOwner.await()
                     } catch (_: CancellationException) {
-                        Result.success(UserResponse(id = "stale-owner"))
+                        Result.success(AuthenticatedUser(id = "stale-owner"))
                     }
                 } else {
-                    Result.success(UserResponse(id = "fresh-owner"))
+                    Result.success(AuthenticatedUser(id = "fresh-owner"))
                 }
             },
             loadFavorites = { ownerId, _, _ ->
@@ -343,13 +375,64 @@ class FavoritesViewModelTest {
         assertEquals(false, shouldAutomaticallyLoadFavoritesPage(true, true, key, null))
     }
 
+    @Test
+    fun completedRowsAreRejectedWhenPackingInputsChangeInTheSameRequest() {
+        val assets = listOf(asset("a"))
+        val snapshot = FavoritesState(assets = assets, availableWidth = 360f)
+        val rows = packIntoRows(assets = assets, availableWidth = 360f, targetRowHeight = 100f,
+            spacing = GRID_SPACING_DP, maxRowHeight = snapshot.rowHeightBounds.max)
+        assertEquals(rows, snapshot.withPackedRows(snapshot, rows, true).rows)
+        for (newer in listOf(snapshot.copy(assets = listOf(asset("b"))),
+            snapshot.copy(availableWidth = 480f), snapshot.copy(targetRowHeight = 180f))) {
+            assertSame(newer, newer.withPackedRows(snapshot, rows, true))
+        }
+        assertSame(snapshot, snapshot.withPackedRows(snapshot, rows, false))
+    }
+
+    @Test
+    fun pageClaimRetriesAfterAConcurrentLayoutStateUpdate() {
+        var state = FavoritesState(ownerId = "owner", nextPage = 2, isLoading = false)
+        var attempts = 0
+        val claimed = claimFavoritesLoadMore({ state }) { previous, next ->
+            if (++attempts == 1) state = state.copy(availableWidth = 480f)
+            (state == previous).also { if (it) state = next }
+        }
+        assertEquals(2, attempts)
+        assertEquals(2, claimed?.nextPage)
+        assertEquals(480f, state.availableWidth)
+        assertEquals(true, state.isLoadingMore)
+        assertNull(claimFavoritesLoadMore({ state }) { _, _ -> error("Page already claimed") })
+    }
+
+    @Test
+    fun rowPackingUsesTheSingleLaneViewOfItsDispatcher() = runTest(dispatcher.scheduler) {
+        val requestedLimits = mutableListOf<Int>()
+        val layout = object : CoroutineDispatcher() {
+            override fun limitedParallelism(parallelism: Int, name: String?): CoroutineDispatcher {
+                requestedLimits += parallelism
+                return dispatcher
+            }
+
+            override fun dispatch(context: CoroutineContext, block: Runnable) {
+                error("Row packing bypassed the limited dispatcher")
+            }
+        }
+        val vm = viewModel(layoutDispatcher = layout,
+            loadFavorites = { _, _, _ -> Result.success(outcome(listOf(asset("one")), null, setOf(1))) })
+        vm.setAvailableWidth(360f)
+        advanceUntilIdle()
+        assertEquals(listOf(1), requestedLimits)
+        assertEquals("one", vm.state.value.rows.single().photos.single().asset.id)
+    }
+
     private fun viewModel(
-        loadCurrentUser: suspend () -> Result<UserResponse> = {
-            Result.success(UserResponse(id = "owner"))
+        loadCurrentUser: suspend () -> Result<AuthenticatedUser> = {
+            Result.success(AuthenticatedUser(id = "owner"))
         },
         loadFavorites: suspend (String, Int, Set<Int>) -> Result<FavoritesLoadOutcome> =
             { _, _, _ -> Result.success(outcome(emptyList(), null, setOf(1))) },
         saveTargetRowHeight: (Float) -> Unit = {},
+        layoutDispatcher: CoroutineDispatcher = dispatcher,
         rowPacker: suspend (FavoritesState) -> List<RowItem> = { snapshot ->
             if (snapshot.assets.isEmpty() || snapshot.availableWidth <= 0f) {
                 emptyList()
@@ -373,7 +456,7 @@ class FavoritesViewModelTest {
         initialTargetRowHeight = DEFAULT_TARGET_ROW_HEIGHT,
         saveTargetRowHeight = saveTargetRowHeight,
         requestDispatcher = dispatcher,
-        layoutDispatcher = dispatcher,
+        layoutDispatcher = layoutDispatcher,
         rowPacker = rowPacker
     )
 

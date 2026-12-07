@@ -84,11 +84,6 @@ fun FavoritesScreen(
             state.firstUnconsumedPage != null
     )
 
-    LaunchedEffect(viewModel.lastViewedAssetId) {
-        val rowIndex = viewModel.getDisplayItemIndexForReturn() ?: return@LaunchedEffect
-        listState.ensureReturnSourceVisible(rowIndex)
-    }
-
     PhotoOverlayHost(
         initialIndexKey = overlaySource,
         onPrepareOverlayDismiss = { currentAssetId ->
@@ -275,7 +270,7 @@ private fun FavoritesGrid(
     sharedTransitionScope: SharedTransitionScope?
 ) {
     val density = LocalDensity.current
-    val shouldLoadMore by remember {
+    val shouldLoadMore by remember(listState) {
         derivedStateOf {
             val layoutInfo = listState.layoutInfo
             val lastVisible = layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0

@@ -33,13 +33,14 @@ class AndroidSyncActivityNotifier(
             return
         }
         val activity = activityRef?.get() ?: return
-        notificationPermissionRequested = true
+        if (activity.isFinishing || activity.isDestroyed) return
         runCatching {
             activity.requestPermissions(
                 arrayOf(Manifest.permission.POST_NOTIFICATIONS),
                 POST_NOTIFICATIONS_REQUEST_CODE
             )
-        }.onFailure { e ->
+            notificationPermissionRequested = true
+        }.onFailure {
             log.e { "Failed to request notification permission" }
         }
     }

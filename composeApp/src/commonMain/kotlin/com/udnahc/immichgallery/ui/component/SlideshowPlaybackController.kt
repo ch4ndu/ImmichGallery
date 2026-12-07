@@ -341,7 +341,7 @@ internal class SlideshowPlaybackController(
                     (previous.asset.type != AssetType.VIDEO || previous.config?.videoPolicy != SlideshowVideoPolicy.PLAY)
         }?.let { request ->
             SlideshowStillFrame(request, previous.config?.let { timing.motionProgress(it, now) } ?: 0f)
-        } ?: previous.outgoingStill
+        }
         val isVideo = item.asset?.type == AssetType.VIDEO && state.value.config?.videoPolicy == SlideshowVideoPolicy.PLAY
         val request = timing.beginVisit(item.candidate, mediaKey(item.asset), if (isVideo) SlideshowMediaKind.VIDEO else SlideshowMediaKind.IMAGE, now)
         timing.setEnvironmentActive(environmentActive, now)

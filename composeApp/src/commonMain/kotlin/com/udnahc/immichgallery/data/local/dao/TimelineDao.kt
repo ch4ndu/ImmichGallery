@@ -4,6 +4,9 @@ import androidx.room.Dao
 import androidx.room.Query
 import androidx.room.Transaction
 import androidx.room.Upsert
+import androidx.room.deferredTransaction
+import androidx.room.useReaderConnection
+import com.udnahc.immichgallery.data.local.AppDatabase
 import com.udnahc.immichgallery.data.local.entity.TimelineAssetCrossRef
 import com.udnahc.immichgallery.data.local.entity.TimelineBucketEntity
 import com.udnahc.immichgallery.data.local.entity.TimelineBucketGeometryEntity
@@ -184,44 +187,6 @@ interface TimelineDao {
     @Query("DELETE FROM timeline_bucket_snapshots")
     suspend fun clearAllBucketSnapshots()
 
-    // One read transaction so a concurrent artifact replacement is seen whole or not at all.
-    @Transaction
-    suspend fun getTimelineSkeletonRows(
-        groupMode: String,
-        columnCount: Int,
-        familiesKey: String,
-        availableWidthKey: Int,
-        geometryVersion: Int
-    ): TimelineMosaicSkeletonRows =
-        TimelineMosaicSkeletonRows(
-            snapshots = getAllBucketSnapshots(),
-            bucketGeometry = getAllBucketGeometryForConfig(
-                groupMode, columnCount, familiesKey, availableWidthKey, geometryVersion
-            ),
-            sectionGeometry = getAllMosaicGeometryForConfig(
-                groupMode, columnCount, familiesKey, availableWidthKey, geometryVersion
-            )
-        )
-
-    @Transaction
-    suspend fun getTimelineSkeletonRowsForBuckets(
-        timeBuckets: List<String>,
-        groupMode: String,
-        columnCount: Int,
-        familiesKey: String,
-        availableWidthKey: Int,
-        geometryVersion: Int
-    ): TimelineMosaicSkeletonRows =
-        TimelineMosaicSkeletonRows(
-            snapshots = getBucketSnapshots(timeBuckets),
-            bucketGeometry = getBucketGeometry(
-                timeBuckets, groupMode, columnCount, familiesKey, availableWidthKey, geometryVersion
-            ),
-            sectionGeometry = getMosaicGeometry(
-                timeBuckets, groupMode, columnCount, familiesKey, availableWidthKey, geometryVersion
-            )
-        )
-
     @Query(
         """
         DELETE FROM timeline_mosaic_assignments
@@ -360,3 +325,38 @@ data class TimelineMosaicSkeletonRows(
     val bucketGeometry: List<TimelineBucketGeometryEntity>,
     val sectionGeometry: List<TimelineMosaicGeometryEntity>
 )
+
+internal suspend fun AppDatabase.getTimelineSkeletonRowsForBuckets(
+    timeBuckets: Set<String>?,
+    groupMode: String,
+    columnCount: Int,
+    familiesKey: String,
+    availableWidthKey: Int,
+    geometryVersion: Int
+): TimelineMosaicSkeletonRows = useReaderConnection { reader ->
+    reader.deferredTransaction {
+        val dao = timelineDao()
+        if (timeBuckets == null) {
+            TimelineMosaicSkeletonRows(
+                snapshots = dao.getAllBucketSnapshots(),
+                bucketGeometry = dao.getAllBucketGeometryForConfig(
+                    groupMode, columnCount, familiesKey, availableWidthKey, geometryVersion
+                ),
+                sectionGeometry = dao.getAllMosaicGeometryForConfig(
+                    groupMode, columnCount, familiesKey, availableWidthKey, geometryVersion
+                )
+            )
+        } else {
+            val chunks = timeBuckets.chunked(SQLITE_IN_QUERY_CHUNK_SIZE)
+            TimelineMosaicSkeletonRows(
+                snapshots = chunks.flatMap { dao.getBucketSnapshots(it) },
+                bucketGeometry = chunks.flatMap {
+                    dao.getBucketGeometry(it, groupMode, columnCount, familiesKey, availableWidthKey, geometryVersion)
+                },
+                sectionGeometry = chunks.flatMap {
+                    dao.getMosaicGeometry(it, groupMode, columnCount, familiesKey, availableWidthKey, geometryVersion)
+                }
+            )
+        }
+    }
+}

@@ -10,7 +10,7 @@ import com.udnahc.immichgallery.ui.component.ViewerPreferencesViewModel
 import androidx.compose.animation.AnimatedVisibilityScope
 import androidx.compose.animation.ExperimentalSharedTransitionApi
 import androidx.compose.animation.SharedTransitionScope
-import androidx.compose.foundation.background
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -72,6 +72,8 @@ import com.udnahc.immichgallery.ui.component.DetailBottomHandle
 import com.udnahc.immichgallery.ui.component.DetailTopBarOverlay
 import com.udnahc.immichgallery.ui.component.PhotoDragTransform
 import com.udnahc.immichgallery.ui.component.SlideshowOptionsDialog
+import com.udnahc.immichgallery.ui.component.canStartInPlaceSlideshow
+import com.udnahc.immichgallery.ui.component.confirmSlideshowLaunch
 import com.udnahc.immichgallery.ui.component.StackAvailability
 import com.udnahc.immichgallery.ui.component.StackSessionOverlay
 import com.udnahc.immichgallery.ui.component.ViewerImagePrefetchCandidates
@@ -375,9 +377,9 @@ fun TimelinePhotoOverlay(
                 showSlideshowDialog = false
                 val pending = pendingWindowLaunch
                 pendingWindowLaunch = null
-                if (pending != null) launchInWindow?.invoke(pending.first, pending.second, config)
-                else slideshow.start(config, pagerState.settledPage, preferences)
-                chrome.hide()
+                chrome.confirmSlideshowLaunch(config, totalPages, pending, launchInWindow) {
+                    slideshow.start(it, pagerState.settledPage, preferences)
+                }
             },
             onDismiss = { showSlideshowDialog = false; pendingWindowLaunch = null }
         )
@@ -432,9 +434,6 @@ fun TimelinePhotoOverlay(
     LaunchedEffect(currentAsset?.id) { isCurrentPageZoomed = false }
 
     val gestureEnabled = !showDetailSheet && !isSlideshow && !autoStartPending && !singletonThumbnail && !isCoveredByStack
-    LaunchedEffect(gestureEnabled) {
-        if (!gestureEnabled && dragState.isActive) dragState.cancel()
-    }
 
     val isNormalVideo = !isSlideshow && !autoStartPending && !singletonThumbnail && currentAsset?.type == AssetType.VIDEO
     // Fullscreen changes are interactions: normal video reveals chrome with a fresh interval.
@@ -449,13 +448,12 @@ fun TimelinePhotoOverlay(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color.Black.copy(alpha = dragState.scrimAlpha))
+            .drawBehind { drawRect(Color.Black.copy(alpha = dragState.scrimAlpha)) }
             .dragToDismiss(
                 state = dragState,
                 enabled = gestureEnabled,
                 isZoomed = { isCurrentPageZoomed },
                 dismissThresholdPx = dismissThresholdPx,
-                flickVelocityPx = flickVelocityPx,
                 onDismiss = {
                     slideshow.send { it.stop() }
                     dismissBase(latestCurrentAssetId, latestCurrentBucketKey)
@@ -482,7 +480,7 @@ fun TimelinePhotoOverlay(
                 },
                 onToggleSlideshow = {
                     if (isSlideshow) slideshow.send { it.togglePause() }
-                    else showSlideshowDialog = true
+                    else if (canStartInPlaceSlideshow(totalPages)) showSlideshowDialog = true
                 },
                 onInfo = { showDetailSheet = true },
                 onToggleFullscreen = if (fullscreen.isSupported) toggleFullscreen else null,
@@ -591,7 +589,7 @@ fun TimelinePhotoOverlay(
             onInfo = { showDetailSheet = true },
             onToggleFullscreen = if (fullscreen.isSupported) toggleFullscreen else null,
             isFullscreen = fullscreen.isFullscreen,
-            onSlideshow = if (totalPages > 1) {
+            onSlideshow = if (canStartInPlaceSlideshow(totalPages)) {
                 { showSlideshowDialog = true }
             } else null,
             onSlideshowInNewWindow = if (launchInWindow != null && slideshowWindowSource != null && currentAsset != null) {

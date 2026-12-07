@@ -18,6 +18,8 @@ import io.ktor.http.HttpHeaders
 import io.ktor.http.headersOf
 import java.io.File
 import java.nio.file.Files
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
 import kotlinx.coroutines.test.runTest
@@ -340,8 +342,132 @@ class PeopleRepositoryJvmTest {
         }
     }
 
+    @Test
+    fun personPageRotatesOnlyCompletePositiveOrientedExifPairs() = runTest {
+        val body = """{"assets":{"items":[
+            {"id":"exif","isEdited":true,"exifInfo":{"exifImageWidth":400,"exifImageHeight":200}},
+            {"id":"tag","isEdited":true,"exifInfo":{"exifImageWidth":400,"exifImageHeight":200,"orientation":"6"}},
+            {"id":"both","isEdited":true,"width":400,"height":200,"exifInfo":{"exifImageWidth":400,"exifImageHeight":200,"orientation":"90"}},
+            {"id":"top","isEdited":true,"width":200,"height":400},
+            {"id":"zero","isEdited":true,"width":200,"height":400,"exifInfo":{"exifImageWidth":0,"exifImageHeight":200}},
+            {"id":"partial","isEdited":true,"width":200,"height":400,"exifInfo":{"exifImageWidth":400}}
+        ]}}"""
+        val engine = MockEngine { request ->
+            respond(when (request.url.encodedPath) {
+                "/api/search/metadata" -> body
+                "/api/assets/exif/edits", "/api/assets/tag/edits", "/api/assets/both/edits" ->
+                    """{"edits":[{"action":"rotate","parameters":{"angle":90}}]}"""
+                else -> error("Unexpected person edit request")
+            }, headers = jsonHeaders)
+        }
+        withRepository(engine) {
+            seedPeople("person-1")
+            repository.syncPersonAssetsPage("person-1", 1).getOrThrow()
+            val rows = database.personDao().getPersonAssets("person-1")
+            assertEquals(listOf(0.5f, 2f, 2f, 0.5f, 0.5f, 0.5f), rows.map { it.aspectRatio })
+            assertEquals(listOf(true, true, true, false, false, false), rows.map { it.editsResolved })
+        }
+    }
+
+    @Test
+    fun legacyResolvedPersonAspectIsCorrectedOnceAndReusedOnTheNextRefresh() = runTest {
+        var editRequests = 0
+        val engine = MockEngine { request ->
+            val body = when (request.url.encodedPath) {
+                "/api/search/metadata" -> """{"assets":{"items":[{
+                    "id":"edited","isEdited":true,"width":200,"height":400,
+                    "exifInfo":{"exifImageWidth":400,"exifImageHeight":200}
+                }]}}"""
+                "/api/assets/edited/edits" -> {
+                    editRequests++
+                    """{"edits":[{"action":"rotate","parameters":{"angle":90}}]}"""
+                }
+                else -> error("Unexpected person request ${request.url}")
+            }
+            respond(body, headers = jsonHeaders)
+        }
+        withRepository(engine) {
+            seedPeople("person-1")
+            seedPersonRefs("person-1", listOf("edited" to 0))
+            val legacy = assetEntity("edited").copy(isEdited = true, editsResolved = true, aspectRatio = 2f)
+            database.assetDao().upsertAssets(listOf(legacy))
+            val metadata = database.syncMetadataDao()
+            assertEquals(null, metadata.getLastSyncedAt(EDITS_RESOLUTION_VERSION_SCOPE))
+
+            assertTrue(repository.syncAllPersonAssets("person-1").getOrThrow().changed)
+            val corrected = legacy.copy(aspectRatio = 0.5f)
+            assertEquals(listOf(corrected), database.personDao().getPersonAssets("person-1"))
+            assertEquals(2L, metadata.getLastSyncedAt(EDITS_RESOLUTION_VERSION_SCOPE))
+            assertEquals(1, editRequests)
+
+            database.rejectDetailRefWrites("person_asset_refs")
+            assertEquals(false, repository.syncPersonAssetsPage("person-1", page = 1).getOrThrow().changed)
+            assertEquals(listOf(corrected), database.personDao().getPersonAssets("person-1"))
+            assertEquals(1, editRequests)
+
+            val refreshes = listOf<suspend () -> Boolean>(
+                { repository.syncPersonAssetsPage("person-1", page = 1).getOrThrow().changed },
+                { repository.syncAllPersonAssets("person-1").getOrThrow().changed }
+            )
+            for (refresh in refreshes) {
+                database.assetDao().upsertAssets(listOf(corrected.copy(editsResolved = false)))
+                val requestsBefore = editRequests
+                assertEquals(false, refresh())
+                assertEquals(listOf(corrected), database.personDao().getPersonAssets("person-1"))
+                assertEquals(false, refresh())
+                assertEquals(requestsBefore + 1, editRequests)
+            }
+        }
+    }
+
+    @Test
+    fun personPageComparesAgainstSharedMetadataCommittedDuringFetch() = runTest {
+        val fetching = CompletableDeferred<Unit>()
+        val resume = CompletableDeferred<Unit>()
+        val engine = MockEngine {
+            fetching.complete(Unit)
+            resume.await()
+            respond(searchPage(listOf("image" to "IMAGE")), headers = jsonHeaders)
+        }
+        withRepository(engine) {
+            seedPeople("person-1")
+            seedPersonRefs("person-1", listOf("image" to 0))
+            val pending = async { repository.syncPersonAssetsPage("person-1", 1).getOrThrow() }
+            fetching.await()
+            try {
+                database.assetDao().upsertAssetsRefreshingTimelineSnapshots(
+                    listOf(assetEntity("image").copy(aspectRatio = 3f))
+                )
+            } finally {
+                resume.complete(Unit)
+            }
+            assertTrue(pending.await().changed)
+            assertEquals(1f, database.personDao().getPersonAssets("person-1").single().aspectRatio)
+        }
+    }
+
+    @Test
+    fun removedPeopleClearOwnerCachesAndFreshnessInBoundedBatches() = runTest {
+        val batches = mutableListOf<List<String>>()
+        val ids = List(501) { "person-$it" }
+        val engine = MockEngine {
+            respond(peoplePage(emptyList(), 0, 0, false), headers = jsonHeaders)
+        }
+        withRepository(engine, batches) {
+            seedPeople(*ids.toTypedArray())
+            seedRemovedOwnerRows(database, "PERSON", "person:", ids)
+
+            repository.syncPeople().getOrThrow()
+
+            assertEquals(listOf(500, 1), batches.map { it.size })
+            assertEquals(ids.toSet(), batches.flatten().toSet())
+            assertRemovedOwnerRowsCleared(database, "PERSON", "person:", ids)
+        }
+    }
+
     private suspend fun withRepository(
         engine: MockEngine,
+        ownerClearBatches: MutableList<List<String>>? = null,
         block: suspend RepositoryHarness.() -> Unit
     ) {
         val tempDir = Files.createTempDirectory("immichgallery-people-test").toFile()
@@ -366,7 +492,7 @@ class PeopleRepositoryJvmTest {
             syncMetadataDao = database.syncMetadataDao(),
             serverConfigRepository = config,
             editsEnricher = AssetEditsEnricher(service, database.assetDao(), session),
-            detailMosaicCacheDao = database.detailMosaicCacheDao(),
+            detailMosaicCacheDao = database.detailMosaicCacheDao().recordOwnerClearBatches(ownerClearBatches),
             sessionStateRepository = session
         )
         try {

@@ -6,11 +6,11 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
-import com.udnahc.immichgallery.data.model.UserResponse
 import com.udnahc.immichgallery.domain.action.settings.SetTargetRowHeightAction
 import com.udnahc.immichgallery.domain.model.Asset
 import com.udnahc.immichgallery.domain.model.AssetDetail
 import com.udnahc.immichgallery.domain.model.AssetStackLookup
+import com.udnahc.immichgallery.domain.model.AuthenticatedUser
 import com.udnahc.immichgallery.domain.model.DEFAULT_TARGET_ROW_HEIGHT
 import com.udnahc.immichgallery.domain.model.GRID_SPACING_DP
 import com.udnahc.immichgallery.domain.model.RowHeightBounds
@@ -62,7 +62,7 @@ data class FavoritesState(
 )
 
 class FavoritesViewModel internal constructor(
-    private val loadCurrentUser: suspend () -> Result<UserResponse>,
+    private val loadCurrentUser: suspend () -> Result<AuthenticatedUser>,
     private val loadFavorites: suspend (String, Int, Set<Int>) -> Result<FavoritesLoadOutcome>,
     val apiKey: String,
     private val loadAssetDetail: suspend (String) -> Result<AssetDetail>,
@@ -106,7 +106,7 @@ class FavoritesViewModel internal constructor(
     private var requestGeneration = 0L
     private var initialLoadJob: Job? = null
     private var loadMoreJob: Job? = null
-    private val layoutRunner = PhotoGridLayoutRunner(viewModelScope, layoutDispatcher)
+    private val layoutRunner = PhotoGridLayoutRunner(viewModelScope, layoutDispatcher.limitedParallelism(1))
     private val rowHeightPersistenceRunner = PhotoGridLayoutRunner(viewModelScope, layoutDispatcher)
     private val _state = MutableStateFlow(
         FavoritesState(targetRowHeight = initialTargetRowHeight)
@@ -217,22 +217,9 @@ class FavoritesViewModel internal constructor(
     }
 
     fun loadMore() {
-        val previous = _state.value
+        val previous = claimFavoritesLoadMore({ _state.value }, _state::compareAndSet) ?: return
         val ownerId = previous.ownerId ?: return
         val page = previous.nextPage ?: return
-        if (previous.isLoadingMore || previous.isLoading) return
-        if (page in previous.consumedPages) {
-            _state.compareAndSet(previous, previous.copy(nextPage = null))
-            return
-        }
-        if (!_state.compareAndSet(
-                previous,
-                previous.copy(isLoadingMore = true, loadMoreError = null)
-            )
-        ) {
-            return
-        }
-
         val generation = previous.activeRequestGeneration
         loadMoreJob = viewModelScope.launch(requestDispatcher) {
             loadFavorites(ownerId, page, previous.consumedPages).fold(
@@ -344,14 +331,39 @@ class FavoritesViewModel internal constructor(
         layoutRunner.launch(debounce = debounce) { layoutGeneration ->
             val snapshot = _state.value
             val rows = rowPacker(snapshot)
-            if (layoutRunner.isCurrent(layoutGeneration)) {
-                updateForGeneration(snapshot.activeRequestGeneration) { current ->
-                    current.copy(rows = rows)
-                }
+            updateForGeneration(snapshot.activeRequestGeneration) { current ->
+                current.withPackedRows(snapshot, rows, layoutRunner.isCurrent(layoutGeneration))
             }
         }
     }
 }
+
+internal fun claimFavoritesLoadMore(
+    currentState: () -> FavoritesState,
+    compareAndSet: (FavoritesState, FavoritesState) -> Boolean
+): FavoritesState? {
+    val initial = currentState()
+    val page = initial.nextPage ?: return null
+    if (initial.ownerId == null) return null
+    while (true) {
+        val current = currentState()
+        if (current.activeRequestGeneration != initial.activeRequestGeneration || current.ownerId != initial.ownerId ||
+            current.nextPage != page || current.isLoading || current.isLoadingMore
+        ) return null
+        val consumed = page in current.consumedPages
+        val next = if (consumed) current.copy(nextPage = null) else current.copy(isLoadingMore = true, loadMoreError = null)
+        if (compareAndSet(current, next)) return current.takeUnless { consumed }
+    }
+}
+
+internal fun FavoritesState.withPackedRows(
+    snapshot: FavoritesState,
+    packedRows: List<RowItem>,
+    currentGeneration: Boolean
+): FavoritesState =
+    if (currentGeneration && assets === snapshot.assets && availableWidth == snapshot.availableWidth &&
+        targetRowHeight == snapshot.targetRowHeight && rowHeightBounds == snapshot.rowHeightBounds
+    ) copy(rows = packedRows) else this
 
 private fun packFavoritesRows(snapshot: FavoritesState): List<RowItem> =
     if (snapshot.assets.isNotEmpty() && snapshot.availableWidth > 0f) {

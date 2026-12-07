@@ -34,6 +34,20 @@ class AssetGroupingTest {
     }
 
     @Test
+    fun dayAndMonthSortByInstantThenRawTimestampAndKeepUnknownSourceOrder() {
+        val assets = listOf(
+            asset("unknown-first", ""), asset("older", "2026-05-10T14:34:09+02:00"),
+            asset("equal-z", "2026-05-10T12:34:10Z"), asset("unknown-last", "zzz"),
+            asset("equal-offset", "2026-05-10T14:34:10+02:00")
+        )
+        for (size in listOf(GroupSize.DAY, GroupSize.MONTH)) {
+            val groups = groupAssets(assets, size)
+            assertEquals(listOf("equal-offset", "equal-z", "older"), groups.first().assets.map(Asset::id))
+            assertEquals(listOf("unknown-first", "unknown-last"), groups.last().assets.map(Asset::id))
+        }
+    }
+
+    @Test
     fun noGroupingPreservesOriginalOrderWithoutHeader() {
         val assets = listOf(asset("first", ""), asset("second", "2026-05-10"))
 

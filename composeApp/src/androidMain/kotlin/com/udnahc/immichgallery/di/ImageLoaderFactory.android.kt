@@ -2,7 +2,6 @@ package com.udnahc.immichgallery.di
 
 import coil3.ImageLoader
 import coil3.PlatformContext
-import coil3.disk.DiskCache
 import coil3.memory.MemoryCache
 import coil3.network.okhttp.OkHttpNetworkFetcherFactory
 import coil3.request.CachePolicy
@@ -10,9 +9,12 @@ import com.udnahc.immichgallery.data.repository.ServerConfigRepository
 import io.ktor.client.HttpClient
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okio.FileSystem
 import okio.Path.Companion.toOkioPath
+import java.util.concurrent.TimeUnit
 
 private const val DECODE_PARALLELISM = 4
 
@@ -23,11 +25,13 @@ internal actual fun stableImageLoaderContext(context: PlatformContext): Platform
 actual fun createImageLoader(
     context: PlatformContext,
     httpClient: HttpClient,
-    serverConfigRepository: ServerConfigRepository
+    serverConfigRepository: ServerConfigRepository,
+    deferDiskCacheDirectoryCreation: Boolean
 ): ManagedImageLoader {
+    val diskCache = imageDiskCacheInitializer(FileSystem.SYSTEM, deferDiskCacheDirectoryCreation) {
+        context.cacheDir.toOkioPath() / "immichgallery_images"
+    }
     val imageClient = buildAndroidImageClient(serverConfigRepository)
-    val cacheDirectory = context.cacheDir.toOkioPath() / "immichgallery_images"
-    FileSystem.SYSTEM.createDirectories(cacheDirectory)
     val imageLoader = ImageLoader.Builder(context)
         .components {
             add(OkHttpNetworkFetcherFactory(imageClient))
@@ -40,12 +44,7 @@ actual fun createImageLoader(
                 .build()
         }
         .diskCachePolicy(CachePolicy.ENABLED)
-        .diskCache {
-            DiskCache.Builder()
-                .directory(cacheDirectory)
-                .maxSizePercent(0.20)
-                .build()
-        }
+        .diskCache(diskCache)
         .build()
     return ManagedImageLoader(
         imageLoader = imageLoader,
@@ -62,13 +61,11 @@ internal fun buildAndroidImageClient(
 ): OkHttpClient = OkHttpClient.Builder()
         .followRedirects(false)
         .followSslRedirects(false)
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(60, TimeUnit.SECONDS)
         .addInterceptor { chain ->
             val session = serverConfigRepository.currentSession()
-            val request = if (session.apiKey.isBlank() || !isExactConfiguredOrigin(
-                    requestUrl = io.ktor.http.Url(chain.request().url.toString()),
-                    configuredServerUrl = session.serverUrl
-                )
-            ) {
+            val request = if (session.apiKey.isBlank() || !chain.request().url.matchesServerOrigin(session.serverUrl)) {
                 chain.request()
             } else {
                 chain.request()
@@ -79,3 +76,9 @@ internal fun buildAndroidImageClient(
             chain.proceed(request)
         }
         .build()
+
+internal fun HttpUrl.matchesServerOrigin(serverUrl: String): Boolean {
+    val origin = serverUrl.toHttpUrlOrNull() ?: return false
+    // OkHttp canonicalizes host names and supplies the effective port for both URLs.
+    return scheme == origin.scheme && host == origin.host && port == origin.port
+}

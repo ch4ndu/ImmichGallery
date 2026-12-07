@@ -202,17 +202,12 @@ private fun SearchCameraEditor(
     LaunchedEffect(Unit) {
         onLoadSuggestions(SearchSuggestionRequest(SearchSuggestionType.CAMERA_MAKE))
     }
-    LaunchedEffect(make) {
+    val parentRequest = SearchSuggestionRequest(SearchSuggestionType.CAMERA_MODEL, make = make)
+    val childRequest = SearchSuggestionRequest(SearchSuggestionType.LENS_MODEL, make = make, model = model)
+    LaunchedEffect(parentRequest, childRequest) {
         if (make != null) {
-            onLoadSuggestions(SearchSuggestionRequest(SearchSuggestionType.CAMERA_MODEL, make = make))
-            onLoadSuggestions(SearchSuggestionRequest(SearchSuggestionType.LENS_MODEL, make = make))
-        }
-    }
-    LaunchedEffect(make, model) {
-        if (make != null && model != null) {
-            onLoadSuggestions(
-                SearchSuggestionRequest(SearchSuggestionType.LENS_MODEL, make = make, model = model)
-            )
+            onLoadSuggestions(parentRequest)
+            onLoadSuggestions(childRequest)
         }
     }
     SearchSuggestionPicker(
@@ -226,14 +221,14 @@ private fun SearchCameraEditor(
         SearchSuggestionPicker(
             label = stringResource(Res.string.search_camera_model),
             selected = criteria.model,
-            optionState = suggestionOptions[SearchSuggestionType.CAMERA_MODEL],
+            optionState = suggestionOptions[SearchSuggestionType.CAMERA_MODEL]?.takeIf { it.request == parentRequest.normalized() },
             onSelected = { onCriteriaChange(criteria.withCameraModel(it)) },
             onRetry = { onRetrySuggestions(SearchSuggestionType.CAMERA_MODEL) }
         )
         SearchSuggestionPicker(
             label = stringResource(Res.string.search_camera_lens),
             selected = criteria.lensModel,
-            optionState = suggestionOptions[SearchSuggestionType.LENS_MODEL],
+            optionState = suggestionOptions[SearchSuggestionType.LENS_MODEL]?.takeIf { it.request == childRequest.normalized() },
             onSelected = { onCriteriaChange(criteria.copy(lensModel = it)) },
             onRetry = { onRetrySuggestions(SearchSuggestionType.LENS_MODEL) }
         )
@@ -253,17 +248,12 @@ private fun SearchLocationEditor(
     LaunchedEffect(Unit) {
         onLoadSuggestions(SearchSuggestionRequest(SearchSuggestionType.COUNTRY))
     }
-    LaunchedEffect(country) {
+    val parentRequest = SearchSuggestionRequest(SearchSuggestionType.STATE, country = country)
+    val childRequest = SearchSuggestionRequest(SearchSuggestionType.CITY, country = country, state = state)
+    LaunchedEffect(parentRequest, childRequest) {
         if (country != null) {
-            onLoadSuggestions(SearchSuggestionRequest(SearchSuggestionType.STATE, country = country))
-            onLoadSuggestions(SearchSuggestionRequest(SearchSuggestionType.CITY, country = country))
-        }
-    }
-    LaunchedEffect(country, state) {
-        if (country != null && state != null) {
-            onLoadSuggestions(
-                SearchSuggestionRequest(SearchSuggestionType.CITY, country = country, state = state)
-            )
+            onLoadSuggestions(parentRequest)
+            onLoadSuggestions(childRequest)
         }
     }
     SearchSuggestionPicker(
@@ -277,14 +267,14 @@ private fun SearchLocationEditor(
         SearchSuggestionPicker(
             label = stringResource(Res.string.search_location_state),
             selected = criteria.state,
-            optionState = suggestionOptions[SearchSuggestionType.STATE],
+            optionState = suggestionOptions[SearchSuggestionType.STATE]?.takeIf { it.request == parentRequest.normalized() },
             onSelected = { onCriteriaChange(criteria.withState(it)) },
             onRetry = { onRetrySuggestions(SearchSuggestionType.STATE) }
         )
         SearchSuggestionPicker(
             label = stringResource(Res.string.search_location_city),
             selected = criteria.city,
-            optionState = suggestionOptions[SearchSuggestionType.CITY],
+            optionState = suggestionOptions[SearchSuggestionType.CITY]?.takeIf { it.request == childRequest.normalized() },
             onSelected = { onCriteriaChange(criteria.copy(city = it)) },
             onRetry = { onRetrySuggestions(SearchSuggestionType.CITY) }
         )
@@ -302,11 +292,13 @@ private fun SearchSuggestionPicker(
     var query by remember(label) { mutableStateOf("") }
     val values = optionState?.state?.valueOrNull().orEmpty()
     val showUnknown = shouldShowUnknownSuggestion(values, selected)
-    val filtered by produceState(emptyList<SearchSuggestion>(), values, query) {
-        value = withContext(Dispatchers.Default) {
-            val normalized = query.trim()
-            if (normalized.isEmpty()) values else values.filter {
-                (it as? SearchSuggestion.Value)?.value?.contains(normalized, ignoreCase = true) == true
+    val filtered by key(optionState?.request) {
+        produceState(emptyList<SearchSuggestion.Value>(), values, query) {
+            value = withContext(Dispatchers.Default) {
+                val normalized = query.trim()
+                values.filterIsInstance<SearchSuggestion.Value>().filter {
+                    it.value.contains(normalized, ignoreCase = true)
+                }
             }
         }
     }
@@ -344,8 +336,7 @@ private fun SearchSuggestionPicker(
         else -> Unit
     }
     LazyColumn(modifier = Modifier.fillMaxWidth().heightIn(max = Dimens.albumCoverHeight)) {
-        items(filtered, key = { it.suggestionKey }) { suggestion ->
-            val value = (suggestion as? SearchSuggestion.Value)?.value ?: return@items
+        items(filtered, key = { it.value }) { (value) ->
             SearchRadioRow(
                 label = value,
                 selected = selected == SearchOptionalValue.Exact(value),
@@ -646,9 +637,3 @@ private fun SearchUnavailablePreference(
 
 private fun SearchOptionalValue<String>.exactValueOrNull(): String? =
     (this as? SearchOptionalValue.Exact<String>)?.value
-
-private val SearchSuggestion.suggestionKey: String
-    get() = when (this) {
-        SearchSuggestion.Unknown -> "unknown"
-        is SearchSuggestion.Value -> value
-    }

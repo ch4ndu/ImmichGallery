@@ -46,6 +46,7 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -92,21 +93,20 @@ fun ScrollbarOverlay(
     yearMarkers: List<YearMarker> = emptyList(),
     content: @Composable () -> Unit
 ) {
-    val scrollFraction by remember {
+    val latestFractionProvider by rememberUpdatedState(scrollFractionProvider)
+    val scrollFraction by remember(listState, estimatedItemCount) {
         derivedStateOf {
-            val raw = scrollFractionProvider?.invoke()
+            val raw = latestFractionProvider?.invoke()
                 ?: listState.layoutInfo.scrollFraction(estimatedItemCount)
             (raw / SCROLL_FRACTION_STEP).toInt() * SCROLL_FRACTION_STEP
         }
     }
 
-    val totalItems by remember(estimatedItemCount) {
+    val totalItems by remember(listState, estimatedItemCount) {
         derivedStateOf { estimatedItemCount ?: listState.layoutInfo.totalItemsCount }
     }
-    val showScrollbar by remember(estimatedItemCount) {
-        derivedStateOf {
-            (estimatedItemCount ?: listState.layoutInfo.totalItemsCount) >= MIN_ITEMS_FOR_SCROLLBAR
-        }
+    val showScrollbar by remember(listState, estimatedItemCount) {
+        derivedStateOf { totalItems >= MIN_ITEMS_FOR_SCROLLBAR }
     }
 
     ScrollbarLayout(
@@ -138,15 +138,15 @@ fun ScrollbarOverlay(
     yearMarkers: List<YearMarker> = emptyList(),
     content: @Composable () -> Unit
 ) {
-    val scrollFraction by remember {
+    val scrollFraction by remember(gridState) {
         derivedStateOf {
             val fraction = gridState.layoutInfo.scrollFraction()
             (fraction / SCROLL_FRACTION_STEP).toInt() * SCROLL_FRACTION_STEP
         }
     }
 
-    val totalItems by remember { derivedStateOf { gridState.layoutInfo.totalItemsCount } }
-    val showScrollbar by remember { derivedStateOf { totalItems >= MIN_ITEMS_FOR_SCROLLBAR } }
+    val totalItems by remember(gridState) { derivedStateOf { gridState.layoutInfo.totalItemsCount } }
+    val showScrollbar by remember(gridState) { derivedStateOf { totalItems >= MIN_ITEMS_FOR_SCROLLBAR } }
 
     ScrollbarLayout(
         scrollFraction = scrollFraction,
@@ -176,15 +176,15 @@ fun ScrollbarOverlay(
     yearMarkers: List<YearMarker> = emptyList(),
     content: @Composable () -> Unit
 ) {
-    val scrollFraction by remember {
+    val scrollFraction by remember(staggeredGridState) {
         derivedStateOf {
             val fraction = staggeredGridState.layoutInfo.scrollFraction()
             (fraction / SCROLL_FRACTION_STEP).toInt() * SCROLL_FRACTION_STEP
         }
     }
 
-    val totalItems by remember { derivedStateOf { staggeredGridState.layoutInfo.totalItemsCount } }
-    val showScrollbar by remember { derivedStateOf { totalItems >= MIN_ITEMS_FOR_SCROLLBAR } }
+    val totalItems by remember(staggeredGridState) { derivedStateOf { staggeredGridState.layoutInfo.totalItemsCount } }
+    val showScrollbar by remember(staggeredGridState) { derivedStateOf { totalItems >= MIN_ITEMS_FOR_SCROLLBAR } }
 
     ScrollbarLayout(
         scrollFraction = scrollFraction,
@@ -305,7 +305,7 @@ private fun ScrollbarHandle(
             )
         }
     }
-    val handleOffsetPx = if (isDragging) rawHandleOffsetPx else handleAnimatable.value
+    val handleOffsetPx = { if (isDragging) rawHandleOffsetPx else handleAnimatable.value }
 
     // Label + haptics
     val label = if (isDragging && labelProvider != null) labelProvider(currentFraction) else null
@@ -490,7 +490,7 @@ private fun BoxScope.ScrollbarYearMarkers(
 
 @Composable
 private fun BoxScope.ScrollbarThumb(
-    handleOffsetPx: Int,
+    handleOffsetPx: () -> Int,
     handleClipOffsetPx: Int,
     handleColor: Color,
     handleIconColor: Color,
@@ -507,7 +507,7 @@ private fun BoxScope.ScrollbarThumb(
         shadowElevation = Dimens.scrollbarHandleElevation,
         modifier = Modifier
             .align(Alignment.TopEnd)
-            .offset { IntOffset(x = handleClipOffsetPx, y = handleOffsetPx) }
+            .offset { IntOffset(x = handleClipOffsetPx, y = handleOffsetPx()) }
             .size(Dimens.scrollbarHandleSize)
             .excludeFromSystemGestures()
             .semantics(mergeDescendants = true) {
@@ -542,7 +542,7 @@ private fun BoxScope.ScrollbarThumb(
 @Composable
 private fun BoxScope.ScrollbarDragBubble(
     label: String?,
-    handleOffsetPx: Int,
+    handleOffsetPx: () -> Int,
     handleSizePx: Float,
     bubbleVerticalOffsetPx: Int,
     bubbleBackground: Color,
@@ -554,7 +554,7 @@ private fun BoxScope.ScrollbarDragBubble(
             .align(Alignment.TopEnd)
             .offset {
                 val bubbleCenterOffset =
-                    handleOffsetPx + (handleSizePx / 2).toInt() - bubbleVerticalOffsetPx
+                    handleOffsetPx() + (handleSizePx / 2).toInt() - bubbleVerticalOffsetPx
                 IntOffset(0, bubbleCenterOffset)
             }
             .padding(

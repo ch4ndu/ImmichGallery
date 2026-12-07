@@ -169,6 +169,40 @@ class RowPackingTest {
         assertEquals(100f, rows.single().rowHeight)
     }
 
+    @Test
+    fun nonFiniteLayoutDimensionsProduceNoRows() {
+        val assets = listOf(asset("a", 1f))
+        for (bad in listOf(Float.NaN, Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY)) {
+            fun pack(width: Float = 200f, target: Float = 100f, gap: Float = 2f, max: Float = 300f, min: Float = 0f) =
+                packIntoRows(assets, availableWidth = width, targetRowHeight = target, spacing = gap,
+                    maxRowHeight = max, minCompleteRowHeight = min)
+            assertTrue(pack(width = bad).isEmpty())
+            assertTrue(pack(target = bad).isEmpty())
+            assertTrue(pack(gap = bad).isEmpty())
+            assertTrue(pack(max = bad).isEmpty())
+            assertTrue(pack(min = bad).isEmpty())
+        }
+    }
+
+    @Test
+    fun invalidAspectsPackAndRenderAsSquares() {
+        val assets = listOf(Float.NaN, Float.POSITIVE_INFINITY, -1f, 0f).mapIndexed { i, ratio -> asset("$i", ratio) }
+        val rows = packIntoRows(assets, availableWidth = 200f, targetRowHeight = 100f, spacing = 0f)
+        assertEquals(listOf(100f, 100f), rows.map { it.rowHeight })
+        assertEquals(List(4) { 1f }, rows.flatMap { it.photos }.map { it.asset.aspectRatio })
+    }
+
+    @Test
+    fun wideGapsSplitBeforeACompletedOrMinimumCountRowLosesItsPhotoWidth() {
+        val assets = List(5) { asset("$it", 1f) }
+        for (gap in listOf(50f, 100f, 125f)) {
+            val rows = packIntoRows(assets, availableWidth = 100f, targetRowHeight = 5f,
+                spacing = gap, minCompleteRowPhotos = 3)
+            assertEquals(assets.map { it.id }, rows.flatMap { it.assetIds() })
+            assertTrue(rows.all { it.rowHeight.isFinite() && it.rowHeight > 0f && (it.photos.size - 1) * gap < 100f })
+        }
+    }
+
     private fun asset(id: String, aspectRatio: Float): Asset =
         Asset(
             id = id,

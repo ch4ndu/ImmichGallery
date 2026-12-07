@@ -1,11 +1,16 @@
 package com.udnahc.immichgallery.data.repository
 
 import androidx.room.Room
+import androidx.room.execSQL
 import androidx.room.immediateTransaction
 import androidx.room.useWriterConnection
 import androidx.sqlite.driver.bundled.BundledSQLiteDriver
 import com.udnahc.immichgallery.data.local.AppDatabase
 import com.udnahc.immichgallery.data.local.MIGRATION_1_2
+import com.udnahc.immichgallery.data.local.dao.AssetDao
+import com.udnahc.immichgallery.data.local.dao.DetailMosaicCacheDao
+import com.udnahc.immichgallery.data.local.entity.DetailMosaicAssignmentEntity
+import com.udnahc.immichgallery.data.local.entity.SyncMetadataEntity
 import com.udnahc.immichgallery.data.local.entity.AlbumAssetCrossRef
 import com.udnahc.immichgallery.data.local.entity.AlbumEntity
 import com.udnahc.immichgallery.data.local.entity.AssetEntity
@@ -61,6 +66,7 @@ class AlbumRepositoryJvmTest {
             respond(body, headers = jsonHeaders)
         }
         withRepository(engine) {
+            database.timelineDao().upsertBuckets(listOf(TimelineBucketEntity("2026-01", "", 2, 0)))
             seedAlbumRefs("album-1", listOf("edited" to 0, "plain" to 1))
             database.assetDao().upsertAssets(listOf(
                 assetEntity("edited").copy(fileName = "edited.jpg", isEdited = true, editsResolved = true, aspectRatio = 0.75f),
@@ -296,6 +302,7 @@ class AlbumRepositoryJvmTest {
 
             val result = timelineRepository.syncAllBucketAssets(metadata.buckets).getOrThrow()
             assertTrue(result.failedBucketIds.isEmpty())
+            database.timelineDao().upsertBuckets(listOf(TimelineBucketEntity("2026-02", "", 1, 1)))
             timelineRepository.syncBucketAssets("2026-02").getOrThrow()
 
             val asset = database.assetDao().getTimelineAssets("2026-02").single()
@@ -355,6 +362,7 @@ class AlbumRepositoryJvmTest {
             assertEquals(listOf("2026-01"), staleMetadata.buckets.map { it.timeBucket })
             val result = timelineRepository.syncAllBucketAssets(staleMetadata.buckets).getOrThrow()
             assertTrue(result.failedBucketIds.isEmpty())
+            database.timelineDao().upsertBuckets(listOf(TimelineBucketEntity("2026-02", "", 1, 1)))
             timelineRepository.syncBucketAssets("2026-02").getOrThrow()
 
             val asset = database.assetDao().getTimelineAssets("2026-02").single()
@@ -480,6 +488,7 @@ class AlbumRepositoryJvmTest {
                 timelineRepository.clearCacheForSessionMutation()
                 database.assetDao().clearAll()
             }
+            timelineRepository.syncBuckets().getOrThrow()
             timelineRepository.syncBucketAssets("2026-02").getOrThrow()
 
             val asset = database.assetDao().getTimelineAssets("2026-02").single()
@@ -523,6 +532,7 @@ class AlbumRepositoryJvmTest {
             val result = timelineRepository.syncAllBucketAssets(newer.buckets).getOrThrow()
             assertTrue(result.failedBucketIds.isEmpty())
             assertTrue(database.assetDao().getAssetsByIds(listOf("edited")).isEmpty())
+            database.timelineDao().upsertBuckets(listOf(TimelineBucketEntity("2026-03", "", 1, 1)))
             timelineRepository.syncBucketAssets("2026-03").getOrThrow()
 
             val asset = database.assetDao().getTimelineAssets("2026-03").single()
@@ -656,6 +666,9 @@ class AlbumRepositoryJvmTest {
             respond(body, headers = jsonHeaders)
         }
         withRepository(engine) {
+            database.timelineDao().upsertBuckets(idsByBucket.entries.mapIndexed { i, (bucket, ids) ->
+                TimelineBucketEntity(bucket, "", ids.size, i)
+            })
             database.assetDao().upsertAssets(idsByBucket.values.flatten().map { id ->
                 assetEntity(id).copy(isEdited = true, editsResolved = true, aspectRatio = 0.75f)
             })
@@ -762,6 +775,84 @@ class AlbumRepositoryJvmTest {
             assertTrue(prepared.last().editsResolved)
             assertEquals(0.5f, prepared.first().aspectRatio)
             assertEquals(0.5f, prepared.last().aspectRatio)
+        }
+    }
+
+    @Test
+    fun newlyResolvedFlagWritesBatchOnlyTheIdsThatChanged() = runTest {
+        withRepository(albumAssetEngine()) {
+            val rows = List(502) { assetEntity("edit-$it").copy(isEdited = true, editsResolved = it == 0) }
+            val dao = database.assetDao()
+            dao.upsertAssets(rows)
+            val batches = mutableListOf<List<String>>()
+            val recordingDao = object : AssetDao by dao {
+                override suspend fun markEditsResolved(assetIds: List<String>) {
+                    batches.add(assetIds)
+                    dao.markEditsResolved(assetIds)
+                }
+            }
+            database.useWriterConnection { writer ->
+                writer.immediateTransaction {
+                    recordingDao.markNewlyResolvedDetailEdits(
+                        rows.associateBy { it.id },
+                        rows.map { it.copy(editsResolved = true) }
+                    )
+                }
+            }
+            assertEquals(listOf(500, 1), batches.map { it.size })
+            assertEquals(rows.drop(1).map { it.id }, batches.flatten())
+            assertTrue(dao.getAssetsByIds(listOf(rows.last().id)).single().editsResolved)
+        }
+    }
+
+    @Test
+    fun equalResolvedAspectIsPersistedByAlbumPageAndFullRefreshWithoutClearingMosaic() = runTest {
+        var editRequests = 0
+        val image = assetDetail("edited", isEdited = true)
+        val engine = MockEngine { request ->
+            val body = when (request.url.encodedPath) {
+                "/api/albums/album-1" -> albumDetail()
+                "/api/search/metadata" -> """{"assets":{"items":[$image,{"id":"plain"}]}}"""
+                "/api/assets/edited/edits" -> {
+                    editRequests++
+                    """{"edits":[{"action":"rotate","parameters":{"angle":180}}]}"""
+                }
+                else -> error("Unexpected album request ${request.url}")
+            }
+            respond(body, headers = jsonHeaders)
+        }
+        withRepository(engine) {
+            seedAlbumRefs("album-1", listOf("edited" to 0, "plain" to 1))
+            val approximate = assetEntity("edited").copy(fileName = "edited.jpg", isEdited = true, aspectRatio = 2f)
+            val mosaic = database.detailMosaicCacheDao()
+            val assignment = DetailMosaicAssignmentEntity(
+                "ALBUM", "album-1", "DAY", 4, 0, "section", "families", "fingerprint", "[]", 1
+            )
+            mosaic.upsertAssignments(listOf(assignment))
+            database.rejectDetailRefWrites("album_asset_refs")
+            database.useWriterConnection { writer ->
+                writer.execSQL("""CREATE TRIGGER reject_unnecessary_asset_update BEFORE UPDATE ON assets
+                    WHEN OLD.id = 'plain' OR (OLD.editsResolved = 1 AND NEW.editsResolved = 1)
+                    BEGIN SELECT RAISE(ABORT, 'unexpected asset update'); END""")
+            }
+            val refreshes = listOf<suspend () -> Boolean>(
+                { repository.syncAlbumAssetsPage("album-1", page = 1).getOrThrow().changed },
+                { repository.syncAllAlbumAssets("album-1").getOrThrow().changed }
+            )
+            for (refresh in refreshes) {
+                database.assetDao().upsertAssets(listOf(approximate))
+                val requestsBefore = editRequests
+                assertEquals(false, refresh())
+                assertEquals(requestsBefore + 1, editRequests)
+                assertEquals(
+                    listOf(approximate.copy(editsResolved = true), assetEntity("plain")),
+                    database.albumDao().getAlbumAssets("album-1")
+                )
+                assertEquals(listOf(assignment), mosaic.getAssignments("ALBUM", "album-1", "DAY", 4, "families"))
+
+                assertEquals(false, refresh())
+                assertEquals(requestsBefore + 1, editRequests)
+            }
         }
     }
 
@@ -949,8 +1040,137 @@ class AlbumRepositoryJvmTest {
         }
     }
 
+    @Test
+    fun topLevelOnlyEditKeepsTheCachedTimelineBucketUntilOrientedExifIsAvailable() = runTest {
+        var exif = ""
+        var editRequests = 0
+        val engine = MockEngine { request ->
+            val body = when (request.url.encodedPath) {
+                "/api/server/version" -> serverVersion
+                "/api/timeline/bucket" -> timelineBucket(listOf("new", "edited"))
+                "/api/assets/edited" ->
+                    """{"id":"edited","isEdited":true,"width":400,"height":200$exif}"""
+                "/api/assets/edited/edits" -> {
+                    editRequests++
+                    """{"edits":[{"action":"rotate","parameters":{"angle":90}}]}"""
+                }
+                else -> error("Unexpected Timeline request")
+            }
+            respond(body, headers = jsonHeaders)
+        }
+        withRepository(engine) {
+            seedTimelineEditedAsset()
+            database.assetDao().refreshTimelineBucketSnapshots(listOf("2026-01"))
+            val before = database.assetDao().getTimelineAssets("2026-01")
+            val snapshot = database.timelineDao().getAllBucketSnapshots().single()
+
+            assertTrue(timelineRepository.syncBucketAssets("2026-01").isFailure)
+            assertEquals(before, database.assetDao().getTimelineAssets("2026-01"))
+            assertEquals(listOf(snapshot), database.timelineDao().getAllBucketSnapshots())
+            assertTrue(database.assetDao().getAssetsByIds(listOf("new")).isEmpty())
+            assertEquals(0, editRequests)
+
+            exif = ""","exifInfo":{"exifImageWidth":400,"exifImageHeight":200,"orientation":"6"}"""
+            assertTrue(timelineRepository.syncBucketAssets("2026-01").getOrThrow().changed)
+            val edited = database.assetDao().getAssetsByIds(listOf("edited")).single()
+            assertEquals(2f, edited.aspectRatio)
+            assertTrue(edited.editsResolved)
+            assertEquals(1, editRequests)
+        }
+    }
+
+    @Test
+    fun deletedBucketCannotBeRecreatedByItsInFlightResponse() = runTest {
+        val fetching = CompletableDeferred<Unit>()
+        val resume = CompletableDeferred<Unit>()
+        val engine = MockEngine { request ->
+            val body = when (request.url.encodedPath) {
+                "/api/server/version" -> serverVersion
+                "/api/timeline/buckets" -> "[]"
+                "/api/timeline/bucket" -> {
+                    fetching.complete(Unit)
+                    resume.await()
+                    timelineBucket(listOf("late"))
+                }
+                else -> error("Unexpected Timeline request")
+            }
+            respond(body, headers = jsonHeaders)
+        }
+        withRepository(engine) {
+            seedTimelineEditedAsset()
+            val pending = async { timelineRepository.syncBucketAssets("2026-01").getOrThrow() }
+            fetching.await()
+            try {
+                assertEquals(setOf("2026-01"), timelineRepository.syncBuckets().getOrThrow().removedBucketIds)
+            } finally {
+                resume.complete(Unit)
+            }
+            assertEquals(false, pending.await().changed)
+            assertTrue(database.timelineDao().getBuckets().isEmpty())
+            assertTrue(database.timelineDao().getTimelineAssetIds("2026-01").isEmpty())
+            assertTrue(database.timelineDao().getAllBucketSnapshots().isEmpty())
+            assertTrue(database.assetDao().getAssetsByIds(listOf("late")).isEmpty())
+        }
+    }
+
+    @Test
+    fun fullAlbumRefreshComparesAgainstTheLastCommittedRefsAndKeepsListMetadata() = runTest {
+        val fetching = CompletableDeferred<Unit>()
+        val resume = CompletableDeferred<Unit>()
+        val engine = MockEngine { request ->
+            val body = when (request.url.encodedPath) {
+                "/api/albums/album-1" -> albumDetail()
+                "/api/search/metadata" -> {
+                    fetching.complete(Unit)
+                    resume.await()
+                    searchPage(listOf("original" to "IMAGE"))
+                }
+                else -> error("Unexpected Album request")
+            }
+            respond(body, headers = jsonHeaders)
+        }
+        withRepository(engine) {
+            seedAlbumRefs("album-1", listOf("original" to 0))
+            val pending = async { repository.syncAllAlbumAssets("album-1").getOrThrow() }
+            fetching.await()
+            try {
+                database.useWriterConnection { writer ->
+                    writer.immediateTransaction {
+                        seedAlbumRefs("album-1", listOf("intervening" to 0))
+                        val row = requireNotNull(database.albumDao().getAlbum("album-1"))
+                        database.albumDao().upsertAlbums(listOf(row.copy(thumbnailAssetId = "new-cover", updatedAt = "new-time")))
+                    }
+                }
+            } finally {
+                resume.complete(Unit)
+            }
+            assertTrue(pending.await().changed)
+            assertEquals(listOf("original"), database.albumDao().getAlbumAssetRefOrders("album-1").map { it.assetId })
+            val row = requireNotNull(database.albumDao().getAlbum("album-1"))
+            assertEquals("new-cover", row.thumbnailAssetId)
+            assertEquals("new-time", row.updatedAt)
+        }
+    }
+
+    @Test
+    fun removedAlbumsClearOwnerCachesAndFreshnessInBoundedBatches() = runTest {
+        val batches = mutableListOf<List<String>>()
+        val ids = List(501) { "album-$it" }
+        withRepository(MockEngine { respond("[]", headers = jsonHeaders) }, batches) {
+            database.albumDao().upsertAlbums(ids.map { AlbumEntity(it, it, 0, null, "") })
+            seedRemovedOwnerRows(database, "ALBUM", "album:", ids)
+
+            repository.syncAlbums().getOrThrow()
+
+            assertEquals(listOf(500, 1), batches.map { it.size })
+            assertEquals(ids.toSet(), batches.flatten().toSet())
+            assertRemovedOwnerRowsCleared(database, "ALBUM", "album:", ids)
+        }
+    }
+
     private suspend fun withRepository(
         engine: MockEngine,
+        ownerClearBatches: MutableList<List<String>>? = null,
         block: suspend RepositoryHarness.() -> Unit
     ) {
         val tempDir = Files.createTempDirectory("immichgallery-album-test").toFile()
@@ -976,7 +1196,7 @@ class AlbumRepositoryJvmTest {
             syncMetadataDao = database.syncMetadataDao(),
             serverConfigRepository = config,
             editsEnricher = editsEnricher,
-            detailMosaicCacheDao = database.detailMosaicCacheDao(),
+            detailMosaicCacheDao = database.detailMosaicCacheDao().recordOwnerClearBatches(ownerClearBatches),
             sessionStateRepository = session
         )
         val timelineRepository = TimelineRepository(
@@ -1003,6 +1223,7 @@ class AlbumRepositoryJvmTest {
     )
 
     private suspend fun RepositoryHarness.seedTimelineEditedAsset() {
+        database.timelineDao().upsertBuckets(listOf(TimelineBucketEntity("2026-01", "", 1, 0)))
         database.assetDao().upsertAssets(listOf(
             assetEntity("edited").copy(fileName = "edited.jpg", isEdited = true, editsResolved = true, aspectRatio = 0.5f)
         ))
@@ -1010,7 +1231,7 @@ class AlbumRepositoryJvmTest {
     }
 
     private fun assetDetail(id: String, isEdited: Boolean): String =
-        """{"id":"$id","type":"IMAGE","originalFileName":"$id.jpg","isEdited":$isEdited,"width":400,"height":200}"""
+        """{"id":"$id","type":"IMAGE","originalFileName":"$id.jpg","isEdited":$isEdited,"width":400,"height":200,"exifInfo":{"exifImageWidth":400,"exifImageHeight":200}}"""
 
     private fun timelineBucket(ids: List<String>): String {
         fun column(value: String) = ids.joinToString(",", "[", "]") { value }
@@ -1091,5 +1312,41 @@ class AlbumRepositoryJvmTest {
             HttpHeaders.ContentType,
             ContentType.Application.Json.toString()
         )
+    }
+}
+
+internal suspend fun AppDatabase.rejectDetailRefWrites(table: String) {
+    useWriterConnection { writer ->
+        for (operation in listOf("INSERT", "UPDATE", "DELETE")) {
+            writer.execSQL("""CREATE TRIGGER reject_ref_$operation BEFORE $operation ON $table
+                BEGIN SELECT RAISE(ABORT, 'unexpected owner ref write'); END""")
+        }
+    }
+}
+
+internal fun DetailMosaicCacheDao.recordOwnerClearBatches(batches: MutableList<List<String>>?): DetailMosaicCacheDao {
+    if (batches == null) return this
+    val delegate = this
+    return object : DetailMosaicCacheDao by delegate {
+        override suspend fun clearOwnerCaches(ownerType: String, ownerIds: List<String>) {
+            batches.add(ownerIds)
+            delegate.clearOwnerCaches(ownerType, ownerIds)
+        }
+    }
+}
+
+internal suspend fun seedRemovedOwnerRows(database: AppDatabase, ownerType: String, prefix: String, ids: List<String>) {
+    database.detailMosaicCacheDao().upsertAssignments(ids.map { id ->
+        DetailMosaicAssignmentEntity(ownerType, id, "DAY", 4, 0, "section", "families", "fingerprint", "[]", 1)
+    })
+    for (id in listOf(ids.first(), ids.last())) {
+        database.syncMetadataDao().upsert(SyncMetadataEntity("$prefix$id", 1L))
+    }
+}
+
+internal suspend fun assertRemovedOwnerRowsCleared(database: AppDatabase, ownerType: String, prefix: String, ids: List<String>) {
+    for (id in listOf(ids.first(), ids.last())) {
+        assertTrue(database.detailMosaicCacheDao().getAssignments(ownerType, id, "DAY", 4, "families").isEmpty())
+        assertEquals(null, database.syncMetadataDao().getLastSyncedAt("$prefix$id"))
     }
 }

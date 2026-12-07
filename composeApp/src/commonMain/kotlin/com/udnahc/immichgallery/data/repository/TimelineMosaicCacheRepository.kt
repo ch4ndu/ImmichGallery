@@ -1,5 +1,12 @@
 package com.udnahc.immichgallery.data.repository
 
+import androidx.room.deferredTransaction
+import androidx.room.immediateTransaction
+import androidx.room.useReaderConnection
+import androidx.room.useWriterConnection
+import com.udnahc.immichgallery.data.local.AppDatabase
+import com.udnahc.immichgallery.data.local.dao.SQLITE_IN_QUERY_CHUNK_SIZE
+import com.udnahc.immichgallery.data.local.dao.getTimelineSkeletonRowsForBuckets
 import com.udnahc.immichgallery.data.local.dao.AssetDao
 import com.udnahc.immichgallery.data.local.dao.TimelineDao
 import com.udnahc.immichgallery.data.local.dao.TimelineMosaicSkeletonRows
@@ -26,6 +33,7 @@ import com.udnahc.immichgallery.domain.model.TimelineMosaicBucketSkeleton
 import com.udnahc.immichgallery.domain.model.TimelineMosaicSectionManifestEntry
 import com.udnahc.immichgallery.domain.model.TimelineMosaicSkeleton
 import com.udnahc.immichgallery.domain.model.TIMELINE_MOSAIC_WIDTH_QUANTUM
+import com.udnahc.immichgallery.domain.model.timelineBucketGeometryHeightForSectionHeights
 import com.udnahc.immichgallery.domain.model.timelineMosaicGroupingZoneId
 import com.udnahc.immichgallery.domain.model.displayRecordsCoverOrderedAssets
 import com.udnahc.immichgallery.domain.model.estimatePhotoGridDisplayItemsHeight
@@ -47,6 +55,7 @@ import kotlin.math.roundToInt
 import kotlin.math.abs
 
 class TimelineMosaicCacheRepository(
+    private val database: AppDatabase,
     private val timelineDao: TimelineDao,
     private val assetDao: AssetDao,
     private val serverConfigRepository: ServerConfigRepository,
@@ -69,36 +78,14 @@ class TimelineMosaicCacheRepository(
         return try {
             val familiesKey = timelineMosaicFamiliesKey(families.normalizedMosaicFamilies())
             val widthKey = timelineMosaicGeometryWidthKey(geometryRequest.availableWidth)
-            val rows = withContext(Dispatchers.IO) {
-                if (timeBuckets == null) {
-                    timelineDao.getTimelineSkeletonRows(
-                        groupMode = groupSize.apiValue,
-                        columnCount = columnCount,
-                        familiesKey = familiesKey,
-                        availableWidthKey = widthKey,
-                        geometryVersion = TIMELINE_MOSAIC_GEOMETRY_VERSION
-                    )
-                } else {
-                    timelineDao.getTimelineSkeletonRowsForBuckets(
-                        timeBuckets = timeBuckets.toList(),
-                        groupMode = groupSize.apiValue,
-                        columnCount = columnCount,
-                        familiesKey = familiesKey,
-                        availableWidthKey = widthKey,
-                        geometryVersion = TIMELINE_MOSAIC_GEOMETRY_VERSION
-                    )
-                }
-            }
-            Result.success(
-                TimelineMosaicSkeleton(
-                    validatedTimelineMosaicSkeleton(
-                        rows = rows,
-                        groupSize = groupSize,
-                        geometryRequest = geometryRequest,
-                        groupingZoneId = timelineMosaicGroupingZoneId(groupSize)
-                    )
-                )
+            val rows = database.getTimelineSkeletonRowsForBuckets(
+                timeBuckets, groupSize.apiValue, columnCount, familiesKey, widthKey, TIMELINE_MOSAIC_GEOMETRY_VERSION
             )
+            withContext(Dispatchers.Default) {
+                Result.success(TimelineMosaicSkeleton(validatedTimelineMosaicSkeleton(
+                    rows, groupSize, geometryRequest, timelineMosaicGroupingZoneId(groupSize)
+                )))
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -127,88 +114,59 @@ class TimelineMosaicCacheRepository(
             val normalizedFamilies = families.normalizedMosaicFamilies()
             val familiesKey = timelineMosaicFamiliesKey(normalizedFamilies)
             val groupMode = groupSize.apiValue
-            val rows = withContext(Dispatchers.IO) {
-                timelineDao.getMosaicAssignments(
-                    timeBuckets = timeBuckets.toList(),
-                    groupMode = groupMode,
-                    columnCount = columnCount,
-                    familiesKey = familiesKey
-                )
-            }
-            val rowsByBucketSection = rows.associateBy { it.timeBucket to it.sectionKey }
-            val geometryRowsByBucketSection = geometryRequest?.let { request ->
-                val widthKey = timelineMosaicGeometryWidthKey(request.availableWidth)
-                val maxRowHeightKey = timelineMosaicGeometryDimensionKey(request.maxRowHeight)
-                val spacingKey = timelineMosaicGeometryDimensionKey(request.spacing)
-                withContext(Dispatchers.IO) {
-                    timelineDao.getMosaicGeometry(
-                        timeBuckets = timeBuckets.toList(),
-                        groupMode = groupMode,
-                        columnCount = columnCount,
-                        familiesKey = familiesKey,
-                        availableWidthKey = widthKey,
-                        geometryVersion = TIMELINE_MOSAIC_GEOMETRY_VERSION
+            val widthKey = geometryRequest?.let { timelineMosaicGeometryWidthKey(it.availableWidth) }
+            val rows = database.useReaderConnection { reader ->
+                val chunks = timeBuckets.chunked(SQLITE_IN_QUERY_CHUNK_SIZE)
+                reader.deferredTransaction {
+                    PersistedMosaicRows(
+                        assignments = chunks.flatMap {
+                            timelineDao.getMosaicAssignments(it, groupMode, columnCount, familiesKey)
+                        },
+                        geometry = if (widthKey == null) emptyList() else chunks.flatMap {
+                            timelineDao.getMosaicGeometry(
+                                it, groupMode, columnCount, familiesKey, widthKey, TIMELINE_MOSAIC_GEOMETRY_VERSION
+                            )
+                        },
+                        bucketGeometry = if (widthKey == null) emptyList() else chunks.flatMap {
+                            timelineDao.getBucketGeometry(
+                                it, groupMode, columnCount, familiesKey, widthKey, TIMELINE_MOSAIC_GEOMETRY_VERSION
+                            )
+                        },
+                        display = if (widthKey == null || !includeDisplayCache) emptyList() else chunks.flatMap {
+                            timelineDao.getMosaicDisplayCache(
+                                it, groupMode, columnCount, familiesKey, widthKey, TIMELINE_MOSAIC_DISPLAY_CACHE_VERSION
+                            )
+                        },
+                        assets = buildMap {
+                            for (ids in chunks) putAll(assetDao.getTimelineAssetsForBuckets(ids))
+                        }
                     )
                 }
-                    .filter { it.maxRowHeightKey == maxRowHeightKey && it.spacingKey == spacingKey }
-                    .associateBy { it.timeBucket to it.sectionKey }
-            }.orEmpty()
-            val bucketGeometryRowsByBucket = geometryRequest?.let { request ->
-                val widthKey = timelineMosaicGeometryWidthKey(request.availableWidth)
-                val maxRowHeightKey = timelineMosaicGeometryDimensionKey(request.maxRowHeight)
-                val spacingKey = timelineMosaicGeometryDimensionKey(request.spacing)
-                withContext(Dispatchers.IO) {
-                    timelineDao.getBucketGeometry(
-                        timeBuckets = timeBuckets.toList(),
-                        groupMode = groupMode,
-                        columnCount = columnCount,
-                        familiesKey = familiesKey,
-                        availableWidthKey = widthKey,
-                        geometryVersion = TIMELINE_MOSAIC_GEOMETRY_VERSION
-                    )
-                }
-                    .filter { it.maxRowHeightKey == maxRowHeightKey && it.spacingKey == spacingKey }
-                    .associateBy { it.timeBucket }
-            }.orEmpty()
-            val displayRowsByBucketSection = if (includeDisplayCache && geometryRequest != null) {
-                val request = geometryRequest
-                val widthKey = timelineMosaicGeometryWidthKey(request.availableWidth)
-                val maxRowHeightKey = timelineMosaicGeometryDimensionKey(request.maxRowHeight)
-                val spacingKey = timelineMosaicGeometryDimensionKey(request.spacing)
-                withContext(Dispatchers.IO) {
-                    timelineDao.getMosaicDisplayCache(
-                        timeBuckets = timeBuckets.toList(),
-                        groupMode = groupMode,
-                        columnCount = columnCount,
-                        familiesKey = familiesKey,
-                        availableWidthKey = widthKey,
-                        displayVersion = TIMELINE_MOSAIC_DISPLAY_CACHE_VERSION
-                    )
-                }
-                    .filter { it.maxRowHeightKey == maxRowHeightKey && it.spacingKey == spacingKey }
-                    .associateBy { it.timeBucket to it.sectionKey }
-            } else {
-                emptyMap()
             }
-            val assetsByBucket = withContext(Dispatchers.IO) {
-                timeBuckets.associateWith { timeBucket -> assetDao.getTimelineAssets(timeBucket) }
-            }
-            Result.success(
-                buildTimelineMosaicCacheStatus(
+            withContext(Dispatchers.Default) {
+                val maxHeight = geometryRequest?.let { timelineMosaicGeometryDimensionKey(it.maxRowHeight) }
+                val spacing = geometryRequest?.let { timelineMosaicGeometryDimensionKey(it.spacing) }
+                Result.success(buildTimelineMosaicCacheStatus(
                     timeBuckets = timeBuckets,
                     groupSize = groupSize,
-                    assetsByBucket = assetsByBucket,
-                    rowsByBucketSection = rowsByBucketSection,
-                    geometryRowsByBucketSection = geometryRowsByBucketSection,
-                    bucketGeometryRowsByBucket = bucketGeometryRowsByBucket,
-                    displayRowsByBucketSection = displayRowsByBucketSection,
+                    assetsByBucket = rows.assets,
+                    rowsByBucketSection = rows.assignments.associateBy { it.timeBucket to it.sectionKey },
+                    geometryRowsByBucketSection = rows.geometry
+                        .filter { it.maxRowHeightKey == maxHeight && it.spacingKey == spacing }
+                        .associateBy { it.timeBucket to it.sectionKey },
+                    bucketGeometryRowsByBucket = rows.bucketGeometry
+                        .filter { it.maxRowHeightKey == maxHeight && it.spacingKey == spacing }
+                        .associateBy { it.timeBucket },
+                    displayRowsByBucketSection = rows.display
+                        .filter { it.maxRowHeightKey == maxHeight && it.spacingKey == spacing }
+                        .associateBy { it.timeBucket to it.sectionKey },
                     geometryRequired = geometryRequest != null,
                     includeDisplayCache = includeDisplayCache,
                     enabledFamilies = normalizedFamilies,
                     geometrySpacing = geometryRequest?.spacing ?: 0f,
                     baseUrl = baseUrl()
-                )
-            )
+                ))
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -343,12 +301,15 @@ class TimelineMosaicCacheRepository(
         if (timeBuckets.isEmpty()) return
         sessionStateRepository.withOperation { token ->
             sessionStateRepository.withCommit(token) {
-                withContext(Dispatchers.IO) {
-                    val ids = timeBuckets.toList()
-                    timelineDao.clearMosaicAssignmentsForBuckets(ids)
-                    timelineDao.clearMosaicDisplayCacheForBuckets(ids)
-                    timelineDao.clearMosaicGeometryForBuckets(ids)
-                    timelineDao.clearBucketGeometryForBuckets(ids)
+                database.useWriterConnection { writer ->
+                    writer.immediateTransaction {
+                        timeBuckets.chunked(SQLITE_IN_QUERY_CHUNK_SIZE).forEach { ids ->
+                            timelineDao.clearMosaicAssignmentsForBuckets(ids)
+                            timelineDao.clearMosaicDisplayCacheForBuckets(ids)
+                            timelineDao.clearMosaicGeometryForBuckets(ids)
+                            timelineDao.clearBucketGeometryForBuckets(ids)
+                        }
+                    }
                 }
             }
         }
@@ -363,14 +324,24 @@ class TimelineMosaicCacheRepository(
     }
 
     internal suspend fun clearAllForSessionMutation() {
-        withContext(Dispatchers.IO) {
-            timelineDao.clearAllTimelineMosaicAssignments()
-            timelineDao.clearAllTimelineMosaicDisplayCache()
-            timelineDao.clearAllTimelineMosaicGeometry()
-            timelineDao.clearAllTimelineBucketGeometry()
+        database.useWriterConnection { writer ->
+            writer.immediateTransaction {
+                timelineDao.clearAllTimelineMosaicAssignments()
+                timelineDao.clearAllTimelineMosaicDisplayCache()
+                timelineDao.clearAllTimelineMosaicGeometry()
+                timelineDao.clearAllTimelineBucketGeometry()
+            }
         }
     }
 }
+
+private data class PersistedMosaicRows(
+    val assignments: List<TimelineMosaicAssignmentEntity>,
+    val geometry: List<TimelineMosaicGeometryEntity>,
+    val bucketGeometry: List<TimelineBucketGeometryEntity>,
+    val display: List<TimelineMosaicDisplayCacheEntity>,
+    val assets: Map<String, List<AssetEntity>>
+)
 
 internal class StaleTimelineMosaicArtifactsException : IllegalStateException(
     "Timeline Mosaic artifacts no longer match current bucket assets"
@@ -484,15 +455,15 @@ internal fun buildTimelineMosaicCacheStatus(
         }
         if (geometryRequired) {
             val bucketGeometry = bucketGeometryRowsByBucket[timeBucket]
-            val expectedHeight = timelineGeometrySnapshotBucketHeight(
+            val expectedHeight = timelineBucketGeometryHeightForSectionHeights(
                 groupSize,
-                validatedBucketSections,
+                validatedBucketSections.map { it.placeholderHeight },
                 geometrySpacing
             )
             if (validatedBucketSections.size != expectedSections.size ||
                 bucketGeometry == null ||
                 bucketGeometry.assetFingerprint != fingerprint ||
-                abs(bucketGeometry.placeholderHeight - expectedHeight) > 0.5f
+                !bucketGeometry.matchesBucketHeight(expectedHeight, assets.size)
             ) {
                 assignmentGeometryReady = false
                 displayCacheReady = false
@@ -590,8 +561,10 @@ private fun validatedTimelineBucketSkeleton(
         ) return null
         geometry
     }
-    val expectedHeight = timelineGeometrySnapshotBucketHeight(groupSize, sections, spacing)
-    if (abs(bucketRow.placeholderHeight - expectedHeight) > 0.5f) return null
+    val expectedHeight = timelineBucketGeometryHeightForSectionHeights(
+        groupSize, sections.map { it.placeholderHeight }, spacing
+    )
+    if (!bucketRow.matchesBucketHeight(expectedHeight, assetCount)) return null
     return TimelineMosaicBucketSkeleton(
         timeBucket = bucketRow.timeBucket,
         assetCount = assetCount,
@@ -599,6 +572,13 @@ private fun validatedTimelineBucketSkeleton(
         sections = sections
     )
 }
+
+private fun TimelineBucketGeometryEntity.matchesBucketHeight(expected: Float, assetCount: Int): Boolean =
+    if (assetCount == 0) {
+        expected == 0f && placeholderHeight == 0f
+    } else {
+        expected > 0f && placeholderHeight > 0f && abs(placeholderHeight - expected) <= 0.5f
+    }
 
 private fun TimelineMosaicGeometryEntity.toDomain(): TimelineMosaicGeometrySummary =
     TimelineMosaicGeometrySummary(
@@ -630,22 +610,6 @@ private fun TimelineMosaicBucketGeometryArtifact.toDomainSummary(): TimelineBuck
         placeholderHeight = placeholderHeight,
         displayItemCount = displayItemCount
     )
-
-private fun timelineGeometrySnapshotBucketHeight(
-    groupSize: TimelineGroupSize,
-    sections: List<TimelineMosaicGeometrySummary>,
-    spacing: Float
-): Float {
-    if (sections.isEmpty()) return 0f
-    val sectionHeight = sections.sumOf { it.placeholderHeight.toDouble() }.toFloat()
-    return if (groupSize == TimelineGroupSize.DAY) {
-        sectionHeight +
-                com.udnahc.immichgallery.domain.model.PHOTO_GRID_SECTION_HEADER_HEIGHT_DP * sections.size +
-                spacing * (sections.size * 2 - 1).coerceAtLeast(0)
-    } else {
-        sections.first().placeholderHeight
-    }
-}
 
 private fun TimelineMosaicDisplayCacheEntity.toDomainOrNull(): TimelineMosaicDisplaySection? =
     try {
@@ -683,8 +647,8 @@ private val json = Json {
     ignoreUnknownKeys = true
 }
 
-private const val TIMELINE_MOSAIC_GEOMETRY_VERSION = 4
-private const val TIMELINE_MOSAIC_DISPLAY_CACHE_VERSION = 2
+internal const val TIMELINE_MOSAIC_GEOMETRY_VERSION = 5
+internal const val TIMELINE_MOSAIC_DISPLAY_CACHE_VERSION = 3
 
 internal fun timelineMosaicGeometryWidthKey(width: Float): Int =
     (width * TIMELINE_MOSAIC_WIDTH_QUANTUM).roundToInt()

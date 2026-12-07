@@ -50,6 +50,8 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -57,6 +59,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.lighthousegames.logging.KmLog
 import org.lighthousegames.logging.logging
 
@@ -596,6 +599,7 @@ class SearchViewModel internal constructor(
         val normalized = request.normalized()
         if (!force) {
             suggestionCache.value[normalized]?.let { cached ->
+                suggestionJobs.remove(normalized.type)?.cancel()
                 publishSuggestionState(
                     normalized,
                     SearchLoadState.Content(cached)
@@ -612,42 +616,38 @@ class SearchViewModel internal constructor(
             ?.state
             ?.valueOrNull()
         publishSuggestionState(normalized, SearchLoadState.Loading(previous))
-        suggestionJobs[normalized.type] = viewModelScope.launch(searchDispatcher) {
-            loadSuggestions(normalized).fold(
-                onSuccess = { suggestions ->
-                    if (isCurrentSuggestionRequest(normalized)) {
-                        suggestionCache.update { it + (normalized to suggestions) }
-                        publishSuggestionState(normalized, SearchLoadState.Content(suggestions))
-                    }
-                },
-                onFailure = { error ->
-                    log.e {
-                        "Failed to load Search suggestions type=<redacted> " +
-                            "failure=<redacted>"
-                    }
-                    if (isCurrentSuggestionRequest(normalized)) {
-                        publishSuggestionState(normalized, SearchLoadState.Error(previous))
-                    }
+        suggestionJobs[normalized.type] = viewModelScope.launch {
+            val result = withContext(searchDispatcher) { loadSuggestions(normalized) }
+            currentCoroutineContext().ensureActive()
+            val state = result.fold(
+                onSuccess = { SearchLoadState.Content(it) },
+                onFailure = {
+                    log.e { "Failed to load Search suggestions type=<redacted> failure=<redacted>" }
+                    SearchLoadState.Error(previous)
                 }
             )
+            if (publishSuggestionState(normalized, state, requireMatchingRequest = true)) {
+                result.onSuccess { suggestions -> suggestionCache.update { it + (normalized to suggestions) } }
+            }
         }
     }
 
     private fun publishSuggestionState(
         request: SearchSuggestionRequest,
-        loadState: SearchLoadState<List<SearchSuggestion>>
-    ) {
-        _state.update { current ->
-            current.copy(
-                suggestionOptions = current.suggestionOptions + (
-                    request.type to SearchSuggestionOptionState(request, loadState)
-                )
-            )
+        loadState: SearchLoadState<List<SearchSuggestion>>,
+        requireMatchingRequest: Boolean = false
+    ): Boolean {
+        while (true) {
+            val current = _state.value
+            if (requireMatchingRequest) {
+                val option = current.suggestionOptions[request.type]
+                if (option?.request != request || option.state !is SearchLoadState.Loading) return false
+            }
+            val next = current.copy(suggestionOptions = current.suggestionOptions +
+                (request.type to SearchSuggestionOptionState(request, loadState)))
+            if (_state.compareAndSet(current, next)) return true
         }
     }
-
-    private fun isCurrentSuggestionRequest(request: SearchSuggestionRequest): Boolean =
-        _state.value.suggestionOptions[request.type]?.request == request
 
     private fun executionCapabilityError(criteria: SearchCriteria): SearchUiMessage? {
         val capabilities = _state.value.serverCapabilities.valueOrNull()
@@ -693,14 +693,10 @@ class SearchViewModel internal constructor(
     private fun scheduleRows(debounce: Boolean = false) {
         layoutRunner.launch(debounce = debounce) { generation ->
             val snapshot = _state.value
-            val identity = snapshot.submittedSession?.identity() ?: return@launch
+            val session = snapshot.submittedSession ?: return@launch
             val rows = rowPacker(snapshot)
-            if (layoutRunner.isCurrent(generation)) {
-                while (true) {
-                    val current = _state.value
-                    if (!identity.matches(current)) break
-                    if (_state.compareAndSet(current, current.copy(rows = rows))) break
-                }
+            updateForSession(session) { current ->
+                current.withPackedRows(snapshot, rows, layoutRunner.isCurrent(generation))
             }
         }
     }
@@ -730,6 +726,15 @@ private fun validNextPage(
     currentPage: Int,
     consumedPages: Set<Int>
 ): Int? = candidate?.takeIf { it > currentPage && it !in consumedPages }
+
+internal fun SearchState.withPackedRows(
+    snapshot: SearchState,
+    packedRows: List<RowItem>,
+    currentGeneration: Boolean
+): SearchState =
+    if (currentGeneration && results === snapshot.results && availableWidth == snapshot.availableWidth &&
+        targetRowHeight == snapshot.targetRowHeight && rowHeightBounds == snapshot.rowHeightBounds
+    ) copy(rows = packedRows) else this
 
 private fun packSearchRows(snapshot: SearchState): List<RowItem> =
     if (snapshot.results.isNotEmpty() && snapshot.availableWidth > 0f) {

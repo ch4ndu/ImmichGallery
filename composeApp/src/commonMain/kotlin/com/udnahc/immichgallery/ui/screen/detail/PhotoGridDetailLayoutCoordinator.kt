@@ -42,7 +42,6 @@ import com.udnahc.immichgallery.domain.model.groupAssets
 import com.udnahc.immichgallery.domain.model.mosaicDisplayCacheDimensionKey
 import com.udnahc.immichgallery.domain.model.mosaicDisplayCacheFamiliesKey
 import com.udnahc.immichgallery.domain.model.mosaicDisplayCacheWidthKey
-import com.udnahc.immichgallery.domain.model.mosaicFallbackRowHeight
 import com.udnahc.immichgallery.domain.model.mosaicLayoutSpecForColumnCount
 import com.udnahc.immichgallery.domain.model.packIntoRows
 import com.udnahc.immichgallery.domain.model.resolvedRealDisplayBandsOrEmpty
@@ -64,6 +63,7 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.sync.Mutex
@@ -71,6 +71,9 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.yield
 import org.lighthousegames.logging.logging
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.TimeMark
+import kotlin.time.TimeSource
 
 data class PhotoGridDetailLayoutSnapshot(
     val assets: List<Asset>,
@@ -101,13 +104,13 @@ class PhotoGridDetailLayoutCoordinator<S>(
     private val withViewConfig: (S, ViewConfig) -> S,
     private val withDisplayItems: (S, List<PhotoGridDisplayItem>) -> S,
     private val persistTargetRowHeight: suspend (RowHeightScope, Float) -> Unit,
-    private val persistViewConfig: (ViewConfig) -> Unit,
+    private val persistViewConfig: suspend (ViewConfig) -> Unit,
     private val cacheOwnerType: DetailMosaicCacheOwnerType? = null,
     private val cacheOwnerId: String = "",
     private val isPersistentCacheComplete: () -> Boolean = { true },
     private val readPersistentCache: suspend (DetailMosaicCacheLookup) -> List<DetailMosaicCacheEntry> = { emptyList() },
     private val upsertPersistentCache: suspend (DetailMosaicCacheEntry) -> Unit = {},
-    private val readPersistentArtifacts: suspend (DetailMosaicCacheLookup, Int) -> DetailMosaicArtifacts = { lookup, _ ->
+    private val readPersistentArtifacts: suspend (DetailMosaicCacheLookup, Int, String) -> DetailMosaicArtifacts = { lookup, _, _ ->
         DetailMosaicArtifacts(displayCache = readPersistentCache(lookup))
     },
     private val upsertPersistentArtifacts: suspend (DetailMosaicArtifactsUpsert) -> Unit = { artifacts ->
@@ -119,7 +122,8 @@ class PhotoGridDetailLayoutCoordinator<S>(
     private val backgroundDispatcher: CoroutineDispatcher = Dispatchers.Default,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val sessionOperationRunner: SessionOperationRunner = DirectSessionOperationRunner,
-    private val mosaicRuntimeStateMutex: Mutex = Mutex()
+    private val mosaicRuntimeStateMutex: Mutex = Mutex(),
+    private val timeSource: TimeSource = TimeSource.Monotonic
 ) {
     private val ownerSessionEpoch = sessionOperationRunner.ownerEpochSnapshot()
     private val log = logging(logTag)
@@ -143,7 +147,7 @@ class PhotoGridDetailLayoutCoordinator<S>(
     private var deferredMosaicFlushJob: Job? = null
     private var resumeMosaicJob: Job? = null
     private var resumeRequestedAgain = false
-    private var requestedResumeDelayMs = 0L
+    private var sleepingUntil: TimeMark? = null
     private val persistentCacheRenderer = CachedPhotoGridMosaicRenderer()
     private val runtimeRenderer = RuntimePhotoGridMosaicRenderer()
     private val runtimeGroupStates =
@@ -167,14 +171,15 @@ class PhotoGridDetailLayoutCoordinator<S>(
                     // Full layouts preserve failed groups; rearm their cancelled
                     // backoff against the generation installed above.
                     val runnableIndexes = visibleBucketWindow()
-                    val retryDelayMs = runtimeGroupStates.entries
-                        .filter { (key, state) ->
-                            key.bucketIndex in runnableIndexes &&
-                                groupDisplayCache[key] == null &&
-                                state is DetailRuntimeMosaicGroupState.RetryableFailure
+                    for (entry in runtimeGroupStates.entries) {
+                        val state = entry.value
+                        if (entry.key.bucketIndex in runnableIndexes && state is DetailRuntimeMosaicGroupState.RetryableFailure) {
+                            entry.setValue(state.copy(
+                                retryAt = timeSource.markNow() + detailRetryDelayMs(state.attempts).milliseconds
+                            ))
                         }
-                        .maxOfOrNull { (_, state) -> detailRetryDelayMs(state.attempts) }
-                    if (retryDelayMs != null) scheduleIncompleteMosaicResumeLocked(delayMs = retryDelayMs)
+                    }
+                    nextVisibleRetryDelayLocked()?.let { scheduleIncompleteMosaicResumeLocked(it) }
                 }
             }
         }
@@ -199,7 +204,9 @@ class PhotoGridDetailLayoutCoordinator<S>(
 
     fun onCleared() {
         foregroundActive.value = false
-        resumeMosaicJob?.cancel()
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            mosaicRuntimeStateMutex.withLock { resumeMosaicJob?.cancel() }
+        }
         mosaicConfigPreparationCoordinator.unregister(ownerKey)
         mosaicWorkScheduler.clearActiveForegroundOwnerAsync(ownerKey)
         mosaicWorkScheduler.cancelOwnerAsync(ownerKey)
@@ -282,45 +289,53 @@ class PhotoGridDetailLayoutCoordinator<S>(
         }
     }
 
-    fun setViewConfig(config: ViewConfig) {
-        enqueueLayoutInvalidation {
+    suspend fun setViewConfig(config: ViewConfig) {
+        applyLayoutInvalidation {
             val normalized = config.normalized
             if (normalized == snapshotOf(getState()).viewConfig) {
                 false
             } else {
-                clearLayoutCachesLocked()
                 persistViewConfig(normalized)
+                clearLayoutCachesLocked()
                 updateState { state -> withViewConfig(state, normalized) }
                 true
             }
         }
     }
 
-    suspend fun prepareMosaicViewConfig(config: ViewConfig): Result<Unit> =
+    suspend fun prepareMosaicViewConfig(
+        config: ViewConfig,
+        completeAssetsOverride: List<Asset>? = null
+    ): Result<Unit> =
         sessionOperationRunner.runForOwner(ownerSessionEpoch) {
-            prepareMosaicViewConfigForSession(config)
+            prepareMosaicViewConfigForSession(config, completeAssetsOverride)
         }
 
-    private suspend fun prepareMosaicViewConfigForSession(config: ViewConfig): Result<Unit> =
-        withContext(backgroundDispatcher) {
+    private suspend fun prepareMosaicViewConfigForSession(
+        config: ViewConfig,
+        completeAssetsOverride: List<Asset>?
+    ): Result<Unit> = withContext(backgroundDispatcher) {
         val normalized = config.normalized
         if (!normalized.cacheMosaicResults || !normalized.mosaicEnabled) return@withContext Result.success(Unit)
-        val snapshot = snapshotOf(getState())
+        val current = snapshotOf(getState())
+        val snapshot = current.copy(assets = completeAssetsOverride ?: current.assets, viewConfig = normalized)
         if (snapshot.assets.isEmpty()) return@withContext Result.success(Unit)
         mosaicConfigPreparationCoordinator.cancelObsoleteWork()
-        if (!isPersistentCacheComplete()) {
+        val complete = completeAssetsOverride != null || isPersistentCacheComplete()
+        if (!complete) {
             return@withContext Result.failure(IllegalStateException("Detail Mosaic cache requires a complete owner snapshot"))
         }
         val layoutSpec =
             mosaicLayoutSpecForColumnCount(snapshot.availableWidth, normalized.mosaicColumnCount)
                 ?: return@withContext Result.failure(IllegalStateException("Detail Mosaic metrics are not ready"))
         val lookup =
-            persistentCacheLookup(snapshot.copy(viewConfig = normalized), layoutSpec.cellHeight)
+            persistentCacheLookup(snapshot, layoutSpec.cellHeight, complete)
                 ?: return@withContext Result.failure(IllegalStateException("Detail Mosaic cache is unavailable"))
+        val generation = mosaicRuntimeStateMutex.withLock { mosaicLayoutGeneration }
         runSuspendCatching {
             val groups = groupAssets(snapshot.assets, snapshot.groupSize)
             val ownerFingerprint = snapshot.assets.detailPersistentFingerprint()
-            val existingArtifacts = readPersistentArtifacts(lookup, DETAIL_MOSAIC_GEOMETRY_VERSION)
+            val existingArtifacts = readPersistentArtifacts(lookup, DETAIL_MOSAIC_GEOMETRY_VERSION, ownerFingerprint)
                 .strictReadyDisplayCache(ownerFingerprint, lookup.columnCount)
             val groupItemsByIndex = mutableMapOf<Int, List<PhotoGridDisplayItem>>()
             groups.forEachIndexed { index, assetGroup ->
@@ -342,18 +357,18 @@ class PhotoGridDetailLayoutCoordinator<S>(
                 }
                 val ready = withContext(backgroundDispatcher) {
                     val request = mosaicSectionRequest(
-                        snapshot = snapshot.copy(viewConfig = normalized),
+                        snapshot = snapshot,
                         group = group,
                         assetFingerprint = fingerprint,
                         layoutSpec = layoutSpec,
-                        generation = mosaicLayoutGeneration
+                        generation = generation
                     )
                     when (val result = mosaicEngine.computeSection(request)) {
                         is MosaicSectionResult.Ready -> result.value
                         is MosaicSectionResult.Failed -> throw result.value.cause
                     }
                 }
-                val groupItems = groupHeader(group) + ready.displayItems
+                val groupItems = groupHeaderItems(group) + ready.displayItems
                 groupItemsByIndex[group.index] = groupItems
                 upsertPersistentArtifacts(
                     groupArtifactsUpsert(
@@ -371,7 +386,7 @@ class PhotoGridDetailLayoutCoordinator<S>(
                 upsertPersistentArtifacts(
                     DetailMosaicArtifactsUpsert(
                         aggregateGeometry = aggregateGeometryEntry(
-                            snapshot = snapshot.copy(viewConfig = normalized),
+                            snapshot = snapshot,
                             lookup = lookup,
                             ownerFingerprint = ownerFingerprint,
                             items = orderedItems
@@ -397,37 +412,43 @@ class PhotoGridDetailLayoutCoordinator<S>(
 
     fun setVisibleBucketIndexes(indexes: List<Int>) {
         val next = indexes.distinct().ifEmpty { listOf(0) }
-        if (next == visibleBucketIndexes) return
-        visibleBucketIndexes = next
-        val revision = ++visibilityRevision
-        if (snapshotOf(getState()).viewConfig.mosaicEnabled) {
-            val visibleRequestKeys = next.map(::mosaicGroupRequestKey).toSet()
-            scope.launch(backgroundDispatcher) {
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            val revision = mosaicRuntimeStateMutex.withLock {
+                if (next == visibleBucketIndexes) return@launch
+                visibleBucketIndexes = next
+                ++visibilityRevision
+            }
+            if (!snapshotOf(getState()).viewConfig.mosaicEnabled) return@launch
+            withContext(backgroundDispatcher) {
                 sessionOperationRunner.runForOwner(ownerSessionEpoch) {
                     mosaicWorkScheduler.reprioritizePending(
                         ownerKey = ownerKey,
-                        visibleRequestKeys = visibleRequestKeys,
+                        visibleRequestKeys = next.map(::mosaicGroupRequestKey).toSet(),
                         visibilityRevision = revision
                     )
-                    if (revision == visibilityRevision) {
+                    if (mosaicRuntimeStateMutex.withLock { revision == visibilityRevision }) {
                         flushDeferredMosaicGroups(visibleWindowOnly = true)
                         recoverVisiblePlaceholderMosaicWork()
+                        scheduleIncompleteMosaicResume()
                     }
                 }
             }
-            scheduleIncompleteMosaicResume()
         }
     }
 
     fun setScrollInProgress(inProgress: Boolean) {
-        if (inProgress == isScrollInProgress) return
-        isScrollInProgress = inProgress
-        if (inProgress) {
-            deferredMosaicFlushJob?.cancel()
-            deferredMosaicFlushJob = null
-        } else {
-            scheduleDeferredMosaicFlush()
-            scheduleIncompleteMosaicResume()
+        scope.launch(backgroundDispatcher, start = CoroutineStart.UNDISPATCHED) {
+            mosaicRuntimeStateMutex.withLock {
+                if (inProgress == isScrollInProgress) return@withLock
+                isScrollInProgress = inProgress
+                if (inProgress) {
+                    deferredMosaicFlushJob?.cancel()
+                    deferredMosaicFlushJob = null
+                } else {
+                    scheduleDeferredMosaicFlushLocked()
+                    scheduleIncompleteMosaicResumeLocked()
+                }
+            }
         }
     }
 
@@ -494,11 +515,12 @@ class PhotoGridDetailLayoutCoordinator<S>(
             sessionOperationRunner.runForOwner(ownerSessionEpoch) layoutOperation@{
                 val snapshot = snapshotOf(getState())
                 val cacheKey = snapshot.displayCacheKey(revision)
-                displayCache?.takeIf { it.key == cacheKey }?.let { cached ->
-                    if (layoutRunner.isCurrent(generation) && revision == assetRevision) {
+                mosaicRuntimeStateMutex.withLock {
+                    if (!isCurrentMosaicRun(generation, mosaicGeneration, revision)) return@layoutOperation
+                    displayCache?.takeIf { it.key == cacheKey }?.let { cached ->
                         updateState { state -> withDisplayItems(state, cached.items) }
+                        return@layoutOperation
                     }
-                    return@layoutOperation
                 }
                 val layoutSpec = mosaicLayoutSpecForSnapshot(snapshot)
                 if (snapshot.viewConfig.mosaicEnabled &&
@@ -509,7 +531,8 @@ class PhotoGridDetailLayoutCoordinator<S>(
                     buildMosaicDisplayItems(snapshot, generation, mosaicGeneration, revision, cacheKey)
                 } else {
                     val items = buildDisplayItems(snapshot)
-                    if (layoutRunner.isCurrent(generation) && revision == assetRevision) {
+                    mosaicRuntimeStateMutex.withLock {
+                        if (!isCurrentMosaicRun(generation, mosaicGeneration, revision)) return@layoutOperation
                         displayCache = CachedDisplayItems(cacheKey, items)
                         updateState { state -> withDisplayItems(state, items) }
                     }
@@ -532,7 +555,8 @@ class PhotoGridDetailLayoutCoordinator<S>(
             runSuspendCatching {
                 readPersistentArtifacts(
                     persistentCacheLookup,
-                    DETAIL_MOSAIC_GEOMETRY_VERSION
+                    DETAIL_MOSAIC_GEOMETRY_VERSION,
+                    ownerFingerprint
                 )
             }
                 .onFailure { e -> log.e { "Failed to read Mosaic cache for <redacted> owner=<redacted>" } }
@@ -550,13 +574,14 @@ class PhotoGridDetailLayoutCoordinator<S>(
         )
         val keyedGroups = keyedGroupsForSnapshot(snapshot, layoutSpec)
         val currentKeys = keyedGroups.map { it.cacheKey }.toSet()
-        val runnableIndexes = visibleBucketWindow()
-        val initialItems = mosaicRuntimeStateMutex.withLock {
+        mosaicRuntimeStateMutex.withLock {
+            if (!isCurrentMosaicRun(runnerGeneration, mosaicGeneration, revision)) return
+            val runnableIndexes = visibleBucketWindow()
             removeRuntimeGroupStatesLocked { it !in currentKeys }
             groupDisplayCache.keys.removeAll { it !in currentKeys }
             groupDisplayBandCache.keys.removeAll { it !in currentKeys }
             groupSectionGeometryCache.keys.removeAll { it !in currentKeys }
-            keyedGroups.flatMap { keyed ->
+            val initialItems = keyedGroups.flatMap { keyed ->
                 val persistentGroupKey = DetailPersistentGroupKey(
                     keyed.group.index,
                     keyed.group.label,
@@ -581,9 +606,7 @@ class PhotoGridDetailLayoutCoordinator<S>(
                     }?.items
                     ?: runtimeItemsForGroup(snapshot, layoutSpec, keyed, sectionGeometry)
                     ?: placeholderItemsForGroup(
-                        bucketIndex = keyed.group.index,
-                        sectionLabel = keyed.group.label,
-                        assets = keyed.group.assets,
+                        group = keyed.group,
                         availableWidth = snapshot.availableWidth,
                         targetRowHeight = layoutSpec.cellHeight,
                         sectionGeometry = sectionGeometry
@@ -604,14 +627,11 @@ class PhotoGridDetailLayoutCoordinator<S>(
                             )
                     }
             }
-        }
-        if (layoutRunner.isCurrent(runnerGeneration) &&
-            mosaicGeneration == mosaicLayoutGeneration &&
-            revision == assetRevision
-        ) {
             updateState { state -> withDisplayItems(state, initialItems) }
         }
         val remainingGroups = mosaicRuntimeStateMutex.withLock {
+            if (!isCurrentMosaicRun(runnerGeneration, mosaicGeneration, revision)) return
+            val runnableIndexes = visibleBucketWindow()
             keyedGroups
                 .filter { keyed ->
                     groupDisplayCache[keyed.cacheKey] == null &&
@@ -621,7 +641,10 @@ class PhotoGridDetailLayoutCoordinator<S>(
                 .toMutableList()
         }
         while (remainingGroups.isNotEmpty()) {
-            val keyedGroup = nextMosaicGroup(remainingGroups)
+            val keyedGroup = mosaicRuntimeStateMutex.withLock {
+                if (!isCurrentMosaicRun(runnerGeneration, mosaicGeneration, revision)) return
+                nextMosaicGroup(remainingGroups)
+            }
             remainingGroups.remove(keyedGroup)
             computeRuntimeMosaicGroup(
                 snapshot = snapshot,
@@ -636,11 +659,9 @@ class PhotoGridDetailLayoutCoordinator<S>(
                 allowRetryable = false
             )
         }
-        if (layoutRunner.isCurrent(runnerGeneration) &&
-            mosaicGeneration == mosaicLayoutGeneration &&
-            revision == assetRevision
-        ) {
-            cacheCurrentDisplayIfComplete(cacheKey, keyedGroups)
+        mosaicRuntimeStateMutex.withLock {
+            if (!isCurrentMosaicRun(runnerGeneration, mosaicGeneration, revision)) return
+            cacheCurrentDisplayIfCompleteLocked(cacheKey, keyedGroups)
         }
     }
 
@@ -684,7 +705,10 @@ class PhotoGridDetailLayoutCoordinator<S>(
     ) {
         if (!foregroundActive.value) return
         val publicationIdentity = DetailMosaicPublicationIdentity(snapshot.assets, mosaicGeneration, revision)
+        val sessionStamp = sessionOperationRunner.stampForOwner(ownerSessionEpoch)
+        fun isCurrent() = isCurrentMosaicRun(runnerGeneration, mosaicGeneration, revision)
         val existingState = mosaicRuntimeStateMutex.withLock {
+            if (!isCurrent() || !foregroundActive.value || keyedGroup.cacheKey in groupDisplayCache) return
             val current = runtimeGroupStates[keyedGroup.cacheKey]
             if (current == null) {
                 val checkpoint = emptyMosaicCheckpoint()
@@ -698,12 +722,14 @@ class PhotoGridDetailLayoutCoordinator<S>(
                 current
             }
         }
-        if (existingState is DetailRuntimeMosaicGroupState.RetryableFailure && !allowRetryable) return
+        if (existingState is DetailRuntimeMosaicGroupState.RetryableFailure &&
+            (!allowRetryable || !existingState.retryAt.hasPassedNow())
+        ) return
         val group = keyedGroup.group
         var latestCheckpoint = existingState?.checkpoint
         var progressChunks = existingState?.chunks.orEmpty()
         val existingAttempts = existingState?.attempts ?: 0
-        val priority = if (group.index in visibleBucketIndexes) {
+        val priority = if (mosaicRuntimeStateMutex.withLock { group.index in visibleBucketIndexes }) {
             MosaicWorkPriority.ForegroundVisible
         } else {
             MosaicWorkPriority.ForegroundPrefetch
@@ -715,7 +741,9 @@ class PhotoGridDetailLayoutCoordinator<S>(
                 generation = mosaicGeneration,
                 priority = priority
             ) { token ->
-                if (!foregroundActive.value) throw MosaicWorkCancelledException("Detail owner is inactive")
+                mosaicRuntimeStateMutex.withLock {
+                    if (!foregroundActive.value || !isCurrent()) throw MosaicWorkCancelledException("Detail Mosaic run is obsolete")
+                }
                 val request = mosaicSectionRequest(
                     snapshot = snapshot,
                     group = group,
@@ -727,12 +755,12 @@ class PhotoGridDetailLayoutCoordinator<S>(
                     request = request,
                     resumeCheckpoint = latestCheckpoint,
                     onCheckpoint = { checkpoint ->
+                        latestCheckpoint = checkpoint
                         currentCoroutineContext().ensureActive()
                         token.ensureActive()
-                        latestCheckpoint = checkpoint
                         mosaicRuntimeStateMutex.withLock {
                             token.ensureActive()
-                            if (isCurrentMosaicRun(runnerGeneration, mosaicGeneration, revision)) {
+                            if (isCurrent()) {
                                 runtimeGroupStates[keyedGroup.cacheKey] = DetailRuntimeMosaicGroupState.InFlight(
                                     checkpoint, progressChunks, existingAttempts
                                 )
@@ -742,12 +770,6 @@ class PhotoGridDetailLayoutCoordinator<S>(
                     onProgressChunk = progress@{ chunk ->
                         currentCoroutineContext().ensureActive()
                         token.ensureActive()
-                        if (!isCurrentMosaicRun(
-                                runnerGeneration,
-                                mosaicGeneration,
-                                revision
-                            )
-                        ) return@progress
                         val mergedProgressChunks = mergeProgressChunks(progressChunks, listOf(chunk))
                         currentCoroutineContext().ensureActive()
                         token.ensureActive()
@@ -756,6 +778,7 @@ class PhotoGridDetailLayoutCoordinator<S>(
                         val sectionGeometry = mosaicRuntimeStateMutex.withLock {
                             currentCoroutineContext().ensureActive()
                             token.ensureActive()
+                            if (!isCurrent()) return@progress
                             runtimeGroupStates[keyedGroup.cacheKey] =
                                 DetailRuntimeMosaicGroupState.Partial(
                                     checkpoint = checkpoint,
@@ -790,14 +813,13 @@ class PhotoGridDetailLayoutCoordinator<S>(
                     is MosaicSectionResult.Failed -> throw result.value.cause
                 }
             }
-            if (!isCurrentMosaicRun(runnerGeneration, mosaicGeneration, revision)) return
             logMosaicAssignmentStats(
                 group.label,
                 group.assets.size,
                 ready.assignments.sumOf { it.sourceCount },
                 ready.assignments.size
             )
-            val readyGroupItems = groupHeader(group) + ready.displayItems
+            val readyGroupItems = groupHeaderItems(group) + ready.displayItems
             val groupItems = if (readyGroupItems.isFinalMosaicGroupDisplay()) {
                 readyGroupItems
             } else {
@@ -806,8 +828,10 @@ class PhotoGridDetailLayoutCoordinator<S>(
             if (!groupItems.isFinalMosaicGroupDisplay()) {
                 val attempts = existingAttempts + 1
                 mosaicRuntimeStateMutex.withLock {
+                    if (!isCurrent()) return
                     runtimeGroupStates[keyedGroup.cacheKey] =
                         DetailRuntimeMosaicGroupState.RetryableFailure(
+                            retryAt = timeSource.markNow() + detailRetryDelayMs(attempts).milliseconds,
                             checkpoint = latestCheckpoint ?: emptyMosaicCheckpoint(),
                             chunks = progressChunks,
                             attempts = attempts
@@ -817,9 +841,7 @@ class PhotoGridDetailLayoutCoordinator<S>(
                     identity = publicationIdentity,
                     groupIndex = group.index,
                     items = placeholderItemsForGroup(
-                        bucketIndex = group.index,
-                        sectionLabel = group.label,
-                        assets = group.assets,
+                        group = group,
                         availableWidth = snapshot.availableWidth,
                         targetRowHeight = layoutSpec.cellHeight,
                         sectionGeometry = mosaicRuntimeStateMutex.withLock {
@@ -831,6 +853,7 @@ class PhotoGridDetailLayoutCoordinator<S>(
                 return
             }
             mosaicRuntimeStateMutex.withLock {
+                if (!isCurrent()) return
                 runtimeGroupStates.remove(keyedGroup.cacheKey)
                 groupDisplayCache[keyedGroup.cacheKey] = groupItems
                 groupSectionGeometryCache[keyedGroup.cacheKey] = ready.geometry.toResolvedSectionGeometry()
@@ -864,38 +887,35 @@ class PhotoGridDetailLayoutCoordinator<S>(
                     log.e { "Failed to write Mosaic aggregate geometry for <redacted> owner=<redacted>" }
                 }
             }
-        } catch (e: MosaicWorkCancelledException) {
-            if (!isCurrentMosaicRun(runnerGeneration, mosaicGeneration, revision)) return
-            val checkpoint = latestCheckpoint ?: emptyMosaicCheckpoint()
-            if (progressChunks.isEmpty()) {
+        } catch (e: CancellationException) {
+            withContext(NonCancellable) {
                 mosaicRuntimeStateMutex.withLock {
-                    runtimeGroupStates[keyedGroup.cacheKey] =
-                        DetailRuntimeMosaicGroupState.InFlight(
-                            checkpoint = checkpoint,
-                            chunks = emptyList(),
-                            attempts = existingAttempts
-                        )
-                }
-            } else {
-                mosaicRuntimeStateMutex.withLock {
-                    runtimeGroupStates[keyedGroup.cacheKey] = DetailRuntimeMosaicGroupState.Partial(
-                        checkpoint = checkpoint,
-                        chunks = progressChunks,
-                        attempts = existingAttempts
-                    )
+                    // A foreground pause cancels the runner but can resume the same layout.
+                    if (!scope.isActive || !isCurrentMosaicRun(null, mosaicGeneration, revision) ||
+                        snapshotOf(getState()).assets != snapshot.assets ||
+                        groupDisplayCache.containsKey(keyedGroup.cacheKey)
+                    ) return@withLock
+                    sessionOperationRunner.runForStamp(sessionStamp) {
+                        val checkpoint = latestCheckpoint ?: return@runForStamp
+                        runtimeGroupStates[keyedGroup.cacheKey] = if (progressChunks.isEmpty()) {
+                            DetailRuntimeMosaicGroupState.InFlight(checkpoint, progressChunks, existingAttempts)
+                        } else {
+                            DetailRuntimeMosaicGroupState.Partial(checkpoint, progressChunks, existingAttempts)
+                        }
+                        if (e is MosaicWorkCancelledException) scheduleIncompleteMosaicResumeLocked()
+                    }
                 }
             }
-            scheduleIncompleteMosaicResume()
-        } catch (e: CancellationException) {
-            throw e
+            if (e !is MosaicWorkCancelledException) throw e
         } catch (e: Exception) {
-            if (!isCurrentMosaicRun(runnerGeneration, mosaicGeneration, revision)) return
             log.e { "Mosaic assignments failed for <redacted> owner=<redacted> section=<redacted>" }
             val checkpoint = latestCheckpoint ?: emptyMosaicCheckpoint()
             val attempts = existingAttempts + 1
             mosaicRuntimeStateMutex.withLock {
+                if (!isCurrent()) return
                 runtimeGroupStates[keyedGroup.cacheKey] =
                     DetailRuntimeMosaicGroupState.RetryableFailure(
+                        retryAt = timeSource.markNow() + detailRetryDelayMs(attempts).milliseconds,
                         checkpoint = checkpoint,
                         chunks = progressChunks,
                         attempts = attempts
@@ -905,9 +925,7 @@ class PhotoGridDetailLayoutCoordinator<S>(
                 publicationIdentity,
                 group.index,
                 placeholderItemsForGroup(
-                    bucketIndex = group.index,
-                    sectionLabel = group.label,
-                    assets = group.assets,
+                    group = group,
                     availableWidth = snapshot.availableWidth,
                     targetRowHeight = layoutSpec.cellHeight,
                     sectionGeometry = mosaicRuntimeStateMutex.withLock {
@@ -915,7 +933,7 @@ class PhotoGridDetailLayoutCoordinator<S>(
                     }
                 )
             )
-            if (group.index in visibleBucketWindow()) {
+            if (mosaicRuntimeStateMutex.withLock { group.index in visibleBucketWindow() }) {
                 scheduleIncompleteMosaicResume(delayMs = detailRetryDelayMs(attempts))
             }
         }
@@ -963,9 +981,7 @@ class PhotoGridDetailLayoutCoordinator<S>(
         when (val state = runtimeGroupStates[keyed.cacheKey]) {
             is DetailRuntimeMosaicGroupState.InFlight ->
                 placeholderItemsForGroup(
-                    bucketIndex = keyed.group.index,
-                    sectionLabel = keyed.group.label,
-                    assets = keyed.group.assets,
+                    group = keyed.group,
                     availableWidth = snapshot.availableWidth,
                     targetRowHeight = layoutSpec.cellHeight,
                     sectionGeometry = sectionGeometry
@@ -982,9 +998,7 @@ class PhotoGridDetailLayoutCoordinator<S>(
 
             is DetailRuntimeMosaicGroupState.RetryableFailure ->
                 placeholderItemsForGroup(
-                    bucketIndex = keyed.group.index,
-                    sectionLabel = keyed.group.label,
-                    assets = keyed.group.assets,
+                    group = keyed.group,
                     availableWidth = snapshot.availableWidth,
                     targetRowHeight = layoutSpec.cellHeight,
                     sectionGeometry = sectionGeometry
@@ -1014,9 +1028,7 @@ class PhotoGridDetailLayoutCoordinator<S>(
         }
         if (sectionGeometry != null && exactItems == null) {
             return placeholderItemsForGroup(
-                bucketIndex = group.index,
-                sectionLabel = group.label,
-                assets = group.assets,
+                group = group,
                 availableWidth = snapshot.availableWidth,
                 targetRowHeight = layoutSpec.cellHeight,
                 sectionGeometry = sectionGeometry
@@ -1024,15 +1036,13 @@ class PhotoGridDetailLayoutCoordinator<S>(
         }
         if (exactItems == null) {
             return placeholderItemsForGroup(
-                bucketIndex = group.index,
-                sectionLabel = group.label,
-                assets = group.assets,
+                group = group,
                 availableWidth = snapshot.availableWidth,
                 targetRowHeight = layoutSpec.cellHeight
             )
         }
         val projected = exactItems
-        return groupHeader(group) + projected
+        return groupHeaderItems(group) + projected
     }
 
     private fun readyItemsForGroup(
@@ -1041,7 +1051,7 @@ class PhotoGridDetailLayoutCoordinator<S>(
         group: IndexedAssetGroup,
         assignments: List<com.udnahc.immichgallery.domain.model.MosaicBandAssignment>
     ): List<PhotoGridDisplayItem> =
-        groupHeader(group) + mosaicEngine.projectReadySection(
+        groupHeaderItems(group) + mosaicEngine.projectReadySection(
             assets = group.assets,
             assignments = assignments,
             bucketIndex = group.index,
@@ -1063,7 +1073,7 @@ class PhotoGridDetailLayoutCoordinator<S>(
             keyPrefix = "detail_mosaic_memory"
         )
         if (resolvedRealDisplayBandsOrEmpty(bandItems, group.assets).isEmpty()) return null
-        return groupHeader(group) + bandItems
+        return groupHeaderItems(group) + bandItems
     }
 
     private fun resolvedBandsForGroupItems(
@@ -1093,7 +1103,7 @@ class PhotoGridDetailLayoutCoordinator<S>(
                 publishMosaicGroupItemsLocked(mapOf(groupIndex to update))
             } else {
                 deferredMosaicGroupItems[groupIndex] = update
-                scheduleDeferredMosaicFlush()
+                scheduleDeferredMosaicFlushLocked()
             }
         }
     }
@@ -1133,28 +1143,25 @@ class PhotoGridDetailLayoutCoordinator<S>(
             lastEmittedBandCount = 0
         )
 
-    private suspend fun cacheCurrentDisplayIfComplete(
+    private fun cacheCurrentDisplayIfCompleteLocked(
         cacheKey: DetailDisplayCacheKey,
         keyedGroups: List<KeyedAssetGroup>
     ) {
         val currentKeys = keyedGroups.map { it.cacheKey }.toSet()
         val currentItems = snapshotOf(getState()).displayItems
         if (currentItems.any { it is com.udnahc.immichgallery.domain.model.PlaceholderItem }) return
-        val allPublished = mosaicRuntimeStateMutex.withLock {
-            if (keyedGroups.any { groupDisplayCache[it.cacheKey] == null } ||
+        if (keyedGroups.any { groupDisplayCache[it.cacheKey] == null } ||
                 runtimeGroupStates.keys.toList().any { it in currentKeys } ||
                 deferredMosaicGroupItems.isNotEmpty()
-            ) {
-                false
-            } else keyedGroups.all { keyed ->
-                val finalItems = groupDisplayCache[keyed.cacheKey] ?: return@all false
-                if (!finalItems.isFinalMosaicGroupDisplay()) return@all false
-                if (finalItems.any { it is com.udnahc.immichgallery.domain.model.PlaceholderItem }) return@all false
-                val firstIndex = currentItems.indexOfFirst { it.bucketIndex == keyed.group.index }
-                if (firstIndex < 0) return@all false
-                val lastIndex = currentItems.indexOfLast { it.bucketIndex == keyed.group.index }
-                currentItems.subList(firstIndex, lastIndex + 1) == finalItems
-            }
+        ) return
+        val allPublished = keyedGroups.all { keyed ->
+            val finalItems = groupDisplayCache[keyed.cacheKey] ?: return@all false
+            if (!finalItems.isFinalMosaicGroupDisplay()) return@all false
+            if (finalItems.any { it is com.udnahc.immichgallery.domain.model.PlaceholderItem }) return@all false
+            val firstIndex = currentItems.indexOfFirst { it.bucketIndex == keyed.group.index }
+            if (firstIndex < 0) return@all false
+            val lastIndex = currentItems.indexOfLast { it.bucketIndex == keyed.group.index }
+            currentItems.subList(firstIndex, lastIndex + 1) == finalItems
         }
         if (allPublished) {
             displayCache = CachedDisplayItems(cacheKey, currentItems)
@@ -1172,19 +1179,29 @@ class PhotoGridDetailLayoutCoordinator<S>(
 
     private fun scheduleIncompleteMosaicResumeLocked(delayMs: Long = 0L) {
         if (!foregroundActive.value) return
+        val wakeAt = timeSource.markNow() + delayMs.milliseconds
         if (resumeMosaicJob?.isActive == true) {
-            resumeRequestedAgain = true
-            if (delayMs > requestedResumeDelayMs) requestedResumeDelayMs = delayMs
-            return
+            val sleeping = sleepingUntil
+            if (sleeping == null) {
+                if (delayMs == 0L) resumeRequestedAgain = true
+                return
+            }
+            if (-sleeping.elapsedNow() <= delayMs.milliseconds) return
+            resumeMosaicJob?.cancel()
         }
         resumeRequestedAgain = false
-        requestedResumeDelayMs = 0L
+        sleepingUntil = wakeAt.takeIf { delayMs > 0L }
         val resumeJob = scope.launch(backgroundDispatcher, start = CoroutineStart.LAZY) {
+            val job = currentCoroutineContext()[Job]
+            var completedCurrentPass = false
             try {
                 sessionOperationRunner.runForOwner(ownerSessionEpoch) resumeOperation@{
-                    if (delayMs > 0L) delay(delayMs)
-                    if (!foregroundActive.value) return@resumeOperation
-                    val snapshot = snapshotOf(getState())
+                    if (delayMs > 0L) delay(-wakeAt.elapsedNow())
+                    val (snapshot, generation, revision) = mosaicRuntimeStateMutex.withLock {
+                        if (!foregroundActive.value || job !== resumeMosaicJob) return@resumeOperation
+                        sleepingUntil = null
+                        Triple(snapshotOf(getState()), mosaicLayoutGeneration, assetRevision)
+                    }
                     val layoutSpec = mosaicLayoutSpecForSnapshot(snapshot) ?: return@resumeOperation
                     if (!snapshot.viewConfig.mosaicEnabled ||
                         snapshot.assets.isEmpty() ||
@@ -1194,39 +1211,19 @@ class PhotoGridDetailLayoutCoordinator<S>(
                     }
                     val keyedGroups = keyedGroupsForSnapshot(snapshot, layoutSpec)
                     val keyedByKey = keyedGroups.associateBy { it.cacheKey }
-                    val runnableIndexes = visibleBucketWindow()
-                    val (runtimeStateSnapshot, cachedGroupKeys) = mosaicRuntimeStateMutex.withLock {
+                    val targets = mosaicRuntimeStateMutex.withLock {
+                        if (!isCurrentMosaicRun(null, generation, revision)) return@resumeOperation
+                        val runnableIndexes = visibleBucketWindow()
                         removeRuntimeGroupStatesLocked { it !in keyedByKey.keys }
-                        runtimeGroupStates.toMap() to groupDisplayCache.keys.toSet()
+                        runtimeGroupStates.mapNotNull { (key, state) ->
+                            if (key in groupDisplayCache || key.bucketIndex !in runnableIndexes ||
+                                (state is DetailRuntimeMosaicGroupState.RetryableFailure && !state.retryAt.hasPassedNow())
+                            ) null else keyedByKey[key]
+                        }.sortedWith(compareBy<KeyedAssetGroup> { it.group.index !in visibleBucketIndexes }
+                            .thenBy { it.group.index })
                     }
-                    val targets = runtimeStateSnapshot.entries
-                        .mapNotNull { (key, runtimeState) ->
-                            keyedByKey[key]?.let { keyed -> keyed to runtimeState }
-                        }
-                        .filter { (keyed, _) -> keyed.cacheKey !in cachedGroupKeys }
-                        .filter { (keyed, _) -> keyed.group.index in runnableIndexes }
-                        .filter { (keyed, runtimeState) ->
-                            when (runtimeState) {
-                                is DetailRuntimeMosaicGroupState.RetryableFailure ->
-                                    keyed.group.index in runnableIndexes
-
-                                else -> true
-                            }
-                        }
-                        .map { (keyed, _) -> keyed }
-                        .sortedWith(compareBy<KeyedAssetGroup> {
-                            if (it.group.index in visibleBucketIndexes) {
-                                0
-                            } else if (it.group.index in runnableIndexes) {
-                                1
-                            } else {
-                                2
-                            }
-                        }.thenBy { it.group.index })
                     val persistentLookup = persistentCacheLookup(snapshot, layoutSpec.cellHeight)
                     val ownerFingerprint = snapshot.assets.detailPersistentFingerprint()
-                    val generation = mosaicLayoutGeneration
-                    val revision = assetRevision
                     targets.forEach { keyed ->
                         computeRuntimeMosaicGroup(
                             snapshot = snapshot,
@@ -1240,24 +1237,31 @@ class PhotoGridDetailLayoutCoordinator<S>(
                             keyedGroups = keyedGroups,
                             allowRetryable = true
                         )
-                        if (keyed.group.index !in visibleBucketIndexes) yield()
+                        if (mosaicRuntimeStateMutex.withLock { keyed.group.index !in visibleBucketIndexes }) yield()
                     }
-                    cacheCurrentDisplayIfComplete(snapshot.displayCacheKey(revision), keyedGroups)
+                    mosaicRuntimeStateMutex.withLock {
+                        if (isCurrentMosaicRun(null, generation, revision)) {
+                            cacheCurrentDisplayIfCompleteLocked(snapshot.displayCacheKey(revision), keyedGroups)
+                            completedCurrentPass = true
+                        }
+                    }
                 }
             } finally {
-                val completedJob = currentCoroutineContext()[Job]
                 withContext(NonCancellable) {
                     mosaicRuntimeStateMutex.withLock {
                         // Admission and cleanup share the lock so cancelled
                         // cleanup cannot clear a replacement job or its flags.
-                        if (resumeMosaicJob === completedJob) {
-                            val shouldRunAgain = resumeRequestedAgain
-                            val nextDelay = requestedResumeDelayMs
+                        if (resumeMosaicJob === job) {
+                            val nextDelay = when {
+                                !completedCurrentPass -> null
+                                resumeRequestedAgain -> 0L
+                                else -> nextVisibleRetryDelayLocked()
+                            }
                             resumeRequestedAgain = false
-                            requestedResumeDelayMs = 0L
+                            sleepingUntil = null
                             resumeMosaicJob = null
-                            if (shouldRunAgain) {
-                                scheduleIncompleteMosaicResumeLocked(delayMs = nextDelay)
+                            if (nextDelay != null && job?.isActive == true) {
+                                scheduleIncompleteMosaicResumeLocked(nextDelay)
                             }
                         }
                     }
@@ -1268,11 +1272,21 @@ class PhotoGridDetailLayoutCoordinator<S>(
         resumeJob.start()
     }
 
+    private fun nextVisibleRetryDelayLocked(): Long? {
+        val window = visibleBucketWindow()
+        return runtimeGroupStates.mapNotNull { (key, state) ->
+            if (key.bucketIndex !in window || state !is DetailRuntimeMosaicGroupState.RetryableFailure) null
+            else (-state.retryAt.elapsedNow()).let { remaining ->
+                if (remaining.isPositive()) remaining.inWholeMilliseconds.coerceAtLeast(1L) else 0L
+            }
+        }.minOrNull()
+    }
+
     private suspend fun recoverVisiblePlaceholderMosaicWork() {
         val snapshot = snapshotOf(getState())
         if (!snapshot.viewConfig.mosaicEnabled || snapshot.assets.isEmpty() || snapshot.availableWidth <= 0f) return
         val layoutSpec = mosaicLayoutSpecForSnapshot(snapshot) ?: return
-        val visible = visibleBucketIndexes.toSet()
+        val visible = mosaicRuntimeStateMutex.withLock { visibleBucketIndexes.toSet() }
         if (visible.isEmpty()) return
         val placeholderGroups = snapshot.displayItems
             .filterIsInstance<com.udnahc.immichgallery.domain.model.PlaceholderItem>()
@@ -1283,6 +1297,7 @@ class PhotoGridDetailLayoutCoordinator<S>(
         if (keyedGroups.isEmpty()) return
         var created = 0
         mosaicRuntimeStateMutex.withLock {
+            if (snapshotOf(getState()) != snapshot) return
             keyedGroups.forEach { keyed ->
                 if (groupDisplayCache[keyed.cacheKey] != null) return@forEach
                 if (deferredMosaicGroupItems[keyed.group.index]?.items?.isFinalMosaicGroupDisplay() == true) return@forEach
@@ -1428,61 +1443,19 @@ class PhotoGridDetailLayoutCoordinator<S>(
         if (snapshot.assets.isEmpty() || snapshot.availableWidth <= 0f) return emptyList()
         val groups = groupAssets(snapshot.assets, snapshot.groupSize)
         val items = mutableListOf<PhotoGridDisplayItem>()
-        val mosaicLayoutSpec = mosaicLayoutSpecForSnapshot(snapshot)
         for ((index, group) in groups.withIndex()) {
-            if (group.label.isNotEmpty()) {
-                items.add(
-                    HeaderItem(
-                        gridKey = "h_${index}_${group.label}",
-                        bucketIndex = index,
-                        sectionLabel = group.label,
-                        label = group.label,
-                        assetGroupDisplayLabel = group.displayLabel
-                    )
-                )
-            }
-            val layoutSpec = mosaicLayoutSpec
-            if (snapshot.viewConfig.mosaicEnabled && layoutSpec != null) {
-                items.addAll(
-                    placeholderItemsForGroup(
-                        bucketIndex = index,
-                        sectionLabel = group.label,
-                        assets = group.assets,
-                        availableWidth = snapshot.availableWidth,
-                        targetRowHeight = layoutSpec.cellHeight
-                    )
-                )
-            } else {
-                items.addAll(
-                    packIntoRows(
-                        group.assets,
-                        bucketIndex = index,
-                        sectionLabel = group.label,
-                        availableWidth = snapshot.availableWidth,
-                        targetRowHeight = if (snapshot.viewConfig.mosaicEnabled && layoutSpec != null) {
-                            mosaicFallbackRowHeight(
-                                layoutSpec = layoutSpec,
-                                assetCount = group.assets.size,
-                                maxRowHeight = snapshot.rowHeightBounds.max
-                            )
-                        } else {
-                            snapshot.targetRowHeight
-                        },
-                        spacing = GRID_SPACING_DP,
-                        maxRowHeight = snapshot.rowHeightBounds.max,
-                        promoteWideImages = if (snapshot.viewConfig.mosaicEnabled) {
-                            MOSAIC_FALLBACK_PROMOTE_WIDE_IMAGES
-                        } else {
-                            true
-                        },
-                        minCompleteRowPhotos = if (snapshot.viewConfig.mosaicEnabled) {
-                            MOSAIC_FALLBACK_MIN_COMPLETE_ROW_PHOTOS
-                        } else {
-                            1
-                        }
-                    )
-                )
-            }
+            items += groupHeaderItems(IndexedAssetGroup(index, group.label, group.assets, group.displayLabel))
+            items += packIntoRows(
+                group.assets,
+                bucketIndex = index,
+                sectionLabel = group.label,
+                availableWidth = snapshot.availableWidth,
+                targetRowHeight = snapshot.targetRowHeight,
+                spacing = GRID_SPACING_DP,
+                maxRowHeight = snapshot.rowHeightBounds.max,
+                promoteWideImages = !snapshot.viewConfig.mosaicEnabled || MOSAIC_FALLBACK_PROMOTE_WIDE_IMAGES,
+                minCompleteRowPhotos = if (snapshot.viewConfig.mosaicEnabled) MOSAIC_FALLBACK_MIN_COMPLETE_ROW_PHOTOS else 1
+            )
         }
         return items
     }
@@ -1501,34 +1474,32 @@ class PhotoGridDetailLayoutCoordinator<S>(
     }
 
     private fun placeholderItemsForGroup(
-        bucketIndex: Int,
-        sectionLabel: String,
-        assets: List<Asset>,
+        group: IndexedAssetGroup,
         availableWidth: Float,
         targetRowHeight: Float,
         sectionGeometry: DetailResolvedSectionGeometry? = null
     ): List<PhotoGridDisplayItem> {
-        val header = groupHeader(IndexedAssetGroup(bucketIndex, sectionLabel, assets))
+        val header = groupHeaderItems(group)
         val ranges = sectionGeometry?.ranges.orEmpty()
         val placeholders = if (ranges.isNotEmpty()) {
             buildPhotoGridPlaceholderItemsForGeometryRanges(
-                bucketIndex = bucketIndex,
-                sectionLabel = sectionLabel,
+                bucketIndex = group.index,
+                sectionLabel = group.label,
                 ranges = ranges,
                 externalSpacing = GRID_SPACING_DP,
                 keyPrefix = "detail_geom"
             )
         } else if (sectionGeometry?.placeholderHeight != null && sectionGeometry.placeholderHeight > 0f) {
             buildPhotoGridPlaceholderItemsForHeight(
-                bucketIndex = bucketIndex,
-                sectionLabel = sectionLabel,
+                bucketIndex = group.index,
+                sectionLabel = group.label,
                 estimatedHeight = sectionGeometry.placeholderHeight
             )
         } else {
             buildPhotoGridPlaceholderItems(
-                bucketIndex = bucketIndex,
-                sectionLabel = sectionLabel,
-                assetCount = assets.size,
+                bucketIndex = group.index,
+                sectionLabel = group.label,
+                assetCount = group.assets.size,
                 availableWidth = availableWidth,
                 targetRowHeight = targetRowHeight
             )
@@ -1544,7 +1515,7 @@ class PhotoGridDetailLayoutCoordinator<S>(
             .filter { it >= 0 }
             .toSet()
 
-    private fun scheduleDeferredMosaicFlush() {
+    private fun scheduleDeferredMosaicFlushLocked() {
         if (!foregroundActive.value || isScrollInProgress) return
         if (deferredMosaicFlushJob?.isActive == true) return
         deferredMosaicFlushJob = scope.launch(backgroundDispatcher) {
@@ -1557,9 +1528,10 @@ class PhotoGridDetailLayoutCoordinator<S>(
 
     private suspend fun flushDeferredMosaicGroups(visibleWindowOnly: Boolean) {
         currentCoroutineContext().ensureActive()
-        val eligibleIndexes = if (visibleWindowOnly) visibleBucketWindow() else null
         mosaicRuntimeStateMutex.withLock {
             currentCoroutineContext().ensureActive()
+            if (!visibleWindowOnly && isScrollInProgress) return
+            val eligibleIndexes = if (visibleWindowOnly) visibleBucketWindow() else null
             val updates = deferredMosaicGroupItems.filter { (index, update) ->
                 (eligibleIndexes == null || index in eligibleIndexes) && isCurrentPublication(update.identity)
             }
@@ -1569,8 +1541,8 @@ class PhotoGridDetailLayoutCoordinator<S>(
             // Keep validation and publication in the invalidation transaction;
             // an extracted batch must not outlive an asset/config revision.
             publishMosaicGroupItemsLocked(updates)
+            if (updates.isNotEmpty()) cacheCurrentDisplayIfCompleteForCurrentSnapshot()
         }
-        cacheCurrentDisplayIfCompleteForCurrentSnapshot()
     }
 
     private fun publishMosaicGroupItemsLocked(updates: Map<Int, DetailMosaicGroupUpdate>) {
@@ -1585,31 +1557,16 @@ class PhotoGridDetailLayoutCoordinator<S>(
         }
     }
 
-    private fun groupHeader(group: IndexedAssetGroup): List<PhotoGridDisplayItem> =
-        if (group.label.isNotEmpty()) {
-            listOf(
-                HeaderItem(
-                    gridKey = "h_${group.index}_${group.label}",
-                    bucketIndex = group.index,
-                    sectionLabel = group.label,
-                    label = group.label,
-                    assetGroupDisplayLabel = group.displayLabel
-                )
-            )
-        } else {
-            emptyList()
-        }
-
     private fun mosaicLayoutSpecForSnapshot(snapshot: PhotoGridDetailLayoutSnapshot) =
         mosaicLayoutSpecForColumnCount(
             snapshot.availableWidth,
             snapshot.viewConfig.mosaicColumnCount
         )
 
-    private suspend fun cacheCurrentDisplayIfCompleteForCurrentSnapshot() {
+    private fun cacheCurrentDisplayIfCompleteForCurrentSnapshot() {
         val snapshot = snapshotOf(getState())
         val layoutSpec = mosaicLayoutSpecForSnapshot(snapshot) ?: return
-        cacheCurrentDisplayIfComplete(
+        cacheCurrentDisplayIfCompleteLocked(
             cacheKey = snapshot.displayCacheKey(assetRevision),
             keyedGroups = keyedGroupsForSnapshot(snapshot, layoutSpec)
         )
@@ -1617,16 +1574,23 @@ class PhotoGridDetailLayoutCoordinator<S>(
 
     private fun enqueueLayoutInvalidation(
         debounce: Boolean = false,
-        block: () -> Boolean
+        block: suspend () -> Boolean
     ) {
         scope.launch(start = CoroutineStart.UNDISPATCHED) {
-            sessionOperationRunner.runForOwner(ownerSessionEpoch) {
-                mosaicRuntimeStateMutex.withLock {
-                    // Acquire the serialization boundary in call order, then
-                    // actually dispatch grouping/fingerprinting off the caller.
-                    withContext(backgroundDispatcher) {
-                        if (block()) scheduleDisplayItems(debounce = debounce)
-                    }
+            applyLayoutInvalidation(debounce, block)
+        }
+    }
+
+    private suspend fun applyLayoutInvalidation(
+        debounce: Boolean = false,
+        block: suspend () -> Boolean
+    ) {
+        sessionOperationRunner.runForOwner(ownerSessionEpoch) {
+            mosaicRuntimeStateMutex.withLock {
+                // Acquire the serialization boundary in call order, then
+                // dispatch grouping/fingerprinting off the caller.
+                withContext(backgroundDispatcher) {
+                    if (block()) scheduleDisplayItems(debounce = debounce)
                 }
             }
         }
@@ -1696,7 +1660,7 @@ class PhotoGridDetailLayoutCoordinator<S>(
             resumeMosaicJob?.cancel()
             resumeMosaicJob = null
             resumeRequestedAgain = false
-            requestedResumeDelayMs = 0L
+            sleepingUntil = null
             deferredMosaicFlushJob?.cancel()
             deferredMosaicFlushJob = null
             mosaicWorkScheduler.cancelOwner(ownerKey)
@@ -1716,10 +1680,11 @@ class PhotoGridDetailLayoutCoordinator<S>(
 
     private fun persistentCacheLookup(
         snapshot: PhotoGridDetailLayoutSnapshot,
-        cellHeight: Float
+        cellHeight: Float,
+        complete: Boolean = isPersistentCacheComplete()
     ): DetailMosaicCacheLookup? {
         val ownerType = cacheOwnerType ?: return null
-        if (!snapshot.viewConfig.cacheMosaicResults || !isPersistentCacheComplete()) return null
+        if (!snapshot.viewConfig.cacheMosaicResults || !complete) return null
         return DetailMosaicCacheLookup(
             ownerType = ownerType,
             ownerId = cacheOwnerId,

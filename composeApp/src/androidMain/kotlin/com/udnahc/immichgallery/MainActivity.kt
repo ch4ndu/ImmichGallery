@@ -14,11 +14,11 @@ import com.udnahc.immichgallery.ui.util.registerActivity
 class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
-        AppLifecycle.setForeground(true)
+        AppLifecycle.activityStarted()
     }
 
     override fun onStop() {
-        AppLifecycle.setForeground(false)
+        AppLifecycle.activityStopped()
         super.onStop()
     }
 

@@ -12,13 +12,18 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
 @androidx.compose.runtime.Immutable
 data class AppStartupState(
     val destination: AppStartupDestination = AppStartupDestination.Loading,
-    val showLocalNetworkPermissionMessage: Boolean = false
-)
+    val showLocalNetworkPermissionMessage: Boolean = false,
+    val localNetworkAccessDenied: Boolean = false
+) {
+    internal fun allowsThumbnailAdmission(loginConfirmed: Boolean): Boolean =
+        !localNetworkAccessDenied || loginConfirmed
+}
 
 enum class AppStartupDestination {
     Loading,
@@ -39,6 +44,10 @@ class AppStartupViewModel(
         resolveStartDestination()
     }
 
+    fun consumeLocalNetworkPermissionMessage() {
+        _state.update { it.copy(showLocalNetworkPermissionMessage = false) }
+    }
+
     private fun resolveStartDestination() {
         viewModelScope.launch(workerDispatcher) {
             if (!getLoginStatusUseCase()) {
@@ -56,7 +65,8 @@ class AppStartupViewModel(
                 LocalNetworkAccessResult.Unavailable -> {
                     _state.value = AppStartupState(
                         destination = AppStartupDestination.Login,
-                        showLocalNetworkPermissionMessage = true
+                        showLocalNetworkPermissionMessage = true,
+                        localNetworkAccessDenied = true
                     )
                 }
             }

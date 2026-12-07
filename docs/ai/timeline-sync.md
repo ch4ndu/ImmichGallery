@@ -300,10 +300,17 @@ before applying that exact command's terminal event: a failed logout retains
 the owner epoch, clears the still-mounted Timeline's transient manual-refresh
 state, and resumes visible work under the new admitted generation without
 reporting a network failure; a successful replacement changes the owner epoch
-and discards the old terminal. Buffered Started/Completed/Failed events run
-through isolated full-stamp gates, so they cannot cancel the long-lived event
-collector or update
-a newer session.
+and discards the old terminal. `TimelineViewModel` consumes only `Started` from
+the coordinator's buffered `events` `SharedFlow`, and obtains terminal
+`Completed`, `Failed`, and `SessionCancelled` outcomes from the coordinator's
+retained per-request `terminalEvents` `StateFlow` map so late or paused
+collectors never drop a terminal event; each entry is retired via
+`acknowledgeOrRetire` / `retireRequests` on consumption, supersession, or
+ViewModel disposal. Commands are bound to the issuing coordinator's process
+instance ID and explicitly allocated request IDs so delayed commands from a
+prior process or duplicate starts cannot run or consume a new refresh's ID.
+Started/terminal handlers run through isolated full-stamp gates, so they cannot
+cancel the long-lived collector or update a newer session.
 
 ### Cache-Off Mosaic Cleanup
 

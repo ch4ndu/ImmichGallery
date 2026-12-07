@@ -6,6 +6,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
@@ -69,7 +70,7 @@ internal fun SlideshowControls(
             if (state.config?.videoPolicy == SlideshowVideoPolicy.PLAY) {
                 SlideshowActionButton(
                     stringResource(if (state.config.muted) Res.string.slideshow_unmute else Res.string.slideshow_mute),
-                    if (state.config.muted) Res.drawable.ic_volume_on else Res.drawable.ic_volume_off, onMute)
+                    if (state.config.muted) Res.drawable.ic_volume_off else Res.drawable.ic_volume_on, onMute)
             }
             if (state.asset != null) {
                 SlideshowActionButton(stringResource(Res.string.detail_info), Res.drawable.ic_info, onInfo)
@@ -142,10 +143,22 @@ private fun SlideshowCaption(caption: SlideshowCaptionContent?) {
 
 @Composable
 internal fun SlideshowFadeLayer(transition: SlideshowPagerTransition) {
-    val asset = transition.outgoing ?: return
-    AsyncImage(model = if (asset.type == AssetType.VIDEO) asset.thumbnailUrl else asset.originalUrl,
-        contentDescription = null, contentScale = ContentScale.Fit,
-        modifier = Modifier.fillMaxSize().graphicsLayer { alpha = transition.outgoingAlpha.value }.background(Color.Black))
+    val frame = transition.outgoing ?: return
+    Box(
+        Modifier.fillMaxSize()
+            .graphicsLayer { alpha = transition.outgoingAlpha.value }
+            .clipToBounds()
+            .background(Color.Black)
+    ) {
+        val motion = frame.motion
+        val image = Modifier.fillMaxSize()
+        AsyncImage(
+            model = frame.url,
+            contentDescription = null,
+            contentScale = ContentScale.Fit,
+            modifier = if (motion == null) image else image.kenBurnsMotion(motion.request) { motion.progress }
+        )
+    }
 }
 
 /** Source removal must retain an accessible exit even when there are no pager pages. */

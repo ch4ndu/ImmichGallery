@@ -31,6 +31,8 @@ import io.ktor.client.request.setBody
 import io.ktor.http.ContentType
 import io.ktor.http.contentType
 import io.ktor.serialization.JsonConvertException
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.JsonObject
@@ -42,8 +44,10 @@ class ImmichApiService(
     private val httpClient: HttpClient,
     private val serverConfigRepository: ServerConfigRepository
 ) {
-    private var timelineServerVersion: ServerVersionResponse? = null
-    private var timelineServerVersionBaseUrl: String? = null
+    private data class CachedServerVersion(val baseUrl: String, val version: ServerVersionResponse)
+
+    private val versionMutex = Mutex()
+    private var cachedVersion: CachedServerVersion? = null
 
     private fun requestSession(): RequestSession {
         val session = serverConfigRepository.currentSession()
@@ -124,19 +128,15 @@ class ImmichApiService(
         }
     }
 
-    private suspend fun timelineServerVersion(currentBaseUrl: String): ServerVersionResponse {
-        timelineServerVersion?.takeIf { timelineServerVersionBaseUrl == currentBaseUrl }
-            ?.let { return it }
-        val endpoint = "$currentBaseUrl/api/server/version"
-        val version = httpClient.get(endpoint).body<ServerVersionResponse>()
-        timelineServerVersion = version
-        timelineServerVersionBaseUrl = currentBaseUrl
-        return version
+    private suspend fun timelineServerVersion(baseUrl: String): ServerVersionResponse = versionMutex.withLock {
+        cachedVersion?.takeIf { it.baseUrl == baseUrl }?.let { return@withLock it.version }
+        val version = httpClient.get("$baseUrl/api/server/version").body<ServerVersionResponse>()
+        cachedVersion = CachedServerVersion(baseUrl, version)
+        version
     }
 
-    fun clearSessionState() {
-        timelineServerVersion = null
-        timelineServerVersionBaseUrl = null
+    suspend fun clearSessionState() = versionMutex.withLock {
+        cachedVersion = null
     }
 
     suspend fun getAlbums(): List<AlbumResponse> {

@@ -21,7 +21,17 @@ internal fun migrateLegacyJvmSettings(
     legacyRoot: Preferences,
     appNode: Preferences
 ) {
-    if (appNode.getBoolean(JVM_SETTINGS_MIGRATION_MARKER, false)) return
+    val migration = appNode.node("migration")
+    if (appNode.get(JVM_SETTINGS_MIGRATION_MARKER, null) != null) {
+        // Persist the new marker before removing the one written by older builds.
+        val completed = appNode.getBoolean(JVM_SETTINGS_MIGRATION_MARKER, false) ||
+                migration.getBoolean(JVM_SETTINGS_MIGRATION_MARKER, false)
+        migration.putBoolean(JVM_SETTINGS_MIGRATION_MARKER, completed)
+        migration.flush()
+        appNode.remove(JVM_SETTINGS_MIGRATION_MARKER)
+        appNode.flush()
+    }
+    if (migration.getBoolean(JVM_SETTINGS_MIGRATION_MARKER, false)) return
     val legacyKeys = legacyRoot.keys().toSet()
     val destinationKeys = appNode.keys().toSet()
     SERVER_SETTING_DESCRIPTORS.forEach { descriptor ->
@@ -49,6 +59,6 @@ internal fun migrateLegacyJvmSettings(
         if (descriptor.key in legacyKeys) legacyRoot.remove(descriptor.key)
     }
     legacyRoot.flush()
-    appNode.putBoolean(JVM_SETTINGS_MIGRATION_MARKER, true)
-    appNode.flush()
+    migration.putBoolean(JVM_SETTINGS_MIGRATION_MARKER, true)
+    migration.flush()
 }

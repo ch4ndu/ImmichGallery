@@ -12,6 +12,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.navigation.compose.NavHost
@@ -43,17 +44,14 @@ fun AppNavigation() {
     val state by viewModel.state.collectAsState()
     val thumbnailSizes: ThumbnailSizesViewModel = koinViewModel()
 
-    when (state.destination) {
-        AppStartupDestination.Loading -> AppNavigationLoading()
-        AppStartupDestination.Login -> AppNavigationHost(
-            startDestination = LoginRoute,
+    if (state.destination == AppStartupDestination.Loading) {
+        AppNavigationLoading()
+    } else {
+        AppNavigationHost(
+            startDestination = if (state.destination == AppStartupDestination.Login) LoginRoute else MainRoute,
             thumbnailSizes = thumbnailSizes,
-            showLocalNetworkPermissionMessage = state.showLocalNetworkPermissionMessage
-        )
-
-        AppStartupDestination.Main -> AppNavigationHost(
-            startDestination = MainRoute,
-            thumbnailSizes = thumbnailSizes
+            startupState = state,
+            onPermissionMessageShown = viewModel::consumeLocalNetworkPermissionMessage
         )
     }
 }
@@ -72,8 +70,11 @@ private fun AppNavigationLoading() {
 private fun AppNavigationHost(
     startDestination: Any,
     thumbnailSizes: ThumbnailSizesViewModel,
-    showLocalNetworkPermissionMessage: Boolean = false
+    startupState: AppStartupState,
+    onPermissionMessageShown: () -> Unit
 ) {
+    // A retained navigation graph must read the current delivery flag on each visit to Login.
+    val showPermissionMessage by rememberUpdatedState(startupState.showLocalNetworkPermissionMessage)
     val navController = rememberNavController()
     val rootEntry by navController.currentBackStackEntryAsState()
     val destination = rootEntry?.destination
@@ -110,7 +111,7 @@ private fun AppNavigationHost(
     val mainState = mainViewModel?.screenState?.collectAsState()?.value
     val isLoggedIn: GetLoginStatusUseCase = koinInject()
     val canAdmit = isAuthenticatedRoute && mainState?.acceptsNavigation != false && isLoggedIn() &&
-        (!showLocalNetworkPermissionMessage || thumbnailSizes.loginConfirmed)
+        startupState.allowsThumbnailAdmission(thumbnailSizes.loginConfirmed)
 
     val session by thumbnailSizes.session.collectAsState()
     LaunchedEffect(rootEntry, canAdmit, session == null, thumbnailSizes) {
@@ -139,7 +140,8 @@ private fun AppNavigationHost(
         ) {
             composable<LoginRoute> {
                 LoginScreen(
-                    showLocalNetworkPermissionMessage = showLocalNetworkPermissionMessage,
+                    showLocalNetworkPermissionMessage = showPermissionMessage,
+                    onPermissionMessageShown = onPermissionMessageShown,
                     onLoginSuccess = {
                         thumbnailSizes.confirmLogin()
                         dateRequests.beginSession()

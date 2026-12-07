@@ -6,6 +6,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.composed
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.foundation.focusable
 import androidx.compose.ui.focus.focusRequester
@@ -83,22 +84,24 @@ actual fun Modifier.desktopGridZoom(
     currentHeight: Float,
     bounds: RowHeightBounds,
     onHeightChanged: (Float) -> Unit,
-): Modifier = this.pointerInput(currentHeight, bounds) {
-    awaitPointerEventScope {
-        while (true) {
-            val event = awaitPointerEvent()
-            if (event.type != PointerEventType.Scroll) continue
-            val mods = event.keyboardModifiers
-            if (!mods.isCtrlPressed && !mods.isMetaPressed) continue
-            val dy = event.changes.firstOrNull()?.scrollDelta?.y ?: 0f
-            if (dy == 0f) continue
-            val factor = if (dy < 0f) ZOOM_IN_FACTOR else ZOOM_OUT_FACTOR
-            val newHeight = (currentHeight * factor)
-                .coerceIn(bounds.min, bounds.max)
-            if (newHeight != currentHeight) {
-                onHeightChanged(newHeight)
+): Modifier = composed {
+    val height by rememberUpdatedState(currentHeight)
+    val limits by rememberUpdatedState(bounds)
+    val changeHeight by rememberUpdatedState(onHeightChanged)
+    Modifier.pointerInput(Unit) {
+        awaitPointerEventScope {
+            while (true) {
+                val event = awaitPointerEvent()
+                if (event.type != PointerEventType.Scroll) continue
+                val mods = event.keyboardModifiers
+                if (!mods.isCtrlPressed && !mods.isMetaPressed) continue
+                val dy = event.changes.firstOrNull()?.scrollDelta?.y ?: 0f
+                if (dy == 0f) continue
+                val factor = if (dy < 0f) ZOOM_IN_FACTOR else ZOOM_OUT_FACTOR
+                val newHeight = (height * factor).coerceIn(limits.min, limits.max)
+                if (newHeight != height) changeHeight(newHeight)
+                event.changes.forEach { it.consume() }
             }
-            event.changes.forEach { it.consume() }
         }
     }
 }

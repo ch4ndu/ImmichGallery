@@ -1,9 +1,71 @@
 package com.udnahc.immichgallery.ui.screen.timeline
 
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
 
 class TimelineRefreshQueueOrderingTest {
+    @Test
+    @OptIn(ExperimentalCoroutinesApi::class)
+    fun cancellingAnOlderJoinDoesNotReleaseTheNewerAnonymousClaim() = runTest {
+        val mutex = Mutex()
+        val claims = TimelineManualRefreshClaims(mutex)
+        val visibleWorker = Job()
+        val older = launch(start = CoroutineStart.UNDISPATCHED) {
+            claims.begin(null) { visibleWorker }
+            error("The cancelled join should not finish")
+        }
+        val newer = claims.begin(null) { null }
+        mutex.lock()
+        try {
+            older.cancel()
+            runCurrent()
+            assertFalse(older.isCompleted)
+        } finally {
+            mutex.unlock()
+        }
+        older.join()
+        assertTrue(mutex.withLock { claims.isActiveLocked(null) })
+        claims.release(newer)
+        assertFalse(mutex.withLock { claims.isActiveLocked(null) })
+        visibleWorker.cancel()
+    }
+
+    @Test
+    @OptIn(ExperimentalCoroutinesApi::class)
+    fun cancelledRefreshFinallyReleasesItsClaimAfterQueueMutexBecomesAvailable() = runTest {
+        val mutex = Mutex()
+        val claims = TimelineManualRefreshClaims(mutex)
+        val worker = launch(start = CoroutineStart.UNDISPATCHED) {
+            val claim = claims.begin(null) { null }
+            try {
+                awaitCancellation()
+            } finally {
+                claims.release(claim)
+            }
+        }
+        mutex.lock()
+        try {
+            worker.cancel()
+            runCurrent()
+            assertFalse(worker.isCompleted)
+        } finally {
+            mutex.unlock()
+        }
+        worker.join()
+        assertFalse(mutex.withLock { claims.isActiveLocked(null) })
+    }
+
     @Test
     fun newerDragTargetDemotesOlderDragBuckets() {
         val ordering = reorderTimelineRefreshQueue(

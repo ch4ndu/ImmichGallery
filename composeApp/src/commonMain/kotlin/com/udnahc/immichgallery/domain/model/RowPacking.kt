@@ -18,7 +18,7 @@ data class RowHeightBounds(
 }
 
 fun rowHeightBoundsForViewport(viewportHeightDp: Float): RowHeightBounds {
-    if (viewportHeightDp <= 0f) {
+    if (!viewportHeightDp.isFinite() || viewportHeightDp <= 0f) {
         return RowHeightBounds(0f, Float.MAX_VALUE)
     }
     return RowHeightBounds(
@@ -42,10 +42,13 @@ fun packIntoRows(
     minCompleteRowHeight: Float = 0f,
     rowKeyPrefix: String = "row"
 ): List<RowItem> {
-    if (availableWidth <= 0f || assets.isEmpty()) return emptyList()
+    if (assets.isEmpty() || !availableWidth.isFinite() || availableWidth <= 0f ||
+        !targetRowHeight.isFinite() || targetRowHeight <= 0f || !maxRowHeight.isFinite() || maxRowHeight <= 0f ||
+        !spacing.isFinite() || spacing < 0f || !minCompleteRowHeight.isFinite() || minCompleteRowHeight < 0f
+    ) return emptyList()
     val rows = mutableListOf<RowItem>()
     var currentRow = mutableListOf<PhotoItem>()
-    var currentSumAR = 0f
+    var currentSumAR = 0.0
     var currentRowSourceStartIndex = sourceStartIndexOffset
 
     fun rowKey(
@@ -67,17 +70,18 @@ fun packIntoRows(
 
     for ((assetIndex, asset) in assets.withIndex()) {
         val sourceIndex = sourceStartIndexOffset + assetIndex
+        val ratio = asset.aspectRatio.takeIf { it.isFinite() && it > 0f } ?: 1f
         val photoItem = PhotoItem(
             gridKey = "p_${asset.id}",
             bucketIndex = bucketIndex,
             sectionLabel = sectionLabel,
-            asset = asset
+            asset = if (ratio == asset.aspectRatio) asset else asset.copy(aspectRatio = ratio)
         )
         if (promoteWideImages &&
             currentRow.isEmpty() &&
-            asset.aspectRatio >= WIDE_FULL_WIDTH_ASPECT_RATIO
+            ratio >= WIDE_FULL_WIDTH_ASPECT_RATIO
         ) {
-            val fullWidthHeight = availableWidth / asset.aspectRatio
+            val fullWidthHeight = (availableWidth / ratio).coerceAtLeast(Float.MIN_VALUE)
             val maxPromotedHeight = minOf(
                 maxRowHeight,
                 targetRowHeight * WIDE_FULL_WIDTH_TARGET_MULTIPLIER
@@ -102,10 +106,16 @@ fun packIntoRows(
             currentRowSourceStartIndex = sourceIndex
         }
         currentRow.add(photoItem)
-        currentSumAR += asset.aspectRatio
-        val neededWidth = targetRowHeight * currentSumAR + (currentRow.size - 1) * spacing
-        if (neededWidth >= availableWidth && currentRow.size >= minCompleteRowPhotos) {
-            val actualHeight = (availableWidth - (currentRow.size - 1) * spacing) / currentSumAR
+        currentSumAR += ratio
+        val gapWidth = (currentRow.size - 1) * spacing.toDouble()
+        val neededWidth = targetRowHeight * currentSumAR + gapWidth
+        val rowIsFull = neededWidth >= availableWidth && currentRow.size >= minCompleteRowPhotos
+        // Finish this row before adding a gap that would leave no width for photos.
+        val nextGapWouldFillRow = assetIndex < assets.lastIndex && gapWidth + spacing >= availableWidth
+        if (rowIsFull || nextGapWouldFillRow) {
+            val fittedHeight = ((availableWidth - gapWidth) / currentSumAR).toFloat()
+                .coerceIn(Float.MIN_VALUE, Float.MAX_VALUE)
+            val actualHeight = if (rowIsFull) fittedHeight else minOf(targetRowHeight, fittedHeight)
             rows.add(
                 RowItem(
                     gridKey = rowKey(currentRowSourceStartIndex, currentRow.first()),
@@ -113,13 +123,14 @@ fun packIntoRows(
                     sectionLabel = sectionLabel,
                     photos = currentRow.toList(),
                     rowHeight = clampedRowHeight(actualHeight),
+                    isComplete = rowIsFull,
                     kind = kind,
                     sourceStartIndex = currentRowSourceStartIndex,
                     sourceCount = currentRow.size
                 )
             )
             currentRow = mutableListOf()
-            currentSumAR = 0f
+            currentSumAR = 0.0
             currentRowSourceStartIndex = sourceIndex + 1
         }
     }

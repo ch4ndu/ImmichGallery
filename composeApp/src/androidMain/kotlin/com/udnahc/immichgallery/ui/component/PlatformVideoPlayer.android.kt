@@ -6,6 +6,7 @@ import android.content.ContextWrapper
 import android.provider.Settings
 import android.view.Window
 import android.view.WindowManager
+import androidx.annotation.OptIn as AndroidOptIn
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
@@ -20,11 +21,16 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.Dp
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.PlayerView
+import com.udnahc.immichgallery.data.repository.ServerConfigRepository
+import org.koin.compose.koinInject
 import kotlin.coroutines.EmptyCoroutineContext
 import org.openani.mediamp.exoplayer.ExoPlayerMediampPlayer
 import org.openani.mediamp.exoplayer.compose.ExoPlayerMediampPlayerSurface
 
+@AndroidOptIn(UnstableApi::class)
 @Composable
 internal actual fun PlatformVideoPlayer(
     playbackUrl: String,
@@ -44,14 +50,21 @@ internal actual fun PlatformVideoPlayer(
     val context = LocalContext.current
     val applicationContext = context.applicationContext
     val normalState = rememberNormalVideoPlaybackState(playbackUrl, apiKey)
-    val player = rememberMediaMpPlayer(playbackUrl, apiKey, slideshowRequest, applicationContext, normalState.retryAttempt) {
-        ExoPlayerMediampPlayer(applicationContext, EmptyCoroutineContext)
+    val configuration = koinInject<ServerConfigRepository>()
+    val player = rememberMediaMpPlayer(playbackUrl, apiKey, slideshowRequest, applicationContext, configuration, normalState.retryAttempt) {
+        val guardedFactory = AndroidAuthenticatedVideoDataSource.Factory(configuration, apiKey)
+        val openingFastRetryPolicy = OpeningFastRetryPolicy()
+        ExoPlayerMediampPlayer(applicationContext, EmptyCoroutineContext, mediaSourceInterceptor = { original, _ ->
+            DefaultMediaSourceFactory(guardedFactory)
+                .setLoadErrorHandlingPolicy(openingFastRetryPolicy)
+                .createMediaSource(original.mediaItem)
+        }).also { it.impl.addListener(openingFastRetryPolicy) }
     }
     // ExoPlayer has no MediaMP audio-level feature; app-owned mute applies volume 0.
     MediaMpVideoBinding(
         player = player,
         url = playbackUrl,
-        headers = mapOf(API_KEY_HEADER to apiKey),
+        headers = emptyMap(),
         isCurrentPage = isCurrentPage,
         normalState = normalState,
         slideshowRequest = slideshowRequest,

@@ -34,11 +34,11 @@ class GetSlideshowCollectionUseCase(
                 }
             }
             SlideshowWindowSource.Favorites -> buildList {
-                val owner = currentUser().getOrThrow().id
+                val user = currentUser().getOrThrow()
                 var consumed = emptySet<Int>()
                 var page = 1
                 while (true) {
-                    val result = favorites(owner, page, consumed).getOrThrow()
+                    val result = favorites(user.id, page, consumed).getOrThrow()
                     addAll(result.assets)
                     consumed = result.consumedPages
                     page = result.nextPage ?: break

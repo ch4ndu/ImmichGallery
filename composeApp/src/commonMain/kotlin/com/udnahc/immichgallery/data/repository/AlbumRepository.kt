@@ -5,12 +5,14 @@ import androidx.room.useWriterConnection
 import com.udnahc.immichgallery.data.local.AppDatabase
 import com.udnahc.immichgallery.data.local.dao.AlbumDao
 import com.udnahc.immichgallery.data.local.dao.AlbumAssetRefOrder
+import com.udnahc.immichgallery.data.local.dao.SQLITE_IN_QUERY_CHUNK_SIZE
 import com.udnahc.immichgallery.data.local.dao.AssetDao
 import com.udnahc.immichgallery.data.local.dao.DetailMosaicCacheDao
 import com.udnahc.immichgallery.data.local.dao.SyncMetadataDao
 import com.udnahc.immichgallery.data.local.entity.AlbumAssetCrossRef
 import com.udnahc.immichgallery.data.local.entity.AlbumEntity
 import com.udnahc.immichgallery.data.local.entity.SyncMetadataEntity
+import com.udnahc.immichgallery.data.model.AlbumDetailResponse
 import com.udnahc.immichgallery.data.model.nextPageNumberAfter
 import com.udnahc.immichgallery.data.remote.ImmichApiService
 import com.udnahc.immichgallery.domain.model.Album
@@ -110,8 +112,7 @@ class AlbumRepository(
                     database.useWriterConnection { transactor ->
                         transactor.immediateTransaction {
                         val removedAlbumIds = albumDao.getAlbumIds().toSet() - entities.map { it.id }.toSet()
-                        if (removedAlbumIds.isNotEmpty()) {
-                            val removedIds = removedAlbumIds.toList()
+                        removedAlbumIds.chunked(SQLITE_IN_QUERY_CHUNK_SIZE).forEach { removedIds ->
                             val removedAssetIds = removedIds.flatMap { id ->
                                 albumDao.getAlbumAssetRefOrders(id).map { it.assetId }
                             }
@@ -145,9 +146,6 @@ class AlbumRepository(
         return sessionStateRepository.withOperation { token -> runSuspendCatching {
             val pageWindow = detailRawPageWindow(page, size)
             val baseRawOffset = pageWindow.startSortOrder
-            val before = withContext(Dispatchers.IO) {
-                albumDao.getAlbumAssets(albumId)
-            }
             val detail = if (page == 1) apiService.getAlbumDetail(albumId) else null
             val resolvedOrder = normalizeAlbumOrder(detail?.order ?: order)
             val response = apiService.getAlbumAssets(albumId, page, size, resolvedOrder)
@@ -162,6 +160,7 @@ class AlbumRepository(
             }
             val skippedRawRange = detailSkippedForwardRawRange(page, nextPage, size)
             val supportedAssets = supportedDetailRawAssetResponses(rawItems, baseRawOffset)
+            sessionStateRepository.withCommit(token) { database.ensureEditsResolutionVersion() }
             val assetEntities = prepareDetailAssetEntities(
                 supportedAssets.map { it.response },
                 assetDao,
@@ -169,25 +168,17 @@ class AlbumRepository(
             )
             val fetchedRefs = detailRawAssetRefs(supportedAssets)
             val crossRefs = albumRawCrossRefs(albumId, supportedAssets)
-            val cachedAlbum = withContext(Dispatchers.IO) {
-                albumDao.getAlbum(albumId)
-            }
-            val detailAlbum = detail?.let {
-                AlbumEntity(
-                    id = it.id,
-                    name = it.albumName,
-                    assetCount = it.assetCount,
-                    thumbnailAssetId = cachedAlbum?.thumbnailAssetId,
-                    updatedAt = cachedAlbum?.updatedAt ?: ""
-                )
-            }
+            var albumName = ""
             var changed = false
             sessionStateRepository.withCommit(token) {
                 withContext(Dispatchers.IO) {
                     database.useWriterConnection { transactor ->
                         transactor.immediateTransaction {
-                        if (detailAlbum != null) {
-                            albumDao.upsertAlbums(listOf(detailAlbum))
+                        val before = albumDao.getAlbumAssets(albumId)
+                        val cachedAlbum = albumDao.getAlbum(albumId)
+                        albumName = detail?.albumName ?: cachedAlbum?.name.orEmpty()
+                        if (detail != null) {
+                            albumDao.upsertAlbums(listOf(detail.withCachedMetadata(cachedAlbum)))
                         }
                         val existingWindowRefs =
                             if (hasMore) {
@@ -209,25 +200,28 @@ class AlbumRepository(
                             tailRefsAfterWindow = tailRefsAfterWindow,
                             hasMore = hasMore
                         )
-                        val skipAssetWrite = detailRawPageWriteUnchanged(
+                        val existingAssetsById = before.associateBy { it.id }
+                        val skipReplacement = detailRawPageWriteUnchanged(
                             existingWindowRefs = existingWindowRefs,
                             fetchedRefs = fetchedRefs,
                             tailRefsAfterWindow = tailRefsAfterWindow,
-                            existingAssetsById = before.associateBy { it.id },
+                            existingAssetsById = existingAssetsById,
                             candidates = assetEntities,
                             hasMore = hasMore
                         )
+                        val rangeToClear = skippedRawRange.takeUnless { rawWindowChanged }
+                        val skippedAssetIds = rangeToClear?.let { range ->
+                            albumDao.getAlbumAssetRefOrdersInSortRange(
+                                albumId, range.startSortOrder, range.endSortOrder
+                            ).map { it.assetId }
+                        }.orEmpty()
                         val removedAssetCandidates = if (rawWindowChanged) {
                             albumDao.getAlbumAssetRefOrdersFromSortOrder(albumId, baseRawOffset)
                                 .map { it.assetId }
+                        } else skippedAssetIds
+                        if (skipReplacement) {
+                            assetDao.markNewlyResolvedDetailEdits(existingAssetsById, assetEntities)
                         } else {
-                            existingWindowRefs.map { it.assetId } + skippedRawRange?.let { range ->
-                                albumDao.getAlbumAssetRefOrdersInSortRange(
-                                    albumId, range.startSortOrder, range.endSortOrder
-                                ).map { it.assetId }
-                            }.orEmpty()
-                        }
-                        if (!skipAssetWrite) {
                             assetDao.upsertAssetsRefreshingTimelineSnapshots(assetEntities)
                             if (rawWindowChanged) {
                                 albumDao.replaceAlbumRefsFromSortOrder(
@@ -244,18 +238,18 @@ class AlbumRepository(
                                 )
                             }
                         }
-                        val rangeToClear = skippedRawRange.takeIf { !rawWindowChanged }
-                        if (rangeToClear != null) {
+                        if (rangeToClear != null && skippedAssetIds.isNotEmpty()) {
                             albumDao.clearAlbumRefsInSortRange(
                                 albumId = albumId,
                                 startSortOrder = rangeToClear.startSortOrder,
                                 endSortOrder = rangeToClear.endSortOrder
                             )
                         }
-                        val touchedRefs = !skipAssetWrite || rangeToClear != null
-                        if (touchedRefs) assetDao.pruneRemovedAssetCandidates(removedAssetCandidates)
-                        val after = if (touchedRefs) albumDao.getAlbumAssets(albumId) else before
-                        changed = touchedRefs && orderedAssetsChanged(before, after)
+                        if (removedAssetCandidates.isNotEmpty()) {
+                            assetDao.pruneRemovedAssetCandidates(removedAssetCandidates)
+                        }
+                        changed = (!skipReplacement || skippedAssetIds.isNotEmpty()) &&
+                            orderedAssetsChanged(before, albumDao.getAlbumAssets(albumId))
                         if (changed) {
                             detailMosaicCacheDao.clearOwnerCache(
                                 DetailMosaicCacheOwnerType.ALBUM.name,
@@ -275,7 +269,7 @@ class AlbumRepository(
                 }
             }
             AlbumDetailSyncResult(
-                albumName = detail?.albumName ?: cachedAlbum?.name.orEmpty(),
+                albumName = albumName,
                 changed = changed,
                 nextPage = nextPage,
                 order = resolvedOrder
@@ -285,12 +279,6 @@ class AlbumRepository(
 
     suspend fun syncAllAlbumAssets(albumId: String): Result<AlbumDetailSyncResult> {
         return sessionStateRepository.withOperation { token -> runSuspendCatching {
-            val before = withContext(Dispatchers.IO) {
-                albumDao.getAlbumAssets(albumId)
-            }
-            val beforeRefs = withContext(Dispatchers.IO) {
-                albumDao.getAlbumAssetRefOrders(albumId).toDetailRawAssetRefs()
-            }
             val detail = apiService.getAlbumDetail(albumId)
             val order = normalizeAlbumOrder(detail.order)
             val allItems = mutableListOf<DetailRawAssetResponse>()
@@ -311,6 +299,7 @@ class AlbumRepository(
                 nextPage?.let { detailRawPageWindow(it, ALBUM_PAGE_SIZE) }
                 page = nextPage ?: break
             }
+            sessionStateRepository.withCommit(token) { database.ensureEditsResolutionVersion() }
             val assetEntities = prepareDetailAssetEntities(
                 allItems.map { it.response },
                 assetDao,
@@ -318,38 +307,31 @@ class AlbumRepository(
             )
             val fetchedRefs = detailRawAssetRefs(allItems)
             val crossRefs = albumRawCrossRefs(albumId, allItems)
-            val cachedAlbum = withContext(Dispatchers.IO) {
-                albumDao.getAlbum(albumId)
-            }
-            val detailAlbum = AlbumEntity(
-                id = detail.id,
-                name = detail.albumName,
-                assetCount = detail.assetCount,
-                thumbnailAssetId = cachedAlbum?.thumbnailAssetId,
-                updatedAt = cachedAlbum?.updatedAt ?: ""
-            )
             var changed = false
             var completeAssets: List<Asset> = emptyList()
             sessionStateRepository.withCommit(token) {
                 withContext(Dispatchers.IO) {
                     database.useWriterConnection { transactor ->
                         transactor.immediateTransaction {
-                        albumDao.upsertAlbums(listOf(detailAlbum))
-                        val skipAssetWrite = detailRawFullWriteUnchanged(
+                        val before = albumDao.getAlbumAssets(albumId)
+                        val beforeRefs = albumDao.getAlbumAssetRefOrders(albumId).toDetailRawAssetRefs()
+                        albumDao.upsertAlbums(listOf(detail.withCachedMetadata(albumDao.getAlbum(albumId))))
+                        val existingAssetsById = before.associateBy { it.id }
+                        val skipReplacement = detailRawFullWriteUnchanged(
                             existingRefs = beforeRefs,
                             fetchedRefs = fetchedRefs,
-                            existingAssetsById = before.associateBy { it.id },
+                            existingAssetsById = existingAssetsById,
                             candidates = assetEntities
                         )
-                        if (!skipAssetWrite) {
-                            val removedAssetCandidates = albumDao.getAlbumAssetRefOrders(albumId)
-                                .map { it.assetId }
+                        if (skipReplacement) {
+                            assetDao.markNewlyResolvedDetailEdits(existingAssetsById, assetEntities)
+                        } else {
+                            val removedAssetCandidates = beforeRefs.map { it.assetId }
                             assetDao.upsertAssetsRefreshingTimelineSnapshots(assetEntities)
                             albumDao.replaceAlbumRefs(albumId, crossRefs)
                             assetDao.pruneRemovedAssetCandidates(removedAssetCandidates)
                         }
-                        val after = if (skipAssetWrite) before else albumDao.getAlbumAssets(albumId)
-                        changed = !skipAssetWrite && orderedAssetsChanged(before, after)
+                        changed = !skipReplacement && orderedAssetsChanged(before, albumDao.getAlbumAssets(albumId))
                         // Capture the complete prepared source under the same commit as its cache write.
                         // Never reread shared refs after publication: another page refresh may truncate them.
                         completeAssets = assetEntities.mapNotNull { it.toDomainOrNull(baseUrl()) }.toList()
@@ -419,3 +401,12 @@ internal fun albumSkippedForwardRawRange(
 
 private fun List<AlbumAssetRefOrder>.toDetailRawAssetRefs(): List<DetailRawAssetRef> =
     map { ref -> DetailRawAssetRef(ref.assetId, ref.sortOrder) }
+
+private fun AlbumDetailResponse.withCachedMetadata(cached: AlbumEntity?): AlbumEntity =
+    AlbumEntity(
+        id = id,
+        name = albumName,
+        assetCount = assetCount,
+        thumbnailAssetId = cached?.thumbnailAssetId,
+        updatedAt = cached?.updatedAt.orEmpty()
+    )

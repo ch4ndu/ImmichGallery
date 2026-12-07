@@ -12,7 +12,7 @@ import coil3.compose.AsyncImage
 import coil3.compose.LocalPlatformContext
 import coil3.request.ImageRequest
 import coil3.request.crossfade
-import kotlin.random.Random
+import com.udnahc.immichgallery.domain.model.SlideshowMediaRequest
 
 private const val PAN_FRACTION = 0.04f
 
@@ -60,7 +60,7 @@ private val presets = listOf(
 
 @Composable
 fun KenBurnsImage(
-    url: String,
+    request: SlideshowMediaRequest,
     progress: () -> Float,
     motionEnabled: Boolean = true,
     thumbnailCacheKey: String? = null,
@@ -68,13 +68,11 @@ fun KenBurnsImage(
     onError: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
-    // Pick a random preset per URL
-    val preset = remember(url) { presets[Random.nextInt(presets.size)] }
-
     // Pull the grid-side thumbnail out of Coil's memory cache as an instant
     // placeholder so page advances during slideshow don't flash empty while the
     // high-res image decodes. Same pattern as ImageContent in AssetPageContent.
     val context = LocalPlatformContext.current
+    val url = request.mediaKey
     val imageRequest = remember(context, url, thumbnailCacheKey) {
         ImageRequest.Builder(context)
             .data(url)
@@ -94,21 +92,24 @@ fun KenBurnsImage(
             onSuccess = { onReady() },
             onError = { onError() },
             contentScale = ContentScale.Fit,
-            modifier = Modifier
-                .fillMaxSize()
-                .graphicsLayer {
-                    val transform = interpolateKenBurnsTransform(
-                        preset = preset,
-                        widthPx = size.width,
-                        heightPx = size.height,
-                        progress = progress()
-                    )
-                    scaleX = if (motionEnabled) transform.scale else 1f
-                    scaleY = if (motionEnabled) transform.scale else 1f
-                    translationX = if (motionEnabled) transform.translationX else 0f
-                    translationY = if (motionEnabled) transform.translationY else 0f
-                }
+            modifier = if (motionEnabled) {
+                Modifier.fillMaxSize().kenBurnsMotion(request, progress)
+            } else Modifier.fillMaxSize()
         )
+    }
+}
+
+internal fun kenBurnsPreset(request: SlideshowMediaRequest): KenBurnsPreset =
+    presets[request.hashCode().mod(presets.size)]
+
+internal fun Modifier.kenBurnsMotion(request: SlideshowMediaRequest, progress: () -> Float): Modifier {
+    val preset = kenBurnsPreset(request)
+    return graphicsLayer {
+        val transform = interpolateKenBurnsTransform(preset, size.width, size.height, progress())
+        scaleX = transform.scale
+        scaleY = transform.scale
+        translationX = transform.translationX
+        translationY = transform.translationY
     }
 }
 

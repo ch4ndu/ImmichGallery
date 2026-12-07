@@ -101,47 +101,55 @@ class SessionStateRepository {
     }
 
     suspend fun <T> mutate(block: suspend () -> T): T =
+        mutationMutex.withLock { mutateLocked(block) }
+
+    suspend fun mutateIf(shouldMutate: suspend () -> Boolean, block: suspend () -> Unit) {
         mutationMutex.withLock {
-            val callerJob = currentCoroutineContext()[Job]
-            val jobsToCancel = commitMutex.withLock {
-                stateMutex.withLock {
-                    admissionOpen = false
-                    val oldGeneration = generation
-                    generation += 1
-                    registeredJobs[oldGeneration]
-                        .orEmpty()
-                        .keys
-                        .filterNot { it === callerJob }
-                }
+            if (shouldMutate()) mutateLocked(block)
+        }
+    }
+
+    private suspend fun <T> mutateLocked(block: suspend () -> T): T {
+        val callerJob = currentCoroutineContext()[Job]
+        val jobsToCancel = commitMutex.withLock {
+            stateMutex.withLock {
+                admissionOpen = false
+                val oldGeneration = generation
+                generation += 1
+                registeredJobs[oldGeneration]
+                    .orEmpty()
+                    .keys
+                    .filterNot { it === callerJob }
             }
-            var mutationSucceeded = false
-            try {
-                jobsToCancel.forEach { job ->
-                    job.cancel(StaleSessionOperationException())
-                }
-                withContext(NonCancellable) {
-                    jobsToCancel.joinAll()
-                }
-                val result = commitMutex.withLock {
-                    currentCoroutineContext().ensureActive()
-                    block()
-                }
-                mutationSucceeded = true
-                result
-            } finally {
-                withContext(NonCancellable) {
-                    stateMutex.withLock {
-                        if (mutationSucceeded) ownerEpoch += 1
-                        admissionOpen = true
-                        publishedState.value = SessionOperationStamp(
-                            generation = generation,
-                            ownerEpoch = ownerEpoch
-                        )
-                        registeredJobs.keys.removeAll { it < generation }
-                    }
+        }
+        var mutationSucceeded = false
+        return try {
+            jobsToCancel.forEach { job ->
+                job.cancel(StaleSessionOperationException())
+            }
+            withContext(NonCancellable) {
+                jobsToCancel.joinAll()
+            }
+            val result = commitMutex.withLock {
+                currentCoroutineContext().ensureActive()
+                block()
+            }
+            mutationSucceeded = true
+            result
+        } finally {
+            withContext(NonCancellable) {
+                stateMutex.withLock {
+                    if (mutationSucceeded) ownerEpoch += 1
+                    admissionOpen = true
+                    publishedState.value = SessionOperationStamp(
+                        generation = generation,
+                        ownerEpoch = ownerEpoch
+                    )
+                    registeredJobs.keys.removeAll { it < generation }
                 }
             }
         }
+    }
 
     internal suspend fun currentGeneration(): Long = stateMutex.withLock { generation }
 

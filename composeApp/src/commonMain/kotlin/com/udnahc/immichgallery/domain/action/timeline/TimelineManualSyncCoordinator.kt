@@ -12,12 +12,18 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
-import kotlin.concurrent.atomics.AtomicLong
-import kotlin.concurrent.atomics.ExperimentalAtomicApi
+import org.koin.mp.KoinPlatformTools
+import org.koin.mp.Lockable
+import kotlin.random.Random
 
 sealed interface TimelineManualSyncEvent {
     data class Started(val request: TimelineManualSyncRequest) : TimelineManualSyncEvent
@@ -29,60 +35,96 @@ sealed interface TimelineManualSyncEvent {
     data class SessionCancelled(val request: TimelineManualSyncRequest) : TimelineManualSyncEvent
 }
 
-@OptIn(ExperimentalAtomicApi::class)
 class TimelineManualSyncCoordinator(
     private val action: TimelineManualSyncAction,
     private val syncActivityTracker: SyncActivityTracker,
     private val sessionStateRepository: SessionStateRepository = SessionStateRepository()
 ) {
-    private val requestIds = AtomicLong(0L)
+    val instanceId: String = Random.nextBytes(16).toHexString()
     private val _events = MutableSharedFlow<TimelineManualSyncEvent>(
         extraBufferCapacity = TIMELINE_MANUAL_SYNC_EVENT_BUFFER
     )
     val events: SharedFlow<TimelineManualSyncEvent> = _events.asSharedFlow()
 
-    fun nextRequestId(): Long = requestIds.addAndFetch(1L)
+    private val terminalLock = Lockable()
+    private var lastRequestId = 0L
+    private val pendingIssuedRequestIds = mutableSetOf<Long>()
+    private val runningRequests = mutableSetOf<Long>()
+    private val _terminalEvents = MutableStateFlow<Map<Long, TimelineManualSyncEvent>>(emptyMap())
+    val terminalEvents: StateFlow<Map<Long, TimelineManualSyncEvent>> = _terminalEvents.asStateFlow()
+
+    fun nextRequestId(): Long = KoinPlatformTools.synchronized(terminalLock) {
+        lastRequestId += 1L
+        pendingIssuedRequestIds.add(lastRequestId)
+        lastRequestId
+    }
 
     suspend fun run(request: TimelineManualSyncRequest): Result<TimelineManualSyncResult> {
+        val claimed = KoinPlatformTools.synchronized(terminalLock) {
+            claimIssuedRequest(request) && runningRequests.add(request.requestId)
+        }
+        if (!claimed) {
+            return Result.failure(IllegalStateException("Unrecognized or already-claimed manual sync request"))
+        }
         return try {
-            sessionStateRepository.withOperationForStamp(request.sessionStamp) {
-                runRegistered(request)
+            val result = sessionStateRepository.withOperationForStamp(request.sessionStamp) {
+                currentCoroutineContext().ensureActive()
+                _events.emit(TimelineManualSyncEvent.Started(request))
+                syncActivityTracker.track(SyncActivityKey.TimelineManualSync) {
+                    action(request)
+                }.getOrThrow()
             }
-        } catch (error: StaleSessionOperationException) {
-            emitSessionCancelled(request)
-            throw error
-        } catch (error: SessionOperationRejectedException) {
-            emitSessionCancelled(request)
-            throw error
+            currentCoroutineContext().ensureActive()
+            finishRun(TimelineManualSyncEvent.Completed(result))
+            Result.success(result)
+        } catch (error: Throwable) {
+            val event = when (error) {
+                is StaleSessionOperationException, is SessionOperationRejectedException ->
+                    TimelineManualSyncEvent.SessionCancelled(request)
+                else -> TimelineManualSyncEvent.Failed(request, error)
+            }
+            withContext(NonCancellable) { finishRun(event) }
+            if (error is CancellationException || error !is Exception) throw error
+            Result.failure(error)
         }
     }
 
-    private suspend fun runRegistered(
-        request: TimelineManualSyncRequest
-    ): Result<TimelineManualSyncResult> {
-        _events.emit(TimelineManualSyncEvent.Started(request))
-        return try {
-            syncActivityTracker.track(SyncActivityKey.TimelineManualSync) {
-                action(request)
-            }.also { result ->
-                result.fold(
-                    onSuccess = { _events.emit(TimelineManualSyncEvent.Completed(it)) },
-                    onFailure = { _events.emit(TimelineManualSyncEvent.Failed(request, it)) }
-                )
+    fun reportStartFailureIfUnclaimed(request: TimelineManualSyncRequest, error: Throwable) {
+        KoinPlatformTools.synchronized(terminalLock) {
+            if (claimIssuedRequest(request)) {
+                publishTerminal(TimelineManualSyncEvent.Failed(request, error))
             }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            _events.emit(TimelineManualSyncEvent.Failed(request, e))
-            Result.failure(e)
         }
     }
 
-    private suspend fun emitSessionCancelled(request: TimelineManualSyncRequest) {
-        withContext(NonCancellable) {
-            _events.emit(TimelineManualSyncEvent.SessionCancelled(request))
+    fun acknowledgeOrRetire(requestId: Long) = retireRequests(listOf(requestId))
+
+    fun retireRequests(requestIds: Collection<Long>) {
+        KoinPlatformTools.synchronized(terminalLock) {
+            for (id in requestIds) {
+                pendingIssuedRequestIds.remove(id)
+                runningRequests.remove(id)
+            }
+            _terminalEvents.value -= requestIds.toSet()
         }
     }
+
+    private fun finishRun(event: TimelineManualSyncEvent) {
+        KoinPlatformTools.synchronized(terminalLock) {
+            if (runningRequests.remove(event.requestId)) publishTerminal(event)
+        }
+    }
+
+    // Publish under terminalLock. A full legacy event buffer must never stall cancellation.
+    private fun publishTerminal(event: TimelineManualSyncEvent) {
+        _terminalEvents.value += event.requestId to event
+        _events.tryEmit(event)
+    }
+
+    // Check the instance before consuming a numeric ID that may also exist in another coordinator.
+    private fun claimIssuedRequest(request: TimelineManualSyncRequest): Boolean =
+        request.coordinatorInstanceId == instanceId &&
+                pendingIssuedRequestIds.remove(request.requestId)
 }
 
 internal suspend fun TimelineManualSyncEvent.applyIfCurrentToTimelineOwner(

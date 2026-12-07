@@ -92,13 +92,13 @@ class LoginViewModel(
         while (true) {
             val currentState = _state.value
             if (currentState.isLoading || currentState.isLoggedIn) return null
-            if (currentState.serverUrl.isBlank() || currentState.apiKey.isBlank()) {
-                if (_state.compareAndSet(currentState, currentState.copy(error = LoginUiMessage.RequiredFields))) {
-                    return null
-                }
-            } else if (_state.compareAndSet(currentState, currentState.copy(isLoading = true, error = null))) {
-                return currentState
-            }
+            val hasCredentials = currentState.serverUrl.isNotBlank() && currentState.apiKey.isNotBlank()
+            val claimed = currentState.copy(
+                isLoading = hasCredentials,
+                error = if (hasCredentials) null else LoginUiMessage.RequiredFields,
+                canOpenLocalNetworkSettings = false
+            )
+            if (_state.compareAndSet(currentState, claimed)) return currentState.takeIf { hasCredentials }
         }
     }
 

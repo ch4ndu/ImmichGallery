@@ -52,6 +52,7 @@ class ClearServerConfigActionTest {
                 { events += "assets-sync" },
                 { events += "detail-mosaic" },
                 { events += "timeline-mosaic" },
+                { events += "server-status" },
                 { events += "api-runtime" }
             )
         )
@@ -66,6 +67,7 @@ class ClearServerConfigActionTest {
                 "assets-sync",
                 "detail-mosaic",
                 "timeline-mosaic",
+                "server-status",
                 "api-runtime"
             ),
             events

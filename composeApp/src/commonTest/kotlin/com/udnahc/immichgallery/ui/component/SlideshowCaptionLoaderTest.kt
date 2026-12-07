@@ -12,6 +12,32 @@ import kotlin.test.*
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class SlideshowCaptionLoaderTest {
+    @Test fun hittingAnOldCaptionProtectsItWhenThe257thCaptionIsLoaded() = runTest {
+        val reads = mutableListOf<String>()
+        val loader = SlideshowCaptionLoader(this, StandardTestDispatcher(testScheduler)) { id ->
+            reads += id
+            Result.success(detail(id))
+        }
+        var generation = 0L
+        fun visit(id: Int) {
+            loader.select(request(id.toString(), ++generation), enabled = true)
+            runCurrent()
+            assertEquals(id.toString(), loader.state.value?.assetId)
+        }
+
+        repeat(256, ::visit)
+        visit(0)
+        assertEquals(256, reads.size)
+        visit(256)
+        visit(0)
+        visit(2)
+        assertEquals(257, reads.size)
+        visit(1)
+        assertEquals(258, reads.size)
+        assertEquals("1", reads.last())
+        loader.close()
+    }
+
     @Test fun onlyCurrentEnabledSlideFetchesAndCompletedVisitsReuseViewerCache() = runTest {
         val reads = mutableListOf<String>()
         val loader = SlideshowCaptionLoader(this, StandardTestDispatcher(testScheduler)) {

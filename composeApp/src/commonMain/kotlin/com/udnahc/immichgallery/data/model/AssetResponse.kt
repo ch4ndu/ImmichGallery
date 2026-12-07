@@ -51,8 +51,18 @@ data class ExifInfo(
     val exifImageWidth: Int? = null,
     val exifImageHeight: Int? = null,
     val lensModel: String? = null,
-    val description: String? = null
+    val description: String? = null,
+    val orientation: String? = null
 )
+
+internal fun ExifInfo.orientedDimensions(): Pair<Int, Int>? {
+    val width = exifImageWidth?.takeIf { it > 0 } ?: return null
+    val height = exifImageHeight?.takeIf { it > 0 } ?: return null
+    return when (orientation?.trim()) {
+        "5", "6", "7", "8", "90", "-90" -> height to width
+        else -> width to height
+    }
+}
 
 @Immutable
 @Serializable

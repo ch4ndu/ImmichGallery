@@ -1,8 +1,12 @@
 package com.udnahc.immichgallery.data.repository
 
+import androidx.room.immediateTransaction
+import androidx.room.useWriterConnection
+import com.udnahc.immichgallery.data.local.AppDatabase
 import com.udnahc.immichgallery.data.local.dao.AssetDao
-import com.udnahc.immichgallery.data.local.dao.ASSET_ID_QUERY_CHUNK_SIZE
+import com.udnahc.immichgallery.data.local.dao.SQLITE_IN_QUERY_CHUNK_SIZE
 import com.udnahc.immichgallery.data.local.entity.AssetEntity
+import com.udnahc.immichgallery.data.local.entity.SyncMetadataEntity
 import com.udnahc.immichgallery.data.model.AssetResponse
 import com.udnahc.immichgallery.data.model.ImmichPaginationCompatibilityException
 import com.udnahc.immichgallery.domain.model.toAssetEntityOrNull
@@ -25,6 +29,23 @@ internal data class DetailRawSortRange(
     val endSortOrder: Int
 )
 
+internal const val EDITS_RESOLUTION_VERSION_SCOPE = "edits_resolution_version"
+internal const val CURRENT_EDITS_RESOLUTION_VERSION = 2L
+
+internal suspend fun AppDatabase.ensureEditsResolutionVersion() {
+    useWriterConnection { writer ->
+        writer.immediateTransaction {
+            val metadata = syncMetadataDao()
+            if (metadata.getLastSyncedAt(EDITS_RESOLUTION_VERSION_SCOPE) == CURRENT_EDITS_RESOLUTION_VERSION) {
+                return@immediateTransaction
+            }
+            // Older resolved rows may have applied rotation to already-edited dimensions.
+            assetDao().clearLegacyEditsResolved()
+            metadata.upsert(SyncMetadataEntity(EDITS_RESOLUTION_VERSION_SCOPE, CURRENT_EDITS_RESOLUTION_VERSION))
+        }
+    }
+}
+
 /**
  * Produces the final asset rows for an Album or Person sync before Room writes.
  * Reusing a known exact aspect prevents an unchanged owner refresh from
@@ -42,7 +63,7 @@ internal suspend fun prepareDetailAssetEntities(
 
     val cachedById = withContext(Dispatchers.IO) {
         // Full-owner refreshes can exceed SQLite's bind limit even though network pages are bounded.
-        candidates.chunked(ASSET_ID_QUERY_CHUNK_SIZE)
+        candidates.chunked(SQLITE_IN_QUERY_CHUNK_SIZE)
             .flatMap { chunk -> assetDao.getAssetsByIds(chunk.map { (_, entity) -> entity.id }) }
             .associateBy { it.id }
     }
@@ -158,10 +179,7 @@ internal fun detailRawPageWriteUnchanged(
     if (detailRawWindowChanged(existingWindowRefs, fetchedRefs, tailRefsAfterWindow, hasMore)) {
         return false
     }
-    val existingCandidates = candidates.map { candidate ->
-        existingAssetsById[candidate.id] ?: return false
-    }
-    return !orderedAssetsChanged(existingCandidates, candidates)
+    return detailAssetContentUnchanged(existingAssetsById, candidates)
 }
 
 private fun checkedDetailRawOffset(
@@ -191,8 +209,25 @@ internal fun detailRawFullWriteUnchanged(
     candidates: List<AssetEntity>
 ): Boolean {
     if (existingRefs != fetchedRefs) return false
-    val existingCandidates = candidates.map { candidate ->
-        existingAssetsById[candidate.id] ?: return false
+    return detailAssetContentUnchanged(existingAssetsById, candidates)
+}
+
+private fun detailAssetContentUnchanged(
+    existingAssetsById: Map<String, AssetEntity>,
+    candidates: List<AssetEntity>
+): Boolean = candidates.none { candidate ->
+    orderedAssetFingerprintChanged(existingAssetsById[candidate.id], candidate)
+}
+
+// Called in the owner transaction after confirming the fetched refs and visible asset fields match.
+internal suspend fun AssetDao.markNewlyResolvedDetailEdits(
+    existingAssetsById: Map<String, AssetEntity>,
+    candidates: List<AssetEntity>
+) {
+    val newlyResolvedIds = candidates.asSequence()
+        .filter { it.editsResolved && existingAssetsById[it.id]?.editsResolved == false }
+        .map { it.id }
+    for (ids in newlyResolvedIds.chunked(SQLITE_IN_QUERY_CHUNK_SIZE)) {
+        markEditsResolved(ids)
     }
-    return !orderedAssetsChanged(existingCandidates, candidates)
 }

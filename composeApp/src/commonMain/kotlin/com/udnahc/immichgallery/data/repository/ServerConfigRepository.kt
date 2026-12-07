@@ -14,8 +14,11 @@ import com.udnahc.immichgallery.domain.model.ViewConfig
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import org.koin.mp.KoinPlatformTools
+import org.koin.mp.Lockable
 
 class ServerConfigRepository(private val settings: Settings) {
+    private val configLock = Lockable()
     private val _session = MutableStateFlow(
         ServerSessionConfiguration(
             serverUrl = settings.getString(SERVER_URL_KEY, ""),
@@ -28,61 +31,122 @@ class ServerConfigRepository(private val settings: Settings) {
     private val _slideshowConfig = MutableStateFlow(readSlideshowConfig())
 
     fun getServerUrl(): String = _session.value.serverUrl
-    private fun setServerUrl(url: String) {
-        settings.putString(SERVER_URL_KEY, url)
-    }
-
     fun getApiKey(): String = _session.value.apiKey
-    private fun setApiKey(key: String) {
-        settings.putString(API_KEY_KEY, key)
-    }
 
     internal fun currentSession(): ServerSessionConfiguration = _session.value
 
-    internal fun replaceSession(serverUrl: String, apiKey: String) {
+    internal fun replaceSession(
+        serverUrl: String,
+        apiKey: String
+    ): (Throwable) -> Unit = KoinPlatformTools.synchronized(configLock) {
         val previous = _session.value
-        val replacement = ServerSessionConfiguration(serverUrl, apiKey)
-        try {
-            setServerUrl(replacement.serverUrl)
-            setApiKey(replacement.apiKey)
-        } catch (error: Throwable) {
-            runCatching {
-                setServerUrl(previous.serverUrl)
-                setApiKey(previous.apiKey)
+        val groupSize = _timelineGroupSize.value
+        val viewConfig = _viewConfig.value
+        val previousValues = (settings.keys - slideshowKeys).mapNotNull { key ->
+            readSetting(key)?.let { key to it }
+        }.toMap()
+        fun restore(failure: Throwable, newerPreferences: Set<String> = emptySet()) {
+            for (key in previousValues.keys + SERVER_URL_KEY + API_KEY_KEY) {
+                if (key in newerPreferences) continue
+                runCatching { writeSetting(key, previousValues[key]) }.onFailure(failure::addSuppressed)
             }
-            throw error
+            _session.value = previous
+            if (TIMELINE_GROUP_SIZE_KEY !in newerPreferences) _timelineGroupSize.value = groupSize
+            if (VIEW_CONFIG_MOSAIC_ENABLED_KEY !in newerPreferences) _viewConfig.value = viewConfig
         }
+        try {
+            settings.putString(SERVER_URL_KEY, serverUrl)
+            settings.putString(API_KEY_KEY, apiKey)
+            (previousValues.keys - SERVER_URL_KEY - API_KEY_KEY).forEach(settings::remove)
+        } catch (failure: Throwable) {
+            restore(failure)
+            throw failure
+        }
+        _timelineGroupSize.value = "MONTH"
+        _viewConfig.value = ViewConfig()
+        val replacement = ServerSessionConfiguration(serverUrl, apiKey)
         _session.value = replacement
+        return@synchronized { failure ->
+            KoinPlatformTools.synchronized(configLock) {
+                if (_session.value == replacement) {
+                    // Replacement removed every server preference. Keys now present were saved during loader installation.
+                    val newerPreferences = try {
+                        settings.keys - SERVER_URL_KEY - API_KEY_KEY
+                    } catch (readFailure: Throwable) {
+                        failure.addSuppressed(readFailure)
+                        emptySet()
+                    }
+                    restore(failure, newerPreferences)
+                }
+            }
+        }
+    }
+
+    private fun readSetting(key: String): Any? {
+        return when (SERVER_SETTING_DESCRIPTORS.firstOrNull { it.key == key }?.type) {
+            ServerSettingValueType.STRING -> settings.getStringOrNull(key)
+            ServerSettingValueType.INT -> settings.getIntOrNull(key)
+            ServerSettingValueType.FLOAT -> settings.getFloatOrNull(key)
+            ServerSettingValueType.BOOLEAN -> settings.getBooleanOrNull(key)
+            // Legacy keys have no descriptor. Some Settings backends throw on a type mismatch.
+            null -> listOf<(String) -> Any?>(
+                settings::getStringOrNull, settings::getBooleanOrNull, settings::getIntOrNull,
+                settings::getLongOrNull, settings::getFloatOrNull, settings::getDoubleOrNull
+            ).firstNotNullOfOrNull { read ->
+                try {
+                    read(key)
+                } catch (_: ClassCastException) {
+                    null
+                }
+            }
+        }
+    }
+
+    private fun writeSetting(key: String, value: Any?) {
+        when (value) {
+            is String -> settings.putString(key, value)
+            is Int -> settings.putInt(key, value)
+            is Float -> settings.putFloat(key, value)
+            is Boolean -> settings.putBoolean(key, value)
+            is Long -> settings.putLong(key, value)
+            is Double -> settings.putDouble(key, value)
+            null -> settings.remove(key)
+        }
     }
 
     fun isLoggedIn(): Boolean = getServerUrl().isNotBlank() && getApiKey().isNotBlank()
     fun getGridColumns(): Int = settings.getInt(GRID_COLUMNS_KEY, DEFAULT_GRID_COLUMN_COUNT)
-    fun setGridColumns(columns: Int) {
+    fun setGridColumns(columns: Int) = KoinPlatformTools.synchronized(configLock) {
         settings.putInt(GRID_COLUMNS_KEY, columns)
     }
 
-    fun getTimelineGroupSize(): String = settings.getString(TIMELINE_GROUP_SIZE_KEY, "MONTH")
+    fun getTimelineGroupSize(): String = _timelineGroupSize.value
     fun observeTimelineGroupSize(): StateFlow<String> = _timelineGroupSize.asStateFlow()
-    fun setTimelineGroupSize(size: String) {
+    fun setTimelineGroupSize(size: String) = KoinPlatformTools.synchronized(configLock) {
         settings.putString(TIMELINE_GROUP_SIZE_KEY, size)
         _timelineGroupSize.value = size
     }
 
     fun getViewConfig(): ViewConfig = _viewConfig.value
     fun observeViewConfig(): StateFlow<ViewConfig> = _viewConfig.asStateFlow()
-    fun setViewConfig(config: ViewConfig) {
+    fun setViewConfig(config: ViewConfig) = KoinPlatformTools.synchronized(configLock) {
         val normalized = config.normalized
-        settings.putBoolean(VIEW_CONFIG_MOSAIC_ENABLED_KEY, normalized.mosaicEnabled)
-        settings.putBoolean(VIEW_CONFIG_CACHE_MOSAIC_RESULTS_KEY, normalized.cacheMosaicResults)
-        settings.putBoolean(
-            VIEW_CONFIG_DISABLE_MOSAIC_ZOOM_KEY,
-            normalized.disableZoomWhenMosaicEnabled
+        val updates = mapOf<String, Any>(
+            VIEW_CONFIG_MOSAIC_ENABLED_KEY to normalized.mosaicEnabled,
+            VIEW_CONFIG_CACHE_MOSAIC_RESULTS_KEY to normalized.cacheMosaicResults,
+            VIEW_CONFIG_DISABLE_MOSAIC_ZOOM_KEY to normalized.disableZoomWhenMosaicEnabled,
+            VIEW_CONFIG_MOSAIC_COLUMN_COUNT_KEY to normalized.mosaicColumnCount,
+            VIEW_CONFIG_MOSAIC_FAMILIES_KEY to normalized.mosaicFamilies.joinToString(",") { it.persistedId }
         )
-        settings.putInt(VIEW_CONFIG_MOSAIC_COLUMN_COUNT_KEY, normalized.mosaicColumnCount)
-        settings.putString(
-            VIEW_CONFIG_MOSAIC_FAMILIES_KEY,
-            normalized.mosaicFamilies.joinToString(",") { it.persistedId }
-        )
+        val previous = updates.keys.associateWith(::readSetting)
+        try {
+            updates.forEach { (key, value) -> writeSetting(key, value) }
+        } catch (failure: Throwable) {
+            previous.forEach { (key, value) ->
+                runCatching { writeSetting(key, value) }.onFailure(failure::addSuppressed)
+            }
+            throw failure
+        }
         _viewConfig.value = normalized
     }
 
@@ -97,7 +161,7 @@ class ServerConfigRepository(private val settings: Settings) {
 
     fun getSlideshowConfig(): SlideshowConfig = _slideshowConfig.value
     fun observeSlideshowConfig(): StateFlow<SlideshowConfig> = _slideshowConfig.asStateFlow()
-    fun setSlideshowConfig(config: SlideshowConfig) {
+    fun setSlideshowConfig(config: SlideshowConfig) = KoinPlatformTools.synchronized(configLock) {
         val normalized = config.normalized
         settings.putString(SLIDESHOW_ORDER_KEY, normalized.order.name)
         settings.putInt(SLIDESHOW_DURATION_KEY, normalized.durationSeconds)
@@ -122,13 +186,12 @@ class ServerConfigRepository(private val settings: Settings) {
     fun setTargetRowHeight(
         scope: RowHeightScope,
         height: Float
-    ) {
+    ) = KoinPlatformTools.synchronized(configLock) {
         settings.putFloat(targetRowHeightKey(scope), height)
     }
 
-    fun clear() {
+    fun clear() = KoinPlatformTools.synchronized(configLock) {
         // These device preferences contain no asset, server, or session identity.
-        val slideshowKeys = SLIDESHOW_SETTING_DESCRIPTORS.map { it.key }.toSet()
         settings.keys.toList().filterNot { it in slideshowKeys }.forEach(settings::remove)
         _session.value = ServerSessionConfiguration()
         _timelineGroupSize.value = "MONTH"
@@ -267,3 +330,5 @@ internal val SERVER_SETTING_DESCRIPTORS = listOf(
     ServerSettingDescriptor(VIEW_CONFIG_DISABLE_MOSAIC_ZOOM_KEY, ServerSettingValueType.BOOLEAN),
     ServerSettingDescriptor(VIEW_CONFIG_MOSAIC_COLUMN_COUNT_KEY, ServerSettingValueType.INT)
 ) + SLIDESHOW_SETTING_DESCRIPTORS
+
+private val slideshowKeys = SLIDESHOW_SETTING_DESCRIPTORS.map { it.key }.toSet()

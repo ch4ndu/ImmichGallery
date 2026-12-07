@@ -17,11 +17,12 @@ import com.udnahc.immichgallery.domain.model.RowItemKind
 import com.udnahc.immichgallery.domain.model.SectionGeometry
 import com.udnahc.immichgallery.domain.model.ViewConfig
 import com.udnahc.immichgallery.domain.model.groupAssets
+import kotlin.time.TimeMark
 
 internal const val VISIBLE_GROUP_PREFETCH_RADIUS = 1
 internal const val DEFERRED_MOSAIC_FLUSH_DELAY_MS = 120L
-internal const val DETAIL_MOSAIC_DISPLAY_CACHE_VERSION = 1
-internal const val DETAIL_MOSAIC_GEOMETRY_VERSION = 1
+internal const val DETAIL_MOSAIC_DISPLAY_CACHE_VERSION = 2
+internal const val DETAIL_MOSAIC_GEOMETRY_VERSION = 2
 
 internal fun detailRetryDelayMs(attempts: Int): Long {
     var delay = 250L
@@ -83,6 +84,7 @@ internal sealed interface DetailRuntimeMosaicGroupState {
     ) : DetailRuntimeMosaicGroupState
 
     data class RetryableFailure(
+        val retryAt: TimeMark,
         override val checkpoint: MosaicAssignmentCheckpoint,
         override val chunks: List<ProgressChunk>,
         override val attempts: Int

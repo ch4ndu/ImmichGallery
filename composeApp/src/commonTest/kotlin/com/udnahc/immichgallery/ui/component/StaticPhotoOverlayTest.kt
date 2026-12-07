@@ -4,6 +4,8 @@ import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.IntSize
 import com.udnahc.immichgallery.domain.model.Asset
 import com.udnahc.immichgallery.domain.model.AssetType
+import com.udnahc.immichgallery.domain.model.SlideshowConfig
+import com.udnahc.immichgallery.domain.model.SlideshowWindowSource
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -11,6 +13,33 @@ import kotlin.test.assertIs
 import kotlin.test.assertTrue
 
 class StaticPhotoOverlayTest {
+    @Test
+    fun singletonOffersOnlyDetachedLaunchAndKeepsTheOriginChromeVisible() {
+        val chrome = ViewerChromeState()
+        val config = SlideshowConfig()
+        val source: SlideshowWindowSource = SlideshowWindowSource.Snapshot(listOf(asset("only", AssetType.IMAGE)))
+        val launched = mutableListOf<Triple<SlideshowWindowSource, String, SlideshowConfig>>()
+        val launchWindow: SlideshowWindowLaunch = { windowSource, id, options ->
+            launched += Triple(windowSource, id, options)
+        }
+        val inPlace = mutableListOf<SlideshowConfig>()
+
+        for (count in 0..1) {
+            assertFalse(canStartInPlaceSlideshow(count))
+            chrome.confirmSlideshowLaunch(config, count, null, launchWindow, inPlace::add)
+            assertTrue(chrome.visible)
+        }
+        chrome.confirmSlideshowLaunch(config, 1, source to "only", launchWindow, inPlace::add)
+        assertEquals(listOf(Triple(source, "only", config)), launched)
+        assertTrue(chrome.visible)
+        assertTrue(inPlace.isEmpty())
+
+        assertTrue(canStartInPlaceSlideshow(2))
+        chrome.confirmSlideshowLaunch(config, 2, null, launchWindow, inPlace::add)
+        assertEquals(listOf(config), inPlace)
+        assertFalse(chrome.visible)
+    }
+
     @Test
     fun completeDotRowUsesMeasuredPixelWidthAtMdpi() {
         val density = Density(1f)

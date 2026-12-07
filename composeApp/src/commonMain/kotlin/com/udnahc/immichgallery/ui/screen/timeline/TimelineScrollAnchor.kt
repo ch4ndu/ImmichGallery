@@ -249,7 +249,8 @@ internal class TimelineScrollAnchorReconciler {
         val firstHeightPx = metrics.heightPx(projection.heightDpByDisplayIndex.getOrElse(firstIndex) { 0f })
         if (ordinalStart >= 0 && ordinalCount > 0 && identity != null && firstHeightPx > 0) {
             val fraction = scrollIn.coerceIn(0, firstHeightPx).toDouble() / firstHeightPx
-            return TimelineViewportScrollAnchor.Ordinal(identity, ordinalStart + fraction * ordinalCount)
+            val offset = (fraction * ordinalCount).coerceAtMost((ordinalCount - 1).toDouble())
+            return TimelineViewportScrollAnchor.Ordinal(identity, ordinalStart + offset)
         }
         return stableIndex?.let { TimelineViewportScrollAnchor.Keyed(projection.gridKeyByDisplayIndex[it], distance) }
     }

@@ -219,7 +219,7 @@ private fun PersonItem(
         if (LocalAppActive.current) {
             AdaptiveThumbnail(
                 source = ThumbnailSource(person.thumbnailUrl),
-                contentDescription = person.name,
+                contentDescription = null,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier
                     .size(Dimens.personAvatarSize)

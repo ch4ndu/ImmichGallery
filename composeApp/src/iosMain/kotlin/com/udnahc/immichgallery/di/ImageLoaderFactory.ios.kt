@@ -3,7 +3,6 @@ package com.udnahc.immichgallery.di
 import coil3.ImageLoader
 import coil3.PlatformContext
 import coil3.annotation.ExperimentalCoilApi
-import coil3.disk.DiskCache
 import coil3.memory.MemoryCache
 import coil3.network.ktor3.KtorNetworkFetcherFactory
 import coil3.request.CachePolicy
@@ -23,11 +22,13 @@ internal actual fun stableImageLoaderContext(context: PlatformContext): Platform
 actual fun createImageLoader(
     context: PlatformContext,
     httpClient: HttpClient,
-    serverConfigRepository: ServerConfigRepository
+    serverConfigRepository: ServerConfigRepository,
+    deferDiskCacheDirectoryCreation: Boolean
 ): ManagedImageLoader {
+    val diskCache = imageDiskCacheInitializer(FileSystem.SYSTEM, deferDiskCacheDirectoryCreation) {
+        (NSHomeDirectory() + "/Library/Caches/ImmichGallery/images").toPath()
+    }
     val imageClient = createAuthenticatedImageHttpClient(httpClient, serverConfigRepository)
-    val cacheDirectory = (NSHomeDirectory() + "/Library/Caches/ImmichGallery/images").toPath()
-    FileSystem.SYSTEM.createDirectories(cacheDirectory)
     val imageLoader = ImageLoader.Builder(context)
         .components {
             add(KtorNetworkFetcherFactory(httpClient = imageClient))
@@ -40,12 +41,7 @@ actual fun createImageLoader(
                 .build()
         }
         .diskCachePolicy(CachePolicy.ENABLED)
-        .diskCache {
-            DiskCache.Builder()
-                .directory(cacheDirectory)
-                .maxSizePercent(0.20)
-                .build()
-        }
+        .diskCache(diskCache)
         .build()
     return ManagedImageLoader(
         imageLoader = imageLoader,

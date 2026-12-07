@@ -37,6 +37,7 @@ import com.udnahc.immichgallery.ui.util.MosaicConfigPreparationCoordinator
 import com.udnahc.immichgallery.ui.util.MosaicWorkScheduler
 import com.udnahc.immichgallery.ui.util.SyncActivityKey
 import com.udnahc.immichgallery.ui.util.SyncActivityTracker
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
 import kotlinx.coroutines.Job
@@ -87,7 +88,8 @@ class AlbumDetailViewModel(
     private val upsertDetailMosaicArtifactsAction: UpsertDetailMosaicArtifactsAction,
     private val syncActivityTracker: SyncActivityTracker,
     private val albumId: String,
-    private val sessionOperationRunner: SessionOperationRunner = DirectSessionOperationRunner
+    private val sessionOperationRunner: SessionOperationRunner = DirectSessionOperationRunner,
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
 ) : ViewModel() {
 
     val apiKey: String = getApiKeyUseCase()
@@ -137,11 +139,13 @@ class AlbumDetailViewModel(
         withViewConfig = { state, viewConfig -> state.copy(viewConfig = viewConfig) },
         withDisplayItems = { state, items -> state.withDisplayItems(items) },
         persistTargetRowHeight = { scope, height -> setTargetRowHeightAction(scope, height) },
-        persistViewConfig = setViewConfigAction::invoke,
+        persistViewConfig = { setViewConfigAction(it) },
         cacheOwnerType = DetailMosaicCacheOwnerType.ALBUM,
         cacheOwnerId = albumId,
         isPersistentCacheComplete = { _state.value.hasMore == false },
-        readPersistentArtifacts = getDetailMosaicArtifactsUseCase::invoke,
+        readPersistentArtifacts = { lookup, version, ownerFingerprint ->
+            getDetailMosaicArtifactsUseCase(lookup, version, expectedOwnerFingerprint = ownerFingerprint)
+        },
         upsertPersistentArtifacts = upsertDetailMosaicArtifactsAction::invoke,
         sessionOperationRunner = sessionOperationRunner
     )
@@ -161,7 +165,7 @@ class AlbumDetailViewModel(
     }
 
     init {
-        viewModelScope.launch(Dispatchers.IO) {
+        viewModelScope.launch(ioDispatcher) {
             val cachedName = getAlbumDetailUseCase.getCachedAlbumName(albumId)
             if (cachedName != null) {
                 _state.update { it.copy(albumName = cachedName) }
@@ -208,68 +212,51 @@ class AlbumDetailViewModel(
         layoutCoordinator.setGroupSize(size)
     }
 
-    fun setViewConfig(config: ViewConfig) {
+    suspend fun setViewConfig(config: ViewConfig) {
         layoutCoordinator.setViewConfig(config)
     }
 
     suspend fun prepareMosaicViewConfig(config: ViewConfig): Result<Unit> =
         withContext(Dispatchers.Default) {
+            val normalized = config.normalized
+            if (!normalized.cacheMosaicResults || !normalized.mosaicEnabled) return@withContext Result.success(Unit)
             syncActivityTracker.track(SyncActivityKey.MosaicPreparation) {
-                val normalized = config.normalized
-                if (!normalized.cacheMosaicResults || !normalized.mosaicEnabled) {
-                    return@track Result.success(Unit)
-                }
                 mosaicConfigPreparationCoordinator.cancelObsoleteWork()
                 syncJob?.takeIf { it.isActive }?.join()
                 loadMoreJob?.takeIf { it.isActive }?.join()
-                val fullSyncResult = detailSyncGate.run {
-                    if (!_state.value.hasMore) {
-                        null
-                    } else {
-                        val hasCachedAssets = getAlbumDetailUseCase.hasCachedAssets(albumId)
-                        _state.update {
-                            if (hasCachedAssets) {
-                                it.copy(isSyncing = true, bannerError = null)
-                            } else {
-                                it.copy(isBuilding = true, error = null)
-                            }
-                        }
+                val fullSync = detailSyncGate.run {
+                    if (!_state.value.hasMore) return@run null
+                    val hasCachedAssets = getAlbumDetailUseCase.hasCachedAssets(albumId)
+                    _state.update {
+                        if (hasCachedAssets) it.copy(isSyncing = true, bannerError = null)
+                        else it.copy(isBuilding = true, error = null)
+                    }
+                    try {
                         val result = getAlbumDetailUseCase.syncAll(albumId)
-                        result.onSuccess { syncResult ->
-                            val assets = getAlbumDetailUseCase.getAlbumAssets(albumId)
-                            val assetIds = assets.map(Asset::id)
-                            val lastSync = getAlbumDetailUseCase.getLastSyncedAt(albumId)
-                            albumOrder = syncResult.order
-                            _state.update {
-                                it.copy(
-                                    albumName = syncResult.albumName.ifBlank { it.albumName },
-                                    assets = assets,
-                                    assetIds = assetIds,
-                                    isSourceReady = true,
-                                    hasMore = false,
-                                    nextPage = null,
-                                    isBuilding = false,
-                                    isSyncing = false,
-                                    isLoadingMore = false,
-                                    lastSyncedAt = lastSync
-                                )
-                            }
-                            handleSyncedContentChange(syncResult.changed)
-                        }.onFailure {
-                            _state.update { state ->
-                                state.copy(isBuilding = false, isSyncing = false)
-                            }
+                        val syncResult = result.getOrElse { return@run result }
+                        val assets = checkNotNull(syncResult.completeAssets)
+                        val assetIds = assets.map(Asset::id)
+                        val lastSync = getAlbumDetailUseCase.getLastSyncedAt(albumId)
+                        albumOrder = syncResult.order
+                        _state.update {
+                            it.copy(
+                                albumName = syncResult.albumName.ifBlank { it.albumName },
+                                assets = assets,
+                                assetIds = assetIds,
+                                isSourceReady = true,
+                                hasMore = false,
+                                nextPage = null,
+                                lastSyncedAt = lastSync
+                            )
                         }
+                        handleSyncedContentChange(syncResult.changed)
                         result
+                    } finally {
+                        _state.update { it.copy(isBuilding = false, isSyncing = false) }
                     }
                 }
-                if (fullSyncResult?.isFailure == true) {
-                    return@track Result.failure(
-                        fullSyncResult.exceptionOrNull()
-                            ?: IllegalStateException("Album detail full sync failed")
-                    )
-                }
-                return@track layoutCoordinator.prepareMosaicViewConfig(normalized)
+                val syncResult = fullSync?.getOrElse { return@track Result.failure(it) }
+                layoutCoordinator.prepareMosaicViewConfig(normalized, syncResult?.completeAssets)
             }
         }
 
@@ -286,19 +273,20 @@ class AlbumDetailViewModel(
     }
 
     fun loadMore() {
-        val previous = _state.value
-        if (syncJob?.isActive == true || previous.isSyncing || previous.isBuilding) return
-        if (previous.isLoadingMore || !previous.hasMore) return
+        val requestedPage = _state.value.nextPage
+        while (true) {
+            val current = _state.value
+            if (syncJob?.isActive == true || current.isSyncing || current.isBuilding) return
+            if (current.isLoadingMore || !current.hasMore) return
+            if (requestedPage == null || current.nextPage != requestedPage) return
+            if (_state.compareAndSet(current, current.copy(isLoadingMore = true))) break
+        }
 
-        loadMoreJob = viewModelScope.launch(Dispatchers.IO) {
+        loadMoreJob = viewModelScope.launch(ioDispatcher) {
             detailSyncGate.run {
                 val current = _state.value
-                if (current.isSyncing || current.isBuilding || current.isLoadingMore || !current.hasMore) {
-                    return@run
-                }
                 val page = current.nextPage ?: return@run
-                if (!_state.compareAndSet(current, current.copy(isLoadingMore = true))) return@run
-
+                if (current.isSyncing || current.isBuilding || !current.hasMore || page != requestedPage) return@run
                 getAlbumDetailUseCase.syncPage(albumId, page, albumOrder).fold(
                     onSuccess = { result ->
                         val assets = getAlbumDetailUseCase.getAlbumAssets(albumId)
@@ -317,7 +305,6 @@ class AlbumDetailViewModel(
                                 isSourceReady = true,
                                 hasMore = result.hasMore,
                                 nextPage = result.nextPage,
-                                isLoadingMore = false,
                                 lastSyncedAt = lastSync ?: it.lastSyncedAt
                             )
                         }
@@ -331,7 +318,6 @@ class AlbumDetailViewModel(
                                 failure = failure
                             )
                             it.copy(
-                                isLoadingMore = false,
                                 hasMore = cursor.hasMore,
                                 nextPage = cursor.nextPage
                             )
@@ -339,6 +325,8 @@ class AlbumDetailViewModel(
                     }
                 )
             }
+        }.also { job ->
+            job.invokeOnCompletion { _state.update { it.copy(isLoadingMore = false) } }
         }
     }
 
@@ -353,7 +341,7 @@ class AlbumDetailViewModel(
 
     private fun syncFromServer() {
         if (syncJob?.isActive == true || _state.value.isLoadingMore || loadMoreJob?.isActive == true) return
-        syncJob = viewModelScope.launch(Dispatchers.IO) {
+        syncJob = viewModelScope.launch(ioDispatcher) {
             syncActivityTracker.track(SyncActivityKey.AlbumDetail(albumId)) {
                 detailSyncGate.run {
                     val hasCachedAssets = getAlbumDetailUseCase.hasCachedAssets(albumId)
@@ -381,7 +369,6 @@ class AlbumDetailViewModel(
                             // Network success and grid-visible content changes are
                             // separate signals. Album-name-only refreshes update the
                             // title while keeping the current packed rows/Mosaic work.
-                            handleSyncedContentChange(result.changed)
                             _state.update {
                                 it.copy(
                                     albumName = result.albumName,
@@ -396,6 +383,7 @@ class AlbumDetailViewModel(
                                     lastSyncedAt = completedAt ?: it.lastSyncedAt
                                 )
                             }
+                            handleSyncedContentChange(result.changed)
                         },
                         onFailure = { e ->
                             log.e { "Failed to sync album detail for <redacted>" }

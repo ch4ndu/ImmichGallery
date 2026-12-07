@@ -44,7 +44,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
-import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
 import com.udnahc.immichgallery.domain.model.RatingConstraint
@@ -267,13 +267,13 @@ internal fun SearchControls(
                 OutlinedButton(
                     onClick = { onOpenFilters(SearchFilterTarget.ALL) },
                     modifier = Modifier.semantics {
-                        contentDescription = tuneDescription
+                        if (filterCount > 0) stateDescription = tuneDescription
                     }
                 ) {
                     BadgedBox(
                         badge = {
                             if (filterCount > 0) {
-                                Badge { Text(filterCount.toString()) }
+                                Badge(modifier = Modifier.clearAndSetSemantics {}) { Text(filterCount.toString()) }
                             }
                         }
                     ) {

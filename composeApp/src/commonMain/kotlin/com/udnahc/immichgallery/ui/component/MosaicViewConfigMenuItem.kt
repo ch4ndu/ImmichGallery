@@ -69,7 +69,10 @@ import immichgallery.composeapp.generated.resources.mosaic_settings_tab_density
 import immichgallery.composeapp.generated.resources.mosaic_settings_tab_options
 import immichgallery.composeapp.generated.resources.mosaic_settings_title
 import immichgallery.composeapp.generated.resources.mosaic_settings_warning
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.jetbrains.compose.resources.painterResource
@@ -78,11 +81,21 @@ import org.jetbrains.compose.resources.stringResource
 @Composable
 fun MosaicViewConfigIconMenu(
     viewConfig: ViewConfig,
-    onViewConfigChanged: (ViewConfig) -> Unit,
+    onViewConfigChanged: suspend (ViewConfig) -> Unit,
     onPrepareViewConfig: suspend (ViewConfig) -> Result<Unit> = { Result.success(Unit) }
 ) {
     var expanded by remember { mutableStateOf(false) }
+    var showSettings by remember { mutableStateOf(false) }
     val mosaicColumnOptions = mosaicColumnOptionsForWindow()
+    if (showSettings) {
+        MosaicSettingsDialog(
+            viewConfig = viewConfig,
+            mosaicColumnOptions = mosaicColumnOptions,
+            onViewConfigChanged = onViewConfigChanged,
+            onPrepareViewConfig = onPrepareViewConfig,
+            onDismiss = { showSettings = false }
+        )
+    }
     Box {
         IconButton(onClick = { expanded = true }) {
             Icon(
@@ -96,9 +109,7 @@ fun MosaicViewConfigIconMenu(
         ) {
             MosaicViewConfigMenuItem(
                 viewConfig = viewConfig,
-                mosaicColumnOptions = mosaicColumnOptions,
-                onViewConfigChanged = onViewConfigChanged,
-                onPrepareViewConfig = onPrepareViewConfig,
+                onOpenSettings = { showSettings = true },
                 onDismissMenu = { expanded = false }
             )
         }
@@ -108,13 +119,9 @@ fun MosaicViewConfigIconMenu(
 @Composable
 fun MosaicViewConfigMenuItem(
     viewConfig: ViewConfig,
-    mosaicColumnOptions: IntRange = NORMAL_SCREEN_MOSAIC_COLUMN_COUNTS,
-    onViewConfigChanged: (ViewConfig) -> Unit,
-    onPrepareViewConfig: suspend (ViewConfig) -> Result<Unit> = { Result.success(Unit) },
+    onOpenSettings: () -> Unit,
     onDismissMenu: () -> Unit
 ) {
-    var showSettings by remember { mutableStateOf(false) }
-
     DropdownMenuItem(
         leadingIcon = {
             Checkbox(
@@ -125,34 +132,20 @@ fun MosaicViewConfigMenuItem(
         },
         text = { Text(stringResource(Res.string.mosaic)) },
         trailingIcon = {
-            IconButton(onClick = { showSettings = true }) {
-                Icon(
-                    painter = painterResource(Res.drawable.ic_settings),
-                    contentDescription = stringResource(Res.string.mosaic_settings)
-                )
-            }
+            Icon(painterResource(Res.drawable.ic_settings), contentDescription = null)
         },
         onClick = {
-            showSettings = true
+            onDismissMenu()
+            onOpenSettings()
         }
     )
-
-    if (showSettings) {
-        MosaicSettingsDialog(
-            viewConfig = viewConfig,
-            mosaicColumnOptions = mosaicColumnOptions,
-            onViewConfigChanged = onViewConfigChanged,
-            onPrepareViewConfig = onPrepareViewConfig,
-            onDismiss = { showSettings = false }
-        )
-    }
 }
 
 @Composable
-private fun MosaicSettingsDialog(
+internal fun MosaicSettingsDialog(
     viewConfig: ViewConfig,
     mosaicColumnOptions: IntRange,
-    onViewConfigChanged: (ViewConfig) -> Unit,
+    onViewConfigChanged: suspend (ViewConfig) -> Unit,
     onPrepareViewConfig: suspend (ViewConfig) -> Result<Unit>,
     onDismiss: () -> Unit
 ) {
@@ -303,29 +296,25 @@ private fun MosaicSettingsDialog(
             TextButton(onClick = {
                 applyError = false
                 val nextConfig = draftConfig
-                isApplying = nextConfig.cacheMosaicResults
+                isApplying = true
                 scope.launch {
-                    if (nextConfig.cacheMosaicResults) {
-                        withFrameNanos { }
-                    }
-                    val prepareResult = if (nextConfig.cacheMosaicResults) {
-                        withContext(Dispatchers.Default) { onPrepareViewConfig(nextConfig) }
-                    } else {
-                        Result.success(Unit)
-                    }
-                    prepareResult.fold(
-                        onSuccess = {
-                            withContext(Dispatchers.Default) {
-                                onViewConfigChanged(nextConfig)
-                            }
-                            isApplying = false
-                            onDismiss()
-                        },
-                        onFailure = {
-                            isApplying = false
-                            applyError = true
+                    try {
+                        if (nextConfig.cacheMosaicResults) {
+                            withFrameNanos { }
                         }
-                    )
+                        withContext(Dispatchers.Default) {
+                            onPrepareViewConfig(nextConfig).getOrThrow()
+                            currentCoroutineContext().ensureActive()
+                            onViewConfigChanged(nextConfig)
+                        }
+                        onDismiss()
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        applyError = true
+                    } finally {
+                        isApplying = false
+                    }
                 }
             }, enabled = !isApplying && draftConfig != viewConfig.normalized) {
                 Text(stringResource(Res.string.apply))

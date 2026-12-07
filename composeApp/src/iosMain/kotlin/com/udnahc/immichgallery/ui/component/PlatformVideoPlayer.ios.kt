@@ -15,9 +15,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.interop.UIKitViewController
 import androidx.compose.ui.unit.Dp
+import immichgallery.composeapp.generated.resources.Res
+import immichgallery.composeapp.generated.resources.video_playback_failed
 import kotlinx.cinterop.BetaInteropApi
 import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.coroutines.delay
+import org.jetbrains.compose.resources.stringResource
 import org.lighthousegames.logging.logging
 import com.udnahc.immichgallery.domain.model.SlideshowMediaRequest
 import platform.AVFoundation.*
@@ -89,10 +92,10 @@ internal actual fun PlatformVideoPlayer(
     // video track doesn't (black screen + advancing seekbar). Falling back
     // to the transcode covers formats AVPlayer can't open natively (webm, mkv).
     val authenticatedOriginal = remember(originalUrl, apiKey) {
-        AuthenticatedMediaUrl.create(originalUrl, apiKey)
+        AuthenticatedMediaUrl.create(originalUrl, apiKey)?.let { NSURL.URLWithString(it.url) }
     }
     val authenticatedPlayback = remember(playbackUrl, apiKey) {
-        AuthenticatedMediaUrl.create(playbackUrl, apiKey)
+        AuthenticatedMediaUrl.create(playbackUrl, apiKey)?.let { NSURL.URLWithString(it.url) }
     }
     // Outlives source fallback so manual pause/mute survive the player swap.
     val normalState = rememberNormalVideoPlaybackState(originalUrl, playbackUrl, apiKey)
@@ -115,26 +118,24 @@ internal actual fun PlatformVideoPlayer(
             if (slideshowRequest != null) onSlideshowEvent(slideshowRequest, SlideshowMediaEvent.Failed)
             else normalState.failed(attempt)
         }
-        FailedVideoSurface(slideshowRequest, onTap, modifier, normalState, isCurrentPage, onNormalControlsInteraction)
+        if (slideshowRequest == null) {
+            VideoUnavailableSurface(
+                normalState = null,
+                isCurrentPage = isCurrentPage,
+                onTap = onTap,
+                onInteraction = onNormalControlsInteraction,
+                modifier = modifier,
+                message = stringResource(Res.string.video_playback_failed)
+            )
+        }
         return
     }
 
     log.d { "PlatformVideoPlayer(iOS): loading <redacted>" }
 
-    val player = remember(currentMediaUrl.url, slideshowRequest, attempt) {
-        NSURL.URLWithString(currentMediaUrl.url)?.let { url ->
-            val asset = AVURLAsset(uRL = url, options = null)
-            val playerItem = AVPlayerItem(asset = asset)
-            AVPlayer(playerItem = playerItem)
-        }
-    }
-    if (player == null) {
-        LaunchedEffect(slideshowRequest, attempt) {
-            if (slideshowRequest != null) onSlideshowEvent(slideshowRequest, SlideshowMediaEvent.Failed)
-            else normalState.failed(attempt)
-        }
-        FailedVideoSurface(slideshowRequest, onTap, modifier, normalState, isCurrentPage, onNormalControlsInteraction)
-        return
+    val player = remember(currentMediaUrl, slideshowRequest, attempt) {
+        val asset = AVURLAsset(uRL = currentMediaUrl, options = null)
+        AVPlayer(playerItem = AVPlayerItem(asset = asset))
     }
 
     LaunchedEffect(player, slideshowRequest) {
@@ -278,6 +279,7 @@ internal actual fun PlatformVideoPlayer(
         onDispose {
             log.d { "PlatformVideoPlayer(iOS): disposing player" }
             player.pause()
+            player.replaceCurrentItemWithPlayerItem(null)
         }
     }
 
@@ -324,6 +326,7 @@ internal actual fun PlatformVideoPlayer(
                         vc.player = player
                     }
                 },
+                onRelease = { vc -> vc.player = null },
                 modifier = Modifier.fillMaxSize()
             )
         }
@@ -359,22 +362,6 @@ internal actual fun PlatformVideoPlayer(
                 modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = bottomChromePadding)
             )
         }
-    }
-}
-
-// Unplayable sources keep a full-bounds surface tap so hidden normal chrome can be
-// revealed; slideshow pages already route surface taps through their parent.
-@Composable
-private fun FailedVideoSurface(
-    slideshowRequest: SlideshowMediaRequest?,
-    onTap: () -> Unit,
-    modifier: Modifier,
-    normalState: NormalVideoPlaybackState,
-    isCurrentPage: Boolean,
-    onInteraction: () -> Unit
-) {
-    if (slideshowRequest == null) {
-        VideoUnavailableSurface(normalState, isCurrentPage, onTap, onInteraction, modifier)
     }
 }
 

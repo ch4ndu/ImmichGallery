@@ -2,6 +2,7 @@ package com.udnahc.immichgallery.data.repository
 
 import com.udnahc.immichgallery.data.local.dao.AssetDao
 import com.udnahc.immichgallery.data.model.AssetResponse
+import com.udnahc.immichgallery.data.model.orientedDimensions
 import com.udnahc.immichgallery.data.remote.ImmichApiService
 import com.udnahc.immichgallery.domain.model.simulateEditDimensions
 import kotlinx.coroutines.Dispatchers
@@ -15,14 +16,8 @@ import kotlinx.coroutines.sync.withPermit
 import org.lighthousegames.logging.logging
 
 /**
- * Post-sync pass that corrects the stored aspectRatio for assets with
- * `isEdited = true`. Immich's main asset response carries the *original*
- * `width`/`height` — a non-destructive edit (crop/rotate) is stored in a
- * separate table and fetched via `GET /api/assets/{id}/edits`. The initial
- * aspect we stored at sync time (`Mappers.computeAspectRatio` with the
- * edited-priority branch that prefers thumbhash) is only a coarse
- * approximation; this enricher fetches the actual edit actions and simulates
- * them on the original dimensions to produce the exact post-edit aspect.
+ * Simulates non-destructive edits on the orientation-normalized, pre-edit EXIF
+ * dimensions. Immich may already have applied edits to the top-level dimensions.
  *
  * Bounded parallelism avoids saturating the server on libraries with many
  * edited assets. Individual failures are swallowed; the row keeps its
@@ -45,14 +40,15 @@ class AssetEditsEnricher(
      * invalidation describe the final persisted content atomically.
      */
     suspend fun resolve(assets: List<AssetResponse>): Map<String, Float> {
-        val edited = assets.filter { it.isEdited && it.width != null && it.height != null }
+        val edited = assets.filter { it.isEdited }
         if (edited.isEmpty()) return emptyMap()
         log.d { "Enriching aspect for <redacted> edited assets" }
         val semaphore = Semaphore(EDIT_FETCH_PARALLELISM)
         return coroutineScope {
-            edited.map { asset ->
+            edited.mapNotNull { asset ->
+                val (width, height) = asset.exifInfo?.orientedDimensions() ?: return@mapNotNull null
                 async(Dispatchers.IO) {
-                    semaphore.withPermit { resolveAspect(asset) }
+                    semaphore.withPermit { resolveAspect(asset.id, width, height) }
                 }
             }.awaitAll()
                 .mapNotNull { it }
@@ -60,14 +56,14 @@ class AssetEditsEnricher(
         }
     }
 
-    private suspend fun resolveAspect(asset: AssetResponse): ResolvedEditAspect? {
+    private suspend fun resolveAspect(assetId: String, width: Int, height: Int): ResolvedEditAspect? {
         try {
-            val editsResp = apiService.getAssetEdits(asset.id)
+            val editsResp = apiService.getAssetEdits(assetId)
             val finalDims = simulateEditDimensions(
-                asset.width, asset.height, editsResp.edits
+                width, height, editsResp.edits
             ) ?: return null
             val aspect = finalDims[0].toFloat() / finalDims[1].toFloat()
-            return ResolvedEditAspect(asset.id, aspect)
+            return ResolvedEditAspect(assetId, aspect)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {

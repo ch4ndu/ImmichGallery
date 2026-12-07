@@ -21,7 +21,9 @@ fun buildPhotoGridPlaceholderItems(
     targetRowHeight: Float,
     estimatedHeaderCount: Int = 0
 ): List<PlaceholderItem> {
-    if (assetCount <= 0 || targetRowHeight <= 0f) return emptyList()
+    if (assetCount <= 0 || !availableWidth.isFinite() ||
+        !targetRowHeight.isFinite() || targetRowHeight <= 0f
+    ) return emptyList()
     val photosPerRow = if (availableWidth > 0f) {
         (availableWidth / targetRowHeight).coerceAtLeast(1f)
     } else {
@@ -33,7 +35,7 @@ fun buildPhotoGridPlaceholderItems(
         (estimatedRows * (targetRowHeight + GRID_SPACING_DP) - GRID_SPACING_DP + headerHeight)
             .coerceAtLeast(targetRowHeight)
     val chunks = photoGridPlaceholderChunkCount(totalEstimatedHeight)
-        .coerceAtLeast(1)
+    if (chunks == 0) return emptyList()
     val chunkHeight = totalEstimatedHeight / chunks
     return List(chunks) { chunkIndex ->
         PlaceholderItem(
@@ -51,8 +53,9 @@ fun buildPhotoGridPlaceholderItemsForHeight(
     estimatedHeight: Float,
     externalSpacing: Float = GRID_SPACING_DP
 ): List<PlaceholderItem> {
-    if (estimatedHeight <= 0f) return emptyList()
+    if (!externalSpacing.isFinite() || externalSpacing < 0f) return emptyList()
     val chunks = photoGridPlaceholderChunkCount(estimatedHeight)
+    if (chunks == 0) return emptyList()
     val totalExternalSpacing = externalSpacing * (chunks - 1).coerceAtLeast(0)
     val chunkHeight = ((estimatedHeight - totalExternalSpacing).coerceAtLeast(1f)) / chunks
     return List(chunks) { chunkIndex ->
@@ -74,8 +77,9 @@ fun buildPhotoGridPlaceholderItemsForGeometryRanges(
     maxPieces: Int = PHOTO_GRID_MAX_EXACT_PLACEHOLDER_PIECES,
     keyPrefix: String = "geom"
 ): List<PlaceholderItem> {
+    if (!externalSpacing.isFinite() || externalSpacing < 0f) return emptyList()
     val sortedRanges = ranges
-        .filter { it.sourceCount > 0 && it.height > 0f }
+        .filter { it.sourceCount > 0 && it.height.isFinite() && it.height > 0f }
         .sortedBy { it.sourceStartIndex }
     if (sortedRanges.isEmpty()) return emptyList()
     val targetPieces = maxPieces.coerceAtLeast(1)
@@ -125,7 +129,7 @@ fun estimatePhotoGridDisplayItemsHeight(
     items: List<PhotoGridDisplayItem>,
     spacing: Float
 ): Float {
-    if (items.isEmpty()) return 0f
+    if (items.isEmpty() || !spacing.isFinite() || spacing < 0f) return 0f
     val itemHeight = items.sumOf { item ->
         when (item) {
             is HeaderItem -> PHOTO_GRID_SECTION_HEADER_HEIGHT_DP.toDouble()
@@ -135,11 +139,12 @@ fun estimatePhotoGridDisplayItemsHeight(
             else -> 0.0
         }
     }.toFloat()
-    return itemHeight + spacing * (items.size - 1).coerceAtLeast(0)
+    val height = itemHeight + spacing * (items.size - 1)
+    return height.takeIf { it.isFinite() && it >= 0f } ?: 0f
 }
 
 fun photoGridPlaceholderChunkCount(estimatedHeight: Float): Int =
-    if (estimatedHeight <= 0f) {
+    if (!estimatedHeight.isFinite() || estimatedHeight <= 0f) {
         0
     } else {
         ceil(estimatedHeight / PHOTO_GRID_MAX_PLACEHOLDER_HEIGHT_DP).toInt()

@@ -10,20 +10,34 @@ import com.udnahc.immichgallery.domain.model.Asset
 import com.udnahc.immichgallery.domain.model.AssetType
 import com.udnahc.immichgallery.domain.model.GRID_SPACING_DP
 import com.udnahc.immichgallery.domain.model.MosaicBandAssignment
+import com.udnahc.immichgallery.domain.model.MosaicKeyScope
+import com.udnahc.immichgallery.domain.model.MosaicOwnerKey
+import com.udnahc.immichgallery.domain.model.MosaicOwnerScope
 import com.udnahc.immichgallery.domain.model.MosaicRenderEngine
 import com.udnahc.immichgallery.domain.model.MosaicSectionGeometryRange
 import com.udnahc.immichgallery.domain.model.MosaicTileAssignment
 import com.udnahc.immichgallery.domain.model.PHOTO_GRID_SECTION_HEADER_HEIGHT_DP
+import com.udnahc.immichgallery.domain.model.SectionGeometry
 import com.udnahc.immichgallery.domain.model.TimelineGroupSize
 import com.udnahc.immichgallery.domain.model.estimatePhotoGridDisplayItemsHeight
+import com.udnahc.immichgallery.domain.model.mosaicGeometryRangesCoverSourceRange
 import com.udnahc.immichgallery.domain.model.mosaicLayoutSpecForColumnCount
 import com.udnahc.immichgallery.domain.model.shouldRejectUnsyncedEmptyTimelineBucket
+import com.udnahc.immichgallery.domain.model.timelineBucketGeometryHeight
+import com.udnahc.immichgallery.domain.model.timelineBucketGeometryHeightForSectionHeights
+import com.udnahc.immichgallery.domain.model.timelineDaySections
+import com.udnahc.immichgallery.domain.model.timelineMosaicCacheWidth
+import com.udnahc.immichgallery.domain.model.timelineMosaicSections
 import com.udnahc.immichgallery.domain.model.toDomain
 import com.udnahc.immichgallery.domain.model.toDto
+import com.udnahc.immichgallery.domain.model.validateMosaicSectionGeometry
+import kotlinx.datetime.TimeZone
+import kotlinx.datetime.toLocalDateTime
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
+import kotlin.time.Instant
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 
@@ -33,6 +47,60 @@ class TimelineMosaicGeometryTest {
         assertEquals(40060, timelineMosaicGeometryWidthKey(400.6f))
         assertEquals(40040, timelineMosaicGeometryWidthKey(400.4f))
         assertEquals(40000, timelineMosaicGeometryWidthKey(400.001f))
+    }
+
+    @Test
+    fun dayAndMonthBucketHeightsUseTheSameFormulaForRawAndMeasuredSections() {
+        val heights = listOf(120f, 80f)
+        val owner = MosaicOwnerKey(MosaicOwnerScope.TIMELINE_BUCKET, "2026-01")
+        val sections = heights.mapIndexed { index, height ->
+            SectionGeometry(MosaicKeyScope(owner, "s$index", 5, "four_tile", "fp"), height, displayItemCount = 1)
+        }
+        val spacing = 2f
+        val dayHeight = 200f + 2 * PHOTO_GRID_SECTION_HEADER_HEIGHT_DP + 3 * spacing
+        for ((group, expected) in listOf(TimelineGroupSize.DAY to dayHeight, TimelineGroupSize.MONTH to 120f)) {
+            assertEquals(expected, timelineBucketGeometryHeightForSectionHeights(group, heights, spacing))
+            assertEquals(expected, timelineBucketGeometryHeight(group, sections, spacing))
+        }
+        assertEquals(0f, timelineBucketGeometryHeightForSectionHeights(TimelineGroupSize.DAY, emptyList(), spacing))
+    }
+
+    @Test
+    fun nonFiniteWidthsAndRangeHeightsCannotSupplyCacheGeometry() {
+        val range = MosaicSectionGeometryRange(0, 1, 100f)
+        assertTrue(validateMosaicSectionGeometry(listOf(range), 1, 100f, spacing = 0f))
+        for (invalid in listOf(Float.NaN, Float.POSITIVE_INFINITY)) {
+            assertEquals(0f, timelineMosaicCacheWidth(invalid))
+            assertFalse(mosaicGeometryRangesCoverSourceRange(listOf(range.copy(height = invalid)), 1))
+            assertFalse(validateMosaicSectionGeometry(listOf(range), 1, placeholderHeight = invalid, spacing = 0f))
+            assertFalse(validateMosaicSectionGeometry(listOf(range), 1, placeholderHeight = 100f, spacing = invalid))
+            assertEquals(0f, timelineBucketGeometryHeightForSectionHeights(TimelineGroupSize.DAY, listOf(invalid), 2f))
+        }
+    }
+
+    @Test
+    fun daySectionsOrderMixedOffsetsByInstantAndKeepUnknownAndMonthSourceOrder() {
+        // All three instants fall in the same second, hence the same local day in every zone.
+        val earlier = "2026-01-10T15:30:45.100+04:00"
+        val localDate = Instant.parse(earlier).toLocalDateTime(TimeZone.currentSystemDefault()).date
+        val assets = listOf(
+            asset("earlier", earlier),
+            asset("unknown-a", "a-invalid"),
+            asset("later-offset", "2026-01-10T07:30:45.900-04:00"),
+            asset("date-only-a", "$localDate invalid-a"),
+            asset("unknown-z", "z-invalid"),
+            asset("later-utc", "2026-01-10T11:30:45.900Z"),
+            asset("date-only-z", "$localDate invalid-z")
+        )
+
+        val sections = timelineDaySections("2026-01", assets)
+        assertEquals(listOf(localDate, null), sections.map { it.date })
+        assertEquals(
+            listOf("later-utc", "later-offset", "earlier", "date-only-z", "date-only-a"),
+            sections.first().assets.map { it.id }
+        )
+        assertEquals(listOf("unknown-a", "unknown-z"), sections.last().assets.map { it.id })
+        assertEquals(assets, timelineMosaicSections("2026-01", TimelineGroupSize.MONTH, assets).single().assets)
     }
 
     @Test
@@ -374,12 +442,12 @@ class TimelineMosaicGeometryTest {
         )
     }
 
-    private fun asset(id: String): Asset =
+    private fun asset(id: String, createdAt: String = "2026-01-01T00:00:00Z"): Asset =
         Asset(
             id = id,
             type = AssetType.IMAGE,
             fileName = "$id.jpg",
-            createdAt = "2026-01-01T00:00:00Z",
+            createdAt = createdAt,
             thumbnailUrl = "thumb/$id",
             originalUrl = "original/$id",
             aspectRatio = 1f

@@ -5,7 +5,7 @@ import androidx.compose.runtime.remember
 import com.sun.jna.Native
 import com.sun.jna.win32.StdCallLibrary
 import com.sun.jna.win32.W32APIOptions
-import java.util.concurrent.ExecutorService
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
@@ -53,17 +53,23 @@ internal interface DesktopWakeInhibitor {
 internal class DesktopWakeInhibitionManager(
     private val backendFactory: () -> DesktopWakeInhibitor,
 ) {
+    private val worker = Executors.newSingleThreadExecutor { task ->
+        Thread(task, "ImmichGallery-WakeInhibition").apply { isDaemon = true }
+    }
+    // Only the worker creates and touches the backend, including Windows' thread-bound lease.
     private var backend: DesktopWakeInhibitor? = null
     private var activeOwners = 0
-    private var isShutdown = false
+    private var closing: CompletableFuture<Void>? = null
 
     @Synchronized
     fun acquire() {
-        if (isShutdown) return
+        if (closing != null) return
         activeOwners += 1
         if (activeOwners == 1) {
-            val currentBackend = backend ?: backendFactory().also { backend = it }
-            currentBackend.start()
+            worker.submit {
+                val currentBackend = backend ?: backendFactory().also { backend = it }
+                currentBackend.start()
+            }
         }
     }
 
@@ -71,16 +77,21 @@ internal class DesktopWakeInhibitionManager(
     fun release() {
         if (activeOwners == 0) return
         activeOwners -= 1
-        if (activeOwners == 0) backend?.stop()
+        if (activeOwners == 0) worker.submit { backend?.stop() }
     }
 
-    @Synchronized
     fun shutdown() {
-        if (isShutdown) return
-        isShutdown = true
-        activeOwners = 0
-        backend?.close()
-        backend = null
+        val drained = synchronized(this) {
+            closing ?: CompletableFuture.runAsync({
+                backend?.close()
+                backend = null
+            }, worker).also {
+                closing = it
+                activeOwners = 0
+                worker.shutdown()
+            }
+        }
+        drained.join()
     }
 }
 
@@ -148,56 +159,15 @@ internal fun interface WindowsExecutionStateApi {
     fun setExecutionState(flags: Int): Boolean
 }
 
-internal interface WakeOwnerThread {
-    fun execute(block: () -> Boolean): Boolean
-    fun close()
-}
-
-internal class DedicatedWakeOwnerThread(
-    private val executor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
-        Thread(runnable, "ImmichGallery-WakeInhibition").apply { isDaemon = true }
-    },
-) : WakeOwnerThread {
-    private var isClosed = false
-
-    @Synchronized
-    override fun execute(block: () -> Boolean): Boolean {
-        if (isClosed) return false
-        return try {
-            executor.submit<Boolean> { block() }.get()
-        } catch (_: Exception) {
-            false
-        }
-    }
-
-    @Synchronized
-    override fun close() {
-        if (isClosed) return
-        isClosed = true
-        executor.shutdown()
-        try {
-            if (!executor.awaitTermination(250, TimeUnit.MILLISECONDS)) {
-                executor.shutdownNow()
-            }
-        } catch (_: InterruptedException) {
-            Thread.currentThread().interrupt()
-            executor.shutdownNow()
-        }
-    }
-}
-
 internal class WindowsWakeInhibitor(
     private val executionStateApi: WindowsExecutionStateApi,
-    private val ownerThread: WakeOwnerThread,
 ) : DesktopWakeInhibitor {
     private var isActive = false
 
     @Synchronized
     override fun start(): Boolean {
         if (isActive) return true
-        val acquired = ownerThread.execute {
-            executionStateApi.setExecutionState(WINDOWS_ACTIVE_EXECUTION_STATE)
-        }
+        val acquired = executionStateApi.setExecutionState(WINDOWS_ACTIVE_EXECUTION_STATE)
         isActive = acquired
         return acquired
     }
@@ -205,17 +175,11 @@ internal class WindowsWakeInhibitor(
     @Synchronized
     override fun stop() {
         if (!isActive) return
-        ownerThread.execute {
-            executionStateApi.setExecutionState(WINDOWS_RESET_EXECUTION_STATE)
-        }
+        executionStateApi.setExecutionState(WINDOWS_RESET_EXECUTION_STATE)
         isActive = false
     }
 
-    @Synchronized
-    override fun close() {
-        stop()
-        ownerThread.close()
-    }
+    override fun close() = stop()
 }
 
 private const val WINDOWS_ES_CONTINUOUS: Int = Int.MIN_VALUE
@@ -279,7 +243,6 @@ private fun createWindowsWakeInhibitor(): DesktopWakeInhibitor =
             executionStateApi = WindowsExecutionStateApi { flags ->
                 library.SetThreadExecutionState(flags) != 0
             },
-            ownerThread = DedicatedWakeOwnerThread(),
         )
     } catch (_: Exception) {
         UnsupportedWakeInhibitor

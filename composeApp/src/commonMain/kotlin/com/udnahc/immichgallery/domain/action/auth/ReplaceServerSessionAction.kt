@@ -4,56 +4,32 @@ import com.udnahc.immichgallery.data.repository.ServerConfigRepository
 import com.udnahc.immichgallery.data.repository.SessionStateRepository
 import com.udnahc.immichgallery.runSuspendCatching
 
-class ReplaceServerSessionAction internal constructor(
-    private val currentConfiguration: () -> ServerConfiguration,
-    private val mutate: suspend (suspend () -> Unit) -> Unit,
-    private val rotateImageCache: suspend (suspend () -> Unit) -> Unit,
-    private val clearServerState: suspend () -> Unit,
-    private val replaceConfiguration: (ServerConfiguration) -> Unit
+class ReplaceServerSessionAction(
+    private val serverConfigRepository: ServerConfigRepository,
+    private val sessionStateRepository: SessionStateRepository,
+    private val serverScopedImageCache: ServerScopedImageCache,
+    private val serverScopedStateClearer: ServerScopedStateClearer
 ) {
-    constructor(
-        serverConfigRepository: ServerConfigRepository,
-        sessionStateRepository: SessionStateRepository,
-        serverScopedImageCache: ServerScopedImageCache,
-        serverScopedStateClearer: ServerScopedStateClearer
-    ) : this(
-        currentConfiguration = {
-            val session = serverConfigRepository.currentSession()
-            ServerConfiguration(
-                serverUrl = session.serverUrl,
-                apiKey = session.apiKey
-            )
-        },
-        mutate = sessionStateRepository::mutate,
-        rotateImageCache = serverScopedImageCache::rotateAndClearAround,
-        clearServerState = serverScopedStateClearer::clear,
-        replaceConfiguration = { configuration ->
-            serverConfigRepository.replaceSession(
-                configuration.serverUrl,
-                configuration.apiKey
-            )
-        }
-    )
-
     suspend operator fun invoke(
         serverUrl: String,
         apiKey: String
     ): Result<Unit> = runSuspendCatching {
-        val replacement = ServerConfiguration(serverUrl.trimEnd('/'), apiKey)
-        val current = currentConfiguration().normalized()
-        if (replacement == current) return@runSuspendCatching
-        mutate {
-            rotateImageCache {
-                clearServerState()
-                replaceConfiguration(replacement)
+        val normalizedUrl = serverUrl.trimEnd('/')
+        sessionStateRepository.mutateIf(shouldMutate = {
+            val current = serverConfigRepository.currentSession()
+            current.serverUrl.trimEnd('/') != normalizedUrl || current.apiKey != apiKey
+        }) {
+            var restoreConfiguration: ((Throwable) -> Unit)? = null
+            try {
+                serverScopedImageCache.rotateAndClearAround {
+                    serverScopedStateClearer.clear()
+                    restoreConfiguration = serverConfigRepository.replaceSession(normalizedUrl, apiKey)
+                }
+            } catch (failure: Throwable) {
+                // Loader installation can fail after the configuration was saved.
+                restoreConfiguration?.invoke(failure)
+                throw failure
             }
         }
     }
-}
-
-internal data class ServerConfiguration(
-    val serverUrl: String,
-    val apiKey: String
-) {
-    fun normalized(): ServerConfiguration = copy(serverUrl = serverUrl.trimEnd('/'))
 }

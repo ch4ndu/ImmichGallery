@@ -184,6 +184,18 @@ Build the installable debug application:
 
 The APK is produced under `androidApp/build/outputs/apk/debug/`.
 
+To build a release APK (`:androidApp:assembleRelease -PimmichGallery.includeLocalLoginDefaults=false`),
+optional release signing inputs can be supplied via Gradle properties,
+gitignored `local.properties`, or environment variables:
+
+- `immichGallery.releaseStoreFile` / `IMMICH_GALLERY_RELEASE_STORE_FILE`
+- `immichGallery.releaseStorePassword` / `IMMICH_GALLERY_RELEASE_STORE_PASSWORD`
+- `immichGallery.releaseKeyAlias` / `IMMICH_GALLERY_RELEASE_KEY_ALIAS`
+- `immichGallery.releaseKeyPassword` / `IMMICH_GALLERY_RELEASE_KEY_PASSWORD`
+
+When any of these values are absent, release builds leave `signingConfig` unset
+and produce an unsigned APK under `androidApp/build/outputs/apk/release/`.
+
 ### Desktop (JVM)
 
 Run directly with Gradle:

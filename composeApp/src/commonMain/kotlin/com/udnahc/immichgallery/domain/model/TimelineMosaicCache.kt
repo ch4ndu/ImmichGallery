@@ -1,11 +1,13 @@
 package com.udnahc.immichgallery.domain.model
 
+import kotlinx.datetime.DateTimeArithmeticException
 import kotlinx.datetime.LocalDate
 import kotlinx.datetime.TimeZone
+import kotlinx.datetime.parseOrNull
 import kotlinx.datetime.toLocalDateTime
+import kotlinx.serialization.Serializable
 import kotlin.math.roundToInt
 import kotlin.time.Instant
-import kotlinx.serialization.Serializable
 
 const val TIMELINE_MOSAIC_COMPACT_COLUMN_COUNT = 4
 const val TIMELINE_MOSAIC_LARGE_COLUMN_COUNT = 5
@@ -295,6 +297,15 @@ fun TimelineMosaicBucketArtifacts.toSkeleton(
     assetCount: Int
 ): TimelineMosaicBucketSkeleton? {
     val bucket = bucketGeometry ?: return null
+    val request = bucket.geometryRequest
+    if (!request.availableWidth.isFinite() || request.availableWidth <= 0f ||
+        !request.maxRowHeight.isFinite() || request.maxRowHeight <= 0f ||
+        !request.spacing.isFinite() || request.spacing < 0f
+    ) return null
+    if (!bucket.placeholderHeight.isFinite() ||
+        (assetCount > 0 && bucket.placeholderHeight <= 0f) ||
+        (assetCount == 0 && bucket.placeholderHeight != 0f)
+    ) return null
     val manifest = bucket.sectionManifest
     if (manifest.sumOf { it.assetCount } != assetCount) return null
     if (manifest.map { it.sectionKey }.toSet().size != manifest.size) return null
@@ -306,30 +317,17 @@ fun TimelineMosaicBucketArtifacts.toSkeleton(
                 ranges = section.ranges,
                 assetCount = entry.assetCount,
                 placeholderHeight = section.placeholderHeight,
-                spacing = bucket.geometryRequest.spacing
+                spacing = request.spacing
             )
         ) return null
         section
     }
-    val expectedHeight = timelineBucketGeometryHeight(
+    val expectedHeight = timelineBucketGeometryHeightForSectionHeights(
         groupSize = groupSize,
-        sectionGeometries = sections.map { summary ->
-            SectionGeometry(
-                keyScope = MosaicKeyScope(
-                    owner = MosaicOwnerKey(MosaicOwnerScope.TIMELINE_BUCKET, timeBucket),
-                    sectionKey = summary.sectionKey,
-                    columnCount = columnCount,
-                    familiesKey = familiesKey,
-                    contentFingerprint = bucket.assetFingerprint,
-                    generation = bucket.updatedAt
-                ),
-                placeholderHeight = summary.placeholderHeight,
-                displayItemCount = summary.displayItemCount,
-                ranges = summary.ranges
-            )
-        },
-        spacing = bucket.geometryRequest.spacing
+        sectionHeights = sections.map { it.placeholderHeight },
+        spacing = request.spacing
     )
+    if (assetCount > 0 && expectedHeight <= 0f) return null
     if (kotlin.math.abs(bucket.placeholderHeight - expectedHeight) > 0.5f) return null
     return TimelineMosaicBucketSkeleton(
         timeBucket = timeBucket,
@@ -429,9 +427,10 @@ fun mosaicGeometryRangesCoverSourceRange(
     if (ranges.isEmpty()) return false
     var cursor = 0
     ranges.sortedBy { it.sourceStartIndex }.forEach { range ->
-        if (range.sourceStartIndex != cursor || range.sourceCount <= 0 || range.height <= 0f) return false
+        if (range.sourceStartIndex != cursor || range.sourceCount <= 0 || range.sourceCount > assetCount - cursor ||
+            !range.height.isFinite() || range.height <= 0f
+        ) return false
         cursor += range.sourceCount
-        if (cursor > assetCount) return false
     }
     return cursor == assetCount
 }
@@ -443,9 +442,10 @@ fun validateMosaicSectionGeometry(
     spacing: Float,
     tolerance: Float = 0.5f
 ): Boolean {
+    if (!spacing.isFinite() || spacing < 0f || !tolerance.isFinite() || tolerance < 0f) return false
     if (!mosaicGeometryRangesCoverSourceRange(ranges, assetCount)) return false
     if (assetCount == 0) return placeholderHeight == 0f
-    if (placeholderHeight <= 0f) return false
+    if (!placeholderHeight.isFinite() || placeholderHeight <= 0f) return false
     val rangesHeight = ranges.sumOf { it.height.toDouble() }.toFloat() +
             spacing * (ranges.size - 1).coerceAtLeast(0)
     return kotlin.math.abs(rangesHeight - placeholderHeight) <= tolerance
@@ -455,26 +455,31 @@ fun timelineBucketGeometryHeight(
     groupSize: TimelineGroupSize,
     sectionGeometries: List<SectionGeometry>,
     spacing: Float
-): Float {
-    if (sectionGeometries.isEmpty()) return 0f
-    val sectionHeights = sectionGeometries.sumOf { it.placeholderHeight.toDouble() }.toFloat()
-    return when (groupSize) {
-        TimelineGroupSize.DAY -> {
-            val sectionCount = sectionGeometries.size
-            sectionHeights +
-                    PHOTO_GRID_SECTION_HEADER_HEIGHT_DP * sectionCount +
-                    spacing * (sectionCount * 2 - 1).coerceAtLeast(0)
-        }
+): Float = timelineBucketGeometryHeightForSectionHeights(
+    groupSize, sectionGeometries.map { it.placeholderHeight }, spacing
+)
 
-        else -> sectionGeometries.firstOrNull()?.placeholderHeight ?: 0f
-    }
+fun timelineBucketGeometryHeightForSectionHeights(
+    groupSize: TimelineGroupSize,
+    sectionHeights: List<Float>,
+    spacing: Float
+): Float {
+    if (sectionHeights.isEmpty() || !spacing.isFinite() || spacing < 0f) return 0f
+    if (sectionHeights.any { !it.isFinite() || it <= 0f }) return 0f
+    if (groupSize == TimelineGroupSize.MONTH) return sectionHeights.first()
+    val sectionCount = sectionHeights.size
+    val height = sectionHeights.sumOf { it.toDouble() }.toFloat() +
+            PHOTO_GRID_SECTION_HEADER_HEIGHT_DP * sectionCount +
+            spacing * (sectionCount * 2f - 1f)
+    return if (height.isFinite()) height else 0f
 }
 
 fun timelineBucketGeometryDisplayItemCount(
     groupSize: TimelineGroupSize,
     sectionGeometries: List<SectionGeometry>
-): Int =
-    when (groupSize) {
+): Int {
+    if (sectionGeometries.any { !it.placeholderHeight.isFinite() || it.placeholderHeight <= 0f }) return 0
+    return when (groupSize) {
         TimelineGroupSize.DAY ->
             sectionGeometries.size + sectionGeometries.sumOf { geometry ->
                 photoGridPlaceholderChunkCount(geometry.placeholderHeight)
@@ -485,23 +490,23 @@ fun timelineBucketGeometryDisplayItemCount(
                 ?.let(::photoGridPlaceholderChunkCount)
                 ?: 0
     }
+}
 
 fun timelineDaySections(
     timeBucket: String,
     assets: List<Asset>
 ): List<TimelineDaySection> {
     val tz = TimeZone.currentSystemDefault()
-    val grouped = assets.groupBy { asset ->
-        try {
-            Instant.parse(asset.createdAt).toLocalDateTime(tz).date
-        } catch (_: Exception) {
-            try {
-                LocalDate.parse(asset.createdAt.take(10))
-            } catch (_: Exception) {
+    val grouped = assets.asSequence()
+        .map { asset -> asset to Instant.parseOrNull(asset.createdAt) }
+        .groupBy { (asset, instant) ->
+            val date = try {
+                instant?.toLocalDateTime(tz)?.date
+            } catch (_: DateTimeArithmeticException) {
                 null
             }
+            date ?: LocalDate.parseOrNull(asset.createdAt.take(10))
         }
-    }
     val datedSections = grouped
         .filterKeys { it != null }
         .entries
@@ -511,10 +516,13 @@ fun timelineDaySections(
             TimelineDaySection(
                 sectionKey = timelineDayMosaicSectionKey(timeBucket, d.toString()),
                 date = d,
-                assets = dayAssets.sortedByDescending { it.createdAt }
+                assets = dayAssets.sortedWith(
+                    compareByDescending<Pair<Asset, Instant?>> { it.second }
+                        .thenByDescending { it.first.createdAt }
+                ).map { it.first }
             )
         }
-    val unknownAssets = grouped[null].orEmpty()
+    val unknownAssets = grouped[null].orEmpty().map { it.first }
     return if (unknownAssets.isEmpty()) {
         datedSections
     } else {
@@ -530,8 +538,10 @@ fun timelineDaySections(
 fun timelineMosaicGroupingZoneId(groupSize: TimelineGroupSize): String =
     if (groupSize == TimelineGroupSize.DAY) TimeZone.currentSystemDefault().id else ""
 
-fun timelineMosaicCacheWidth(availableWidth: Float): Float =
-    (availableWidth * TIMELINE_MOSAIC_WIDTH_QUANTUM).roundToInt() / TIMELINE_MOSAIC_WIDTH_QUANTUM
+fun timelineMosaicCacheWidth(availableWidth: Float): Float {
+    if (!availableWidth.isFinite() || availableWidth <= 0f) return 0f
+    return (availableWidth * TIMELINE_MOSAIC_WIDTH_QUANTUM).roundToInt() / TIMELINE_MOSAIC_WIDTH_QUANTUM
+}
 
 fun timelineDaySectionDisplayLabel(sectionKey: String): AssetGroupDisplayLabel? {
     val dayIdentity = sectionKey.substringAfter("|day|", missingDelimiterValue = "")

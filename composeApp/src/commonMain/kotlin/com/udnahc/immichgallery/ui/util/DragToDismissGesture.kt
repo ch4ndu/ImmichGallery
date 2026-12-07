@@ -2,6 +2,9 @@ package com.udnahc.immichgallery.ui.util
 
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.pointer.PointerId
@@ -31,44 +34,46 @@ import kotlin.math.abs
  * @param isZoomed read at gesture start — skip when the image is pinched-in
  *   so the zoom library's own pan gesture owns the events.
  */
+@Composable
 fun Modifier.dragToDismiss(
     state: DragToDismissState,
     enabled: Boolean,
     isZoomed: () -> Boolean,
     dismissThresholdPx: Float,
-    flickVelocityPx: Float,
     onDismiss: () -> Unit,
     onOpenDetailSheet: () -> Unit,
-): Modifier = this.pointerInput(enabled) {
-    if (!enabled) return@pointerInput
-    awaitEachGesture {
-        val down = awaitFirstDown(requireUnconsumed = false)
-        if (isZoomed()) return@awaitEachGesture
+): Modifier {
+    val latestIsZoomed by rememberUpdatedState(isZoomed)
+    val latestDismiss by rememberUpdatedState(onDismiss)
+    val latestOpenDetail by rememberUpdatedState(onOpenDetailSheet)
+    return pointerInput(state, enabled, dismissThresholdPx) {
+        if (!enabled) return@pointerInput
+        awaitEachGesture {
+            val down = awaitFirstDown(requireUnconsumed = false)
+            if (latestIsZoomed()) return@awaitEachGesture
 
-        var slopOverflow = 0f
-        val initialDrag =
-            awaitVerticalTouchSlopOrMultiTouchCancellation(down) { change, overSlop ->
-                slopOverflow = overSlop
-                change.consume()
-            } ?: return@awaitEachGesture
+            var slopOverflow = 0f
+            val initialDrag =
+                awaitVerticalTouchSlopOrMultiTouchCancellation(down) { change, overSlop ->
+                    slopOverflow = overSlop
+                    change.consume()
+                } ?: return@awaitEachGesture
 
-        if (slopOverflow > 0f) {
-            state.onDragStart(down.position, size)
-            runDismissLoop(
-                initialChange = initialDrag,
-                slopOverflow = slopOverflow,
-                pointerId = initialDrag.id,
-                state = state,
-                onDismiss = onDismiss,
-            )
-        } else {
-            runUpwardLoop(
-                initialChange = initialDrag,
-                slopOverflow = slopOverflow,
-                pointerId = initialDrag.id,
-                thresholdPx = dismissThresholdPx,
-                onOpenDetailSheet = onOpenDetailSheet,
-            )
+            if (slopOverflow > 0f) {
+                state.onDragStart(down.position, size)
+                var released = false
+                try {
+                    released = runDismissLoop(initialDrag, slopOverflow, initialDrag.id, state) {
+                        latestDismiss()
+                    }
+                } finally {
+                    if (!released) state.cancel()
+                }
+            } else {
+                runUpwardLoop(initialDrag, slopOverflow, initialDrag.id, dismissThresholdPx) {
+                    latestOpenDetail()
+                }
+            }
         }
     }
 }
@@ -108,7 +113,7 @@ private suspend fun androidx.compose.ui.input.pointer.AwaitPointerEventScope.run
     pointerId: PointerId,
     state: DragToDismissState,
     onDismiss: () -> Unit,
-) {
+): Boolean {
     val velocityTracker = VelocityTracker()
     velocityTracker.addPointerInputChange(initialChange)
     var total = Offset(initialChange.positionChange().x, slopOverflow)
@@ -117,12 +122,10 @@ private suspend fun androidx.compose.ui.input.pointer.AwaitPointerEventScope.run
     while (true) {
         val event = awaitPointerEvent()
         val pressed = event.changes.count { it.pressed }
-        if (pressed > 1) {
-            state.cancel()
-            return
-        }
-        val change = event.changes.firstOrNull { it.id == pointerId } ?: return
-        if (change.changedToUp()) {
+        if (pressed > 1) return false
+        val change = event.changes.firstOrNull { it.id == pointerId } ?: return false
+        if (!change.pressed) {
+            if (!change.changedToUp()) return false
             velocityTracker.addPointerInputChange(change)
             val velocity = velocityTracker.calculateVelocity()
             val outcome = state.onRelease(velocity.y)
@@ -130,7 +133,7 @@ private suspend fun androidx.compose.ui.input.pointer.AwaitPointerEventScope.run
                 onDismiss()
             }
             change.consume()
-            return
+            return true
         }
         val delta = change.positionChange()
         if (delta != Offset.Zero) {

@@ -152,7 +152,16 @@ video playback, or desktop viewer shortcuts.
 ## Video
 
 - Only the settled pager page is playing; off-screen pages pause.
-- Android sends the API key as an HTTP header to the shared media-player host.
+- Android installs a local range-capable OkHttp Media3 `BaseDataSource` via
+  MediaMP's `mediaSourceInterceptor` and passes empty URI headers. Each player
+  pins an immutable `(serverUrl, apiKey)` session snapshot at open, disables
+  automatic redirects (`followRedirects(false)` / `followSslRedirects(false)`),
+  attaches `x-api-key` only on exact scheme/host/effective-port origin matches,
+  supports `206` and nonzero-seek `200` responses, and replicates MediaMP's
+  fast-opening retry policy (preserving fatal `C.TIME_UNSET` and clearing the
+  opening phase on the first nonempty `onTracksChanged`). MediaMP's private
+  internal `networkStats.transferListener` is intentionally omitted (unused by
+  ImmichGallery).
 - JVM and iOS build media URLs through one fail-closed `AuthenticatedMediaUrl`
   boundary. It accepts only absolute HTTP(S) URLs, removes duplicate `apiKey`
   values, appends exactly one percent-encoded key, preserves other query and
@@ -163,9 +172,12 @@ video playback, or desktop viewer shortcuts.
   authenticated playback/transcode URL when AVPlayer fails or stalls. The
   normal failure observer exists only while that pager page is current.
   Each source has a bounded readiness window; the original falls back first,
-  then a failed or never-ready playback source exposes Retry. Terminal item
-  failures remain observed after readiness. Leaving cancels observation, and
-  returning starts a fresh readiness window for the retained source.
+  then a failed or never-ready playback source exposes Retry. Permanent invalid
+  URL or empty API-key configuration failures omit the ineffective Retry action.
+  Terminal item failures remain observed after readiness. Leaving cancels
+  observation, returning starts a fresh readiness window for the retained
+  source, and disposal clears `AVPlayer`'s current item and `UIKitViewController`'s
+  player reference (`onRelease`).
 - iOS Picture in Picture is disabled. Enabling it requires a separate contract
   for AVAudioSession and host background-media capability.
 - Android uses MediaMP's ExoPlayer backend; desktop uses its mpv backend.
@@ -326,7 +338,10 @@ video playback, or desktop viewer shortcuts.
 
 - The viewer overflow action **Start slideshow in new window** is available only
   when a desktop launch host and source are supplied. It reuses slideshow options
-  and captures the settled asset; normal in-window playback remains available.
+  and captures the settled asset without hiding the base viewer's chrome on
+  detached launch; normal in-window playback remains available (and desktop
+  `Space` in-place launch requires more than one asset while detached singletons
+  remain supported).
   Timeline, Album, Person, executed Search, Favorites, selected Memory, and Stack
   viewers supply independent source descriptors, never screen callbacks or VMs.
 - Each native window owns its store, `SlideshowWindowViewModel`, overlay,
@@ -439,11 +454,17 @@ video playback, or desktop viewer shortcuts.
   by media replacement do not count as interaction; paused/failed/focused-control
   visibility rules remain in effect.
 - `ScreenWakeLock` stays acquired only while actively presenting playback and
-  releases on pause/background/exit/disposal. JVM uses one balanced process-wide owner: Windows performs
-  acquire/reset on the same dedicated JNA thread, macOS owns a `caffeinate`
-  process, and Linux owns a `systemd-inhibit` process when available. Missing
-  native commands are a safe unsupported fallback, and application exit closes
-  only the process/thread owned by ImmichGallery.
+  releases on pause/background/exit/disposal. Android reference-counts
+  `FLAG_KEEP_SCREEN_ON` per presenting `Window` and iOS reference-counts
+  `idleTimerDisabled` per `UIApplication`, with per-handle held state and a
+  dedicated lease effect separated from `SlideshowBinding` disposal so window
+  changes transfer the lease without closing playback. JVM uses one balanced
+  process-wide owner on a single ordered daemon worker thread (returning
+  immediately to the UI caller and draining synchronously on `shutdown()`):
+  Windows performs acquire/reset on that same dedicated JNA thread, macOS owns a
+  `caffeinate` process, and Linux owns a `systemd-inhibit` process when
+  available. Missing native commands are a safe unsupported fallback, and
+  application exit closes only the process/thread owned by ImmichGallery.
 
 ## Input And Chrome
 

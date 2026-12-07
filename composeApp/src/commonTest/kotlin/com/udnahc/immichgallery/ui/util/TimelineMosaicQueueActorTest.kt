@@ -8,6 +8,7 @@ import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertNotEquals
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class TimelineMosaicQueueActorTest {
@@ -45,9 +46,9 @@ class TimelineMosaicQueueActorTest {
     }
 
     @Test
-    fun visibleRenderDemandPreemptsOnlyOffscreenRunningWork() = runTest {
+    fun visibleRenderDemandPreemptsThenResumesOffscreenWorkWithoutScrolling() = runTest {
         val actor = TimelineMosaicQueueActor(this)
-        actor.send(enqueue(listOf(render("offscreen"))))
+        actor.send(enqueue(listOf(render("offscreen"), render("pending"))))
         runCurrent()
         val offscreenStart = actor.effects.receive() as TimelineMosaicQueueEffect.StartWork
 
@@ -58,7 +59,15 @@ class TimelineMosaicQueueActorTest {
             TimelineMosaicQueueEffect.CancelWork(render("offscreen"), offscreenStart.token),
             actor.effects.receive()
         )
-        assertEquals(render("visible"), (actor.effects.receive() as TimelineMosaicQueueEffect.StartWork).request)
+        val visible = actor.effects.receive() as TimelineMosaicQueueEffect.StartWork
+        assertEquals(render("visible"), visible.request)
+        actor.send(TimelineMosaicQueueCommand.WorkerFinished(visible.request, visible.token))
+        val pending = actor.effects.receive() as TimelineMosaicQueueEffect.StartWork
+        assertEquals(render("pending"), pending.request)
+        actor.send(TimelineMosaicQueueCommand.WorkerFinished(pending.request, pending.token))
+        val resumed = actor.effects.receive() as TimelineMosaicQueueEffect.StartWork
+        assertEquals(offscreenStart.request, resumed.request)
+        assertNotEquals(offscreenStart.token, resumed.token)
         closeActor(actor)
     }
 
@@ -167,7 +176,12 @@ class TimelineMosaicQueueActorTest {
             TimelineMosaicQueueEffect.CancelWork(render("running"), start.token),
             actor.effects.receive()
         )
-        assertEquals(render("queued"), (actor.effects.receive() as TimelineMosaicQueueEffect.StartWork).request)
+        val queued = actor.effects.receive() as TimelineMosaicQueueEffect.StartWork
+        assertEquals(render("queued"), queued.request)
+        actor.send(TimelineMosaicQueueCommand.Defer(listOf(start.request), workerToken = start.token))
+        actor.send(TimelineMosaicQueueCommand.WorkerFinished(queued.request, queued.token))
+        actor.send(TimelineMosaicQueueCommand.BeginReset(1L))
+        assertEquals(TimelineMosaicQueueEffect.ResetBoundary(1L), actor.effects.receive())
         closeActor(actor)
     }
 
@@ -183,12 +197,14 @@ class TimelineMosaicQueueActorTest {
         val newStart = actor.effects.receive() as TimelineMosaicQueueEffect.StartWork
 
         actor.send(TimelineMosaicQueueCommand.WorkerFinished(oldStart.request, oldStart.token))
-        runCurrent()
-
-        assertEquals(null, actor.effects.tryReceive().getOrNull())
+        actor.send(enqueue(listOf(render("queued"))))
         actor.send(TimelineMosaicQueueCommand.WorkerFinished(newStart.request, newStart.token))
-        runCurrent()
-        assertEquals(null, actor.effects.tryReceive().getOrNull())
+        val queued = actor.effects.receive() as TimelineMosaicQueueEffect.StartWork
+        assertEquals(render("queued"), queued.request)
+        actor.send(TimelineMosaicQueueCommand.WorkerFinished(queued.request, queued.token))
+        val resumed = actor.effects.receive() as TimelineMosaicQueueEffect.StartWork
+        assertEquals(oldStart.request, resumed.request)
+        assertNotEquals(oldStart.token, resumed.token)
         closeActor(actor)
     }
 

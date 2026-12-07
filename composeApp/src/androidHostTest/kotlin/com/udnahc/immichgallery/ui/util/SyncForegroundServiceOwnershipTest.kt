@@ -1,11 +1,178 @@
 package com.udnahc.immichgallery.ui.util
 
+import android.app.ForegroundServiceStartNotAllowedException
+import android.content.Intent
+import android.os.Build
+import com.udnahc.immichgallery.data.repository.SessionOperationStamp
+import com.udnahc.immichgallery.domain.action.timeline.TimelineManualSyncAction
+import com.udnahc.immichgallery.domain.action.timeline.TimelineManualSyncCoordinator
+import com.udnahc.immichgallery.domain.action.timeline.TimelineManualSyncEvent
+import com.udnahc.immichgallery.domain.action.timeline.TimelineManualSyncRequest
+import com.udnahc.immichgallery.domain.model.TimelineAssetSyncResult
+import com.udnahc.immichgallery.domain.model.TimelineBucketSyncResult
+import com.udnahc.immichgallery.domain.model.TimelineGroupSize
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertIs
+import kotlin.test.assertNotNull
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 
 class SyncForegroundServiceOwnershipTest {
+    // The host Android stub does not retain intent extras. Exercise the service's actual encoder and decoder.
+    private class HostIntent : Intent() {
+        private val strings = mutableMapOf<String, String?>()
+        private val longs = mutableMapOf<String, Long>()
+        override fun putExtra(name: String, value: String?): Intent = apply { strings[name] = value }
+        override fun putExtra(name: String, value: Long): Intent = apply { longs[name] = value }
+        override fun getStringExtra(name: String): String? = strings[name]
+        override fun getLongExtra(name: String, defaultValue: Long): Long = longs[name] ?: defaultValue
+    }
+
+    @Test
+    fun staleServiceCommandCannotClaimOrFailTheNewCoordinatorsFirstRequest() = runTest {
+        val oldCoordinator = coordinator()
+        val oldRequest = request(oldCoordinator)
+        val delayedIntent = SyncForegroundService.manualSyncCommand(HostIntent(), oldRequest)
+        var actions = 0
+        val newCoordinator = coordinator { actions++ }
+        val newRequest = request(newCoordinator)
+        assertEquals(1L, oldRequest.requestId)
+        assertEquals(oldRequest.requestId, newRequest.requestId)
+        val oldCommand = assertNotNull(delayedIntent.toManualSyncRequest())
+        assertEquals(oldRequest.coordinatorInstanceId, oldCommand.coordinatorInstanceId)
+        assertEquals(newRequest.requestId, oldCommand.requestId)
+
+        assertTrue(newCoordinator.run(oldCommand).isFailure)
+        var stopped = false
+        SyncForegroundService.withForegroundPromotion(
+            Build.VERSION_CODES.S, oldCommand, { newCoordinator },
+            promote = { throw SecurityException("delayed command denied") },
+            stop = { stopped = true },
+            onPromoted = { error("Denied promotion must not start work") }
+        )
+        assertTrue(stopped)
+        assertEquals(0, actions)
+        assertTrue(newCoordinator.terminalEvents.value.isEmpty())
+        val result = newCoordinator.run(newRequest).getOrThrow()
+        assertEquals(newRequest, result.request)
+        assertEquals(1, actions)
+        assertEquals(mapOf(1L to TimelineManualSyncEvent.Completed(result)), newCoordinator.terminalEvents.value)
+    }
+
+    @Test
+    fun unstampedManualRequestsCannotBeDecodedOrClaimTheIssuedRequest() = runTest {
+        val legacy = HostIntent().apply { putExtra("group_size", TimelineGroupSize.MONTH.apiValue) }
+        assertNull(legacy.toManualSyncRequest())
+        var actions = 0
+        val coordinator = coordinator { actions++ }
+        val issued = request(coordinator)
+        assertNotNull(SyncForegroundService.manualSyncCommand(HostIntent(), issued).toManualSyncRequest())
+        for (invalid in listOf("", "  ")) {
+            val unstamped = issued.copy(coordinatorInstanceId = invalid)
+            val intent = SyncForegroundService.manualSyncCommand(HostIntent(), unstamped)
+            assertNull(intent.toManualSyncRequest())
+            assertTrue(coordinator.run(unstamped).isFailure)
+        }
+        assertEquals(0, actions)
+        assertTrue(coordinator.terminalEvents.value.isEmpty())
+        assertEquals(issued, coordinator.run(issued).getOrThrow().request)
+        assertEquals(1, actions)
+    }
+
+    @Test
+    fun promotionDenialsResetStartedAndPublishFailureBeforeStoppingWithoutStartingWork() {
+        for (denial in listOf(ForegroundServiceStartNotAllowedException("denied"), SecurityException("denied"))) {
+            val coordinator = coordinator()
+            val request = request(coordinator)
+            val expected = TimelineManualSyncEvent.Failed(request, denial)
+            SyncForegroundService.withForegroundPromotion(Build.VERSION_CODES.S, null, { coordinator }, {}, {}, {})
+            assertTrue(SyncForegroundService.serviceStarted)
+            var stops = 0
+
+            SyncForegroundService.withForegroundPromotion(
+                sdkInt = Build.VERSION_CODES.S,
+                request = request,
+                coordinator = { coordinator },
+                promote = { throw denial },
+                stop = {
+                    assertFalse(SyncForegroundService.serviceStarted)
+                    assertEquals(mapOf(request.requestId to expected), coordinator.terminalEvents.value)
+                    stops++
+                },
+                onPromoted = { error("Denied promotion must not launch jobs or reconcile") }
+            )
+            assertEquals(1, stops)
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun cancellationBeforeDispatchedBodyRunsRetainsExactlyOneFailureForALateCollector() = runTest {
+        val coordinator = coordinator()
+        val request = request(coordinator)
+        val events = mutableListOf<TimelineManualSyncEvent>()
+        backgroundScope.launch(start = CoroutineStart.UNDISPATCHED) { coordinator.events.toList(events) }
+        var entered = false
+        val job = launch(StandardTestDispatcher(testScheduler), start = CoroutineStart.LAZY) {
+            entered = true
+            coordinator.run(request)
+        }
+        var finishes = 0
+        job.startManualSync(request, coordinator) { finishes++ }
+        val cancellation = CancellationException("service destroyed")
+        job.cancel(cancellation)
+        runCurrent()
+        job.join()
+
+        val late = coordinator.terminalEvents.first()
+        val failed = assertIs<TimelineManualSyncEvent.Failed>(late[request.requestId])
+        assertFalse(entered)
+        assertEquals(1, finishes)
+        assertEquals(request, failed.request)
+        assertEquals(cancellation.message, assertIs<CancellationException>(failed.cause).message)
+        assertEquals(setOf(request.requestId), late.keys)
+        assertEquals(listOf<TimelineManualSyncEvent>(failed), events)
+    }
+
+    private fun coordinator(onSync: () -> Unit = { error("Unexpected sync") }) = TimelineManualSyncCoordinator(
+        TimelineManualSyncAction(
+            syncBuckets = {
+                onSync()
+                Result.success(TimelineBucketSyncResult(emptyList()))
+            },
+            syncAssets = { Result.success(TimelineAssetSyncResult(emptySet(), emptySet())) },
+            clearMosaicBuckets = {},
+            prepareMosaic = { _, _, _, _, _, _ -> error("Unexpected sync") }
+        ),
+        SyncActivityTracker(object : PlatformSyncActivityNotifier {
+            override fun onActiveSyncCountChanged(activeCount: Int) = Unit
+        })
+    )
+
+    private fun request(coordinator: TimelineManualSyncCoordinator) = TimelineManualSyncRequest(
+        requestId = coordinator.nextRequestId(),
+        coordinatorInstanceId = coordinator.instanceId,
+        sessionStamp = SessionOperationStamp(generation = 0, ownerEpoch = 0),
+        groupSize = TimelineGroupSize.MONTH,
+        columnCount = 4,
+        families = emptySet(),
+        mosaicEnabled = false,
+        cacheMosaicResults = false,
+        geometryRequest = null,
+        hadBannerError = false
+    )
+
     @Test
     fun overlappingManualAndBackgroundWorkStopsOnlyAtTrackerZero() {
         val ownership = SyncForegroundServiceOwnership()

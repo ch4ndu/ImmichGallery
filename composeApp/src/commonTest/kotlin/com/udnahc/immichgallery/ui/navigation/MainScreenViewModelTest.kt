@@ -6,6 +6,7 @@ import com.udnahc.immichgallery.data.repository.ServerConfigRepository
 import com.udnahc.immichgallery.data.repository.ServerStatusRepository
 import com.udnahc.immichgallery.domain.action.auth.ClearServerConfigAction
 import com.udnahc.immichgallery.domain.action.auth.MonitorServerStatusAction
+import com.udnahc.immichgallery.domain.action.auth.ServerScopedStateClearer
 import com.udnahc.immichgallery.domain.action.auth.StopServerStatusMonitoringAction
 import com.udnahc.immichgallery.domain.action.settings.SetTimelineGroupSizeAction
 import com.udnahc.immichgallery.domain.action.settings.SetViewConfigAction
@@ -16,7 +17,9 @@ import com.udnahc.immichgallery.test.TestSettings
 import com.udnahc.immichgallery.ui.model.MainUiMessage
 import io.ktor.client.engine.mock.MockEngine
 import io.ktor.client.engine.mock.respond
+import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
+import io.ktor.http.headersOf
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -123,10 +126,66 @@ class MainScreenViewModelTest {
         assertEquals(null, viewModel.screenState.value.message)
     }
 
-    private fun viewModel(clearAction: ClearServerConfigAction): MainScreenViewModel {
-        val configuration = ServerConfigRepository(TestSettings())
-        val client = HttpClientFactory.create(MockEngine { respond("", HttpStatusCode.OK) })
-        val statusRepository = ServerStatusRepository(ImmichApiService(client, configuration))
+    @Test
+    fun stoppingMonitoringImmediatelyClearsReachabilityAfterASuccessfulPing() = runTest(dispatcher.scheduler) {
+        val config = ServerConfigRepository(TestSettings()).apply { replaceSession("https://immich.example", "key") }
+        val client = HttpClientFactory.create(MockEngine {
+            respond("{}", headers = headersOf(HttpHeaders.ContentType, "application/json"))
+        })
+        val status = ServerStatusRepository(ImmichApiService(client, config))
+        try {
+            MonitorServerStatusAction(status)(backgroundScope)
+            GetServerStatusUseCase(status)().first { it }
+            StopServerStatusMonitoringAction(status)()
+            assertFalse(GetServerStatusUseCase(status)().value)
+        } finally {
+            status.stopMonitoring()
+            client.close()
+        }
+    }
+
+    @Test
+    fun foregroundLogoutFailureRestartsMonitoringAfterTheServerStateClear() = runTest(dispatcher.scheduler) {
+        val config = ServerConfigRepository(TestSettings()).apply { replaceSession("https://immich.example", "key") }
+        val firstPing = CompletableDeferred<Unit>()
+        val allowNextPing = CompletableDeferred<Unit>()
+        val client = HttpClientFactory.create(MockEngine {
+            if (!firstPing.complete(Unit)) allowNextPing.await()
+            respond("{}", headers = headersOf(HttpHeaders.ContentType, "application/json"))
+        })
+        val status = ServerStatusRepository(ImmichApiService(client, config))
+        val clearer = ServerScopedStateClearer(listOf({ status.stopMonitoring() }))
+        val viewModel = viewModel(
+            ClearServerConfigAction(
+                mutate = { it() },
+                rotateImageCache = { it() },
+                clearServerState = clearer::clear,
+                clearConfiguration = { error("Configuration clear failed") }
+            ),
+            config, status
+        )
+        try {
+            viewModel.startServerStatusMonitoring()
+            viewModel.isServerOnline.first { it }
+            viewModel.logout()
+            viewModel.screenState.first { it.message == MainUiMessage.LogoutFailed }
+            assertFalse(viewModel.isServerOnline.value)
+
+            allowNextPing.complete(Unit)
+            assertTrue(viewModel.isServerOnline.first { it })
+        } finally {
+            viewModel.stopServerStatusMonitoring()
+            client.close()
+        }
+    }
+
+    private fun viewModel(
+        clearAction: ClearServerConfigAction,
+        configuration: ServerConfigRepository = ServerConfigRepository(TestSettings()),
+        statusRepository: ServerStatusRepository = ServerStatusRepository(
+            ImmichApiService(HttpClientFactory.create(MockEngine { respond("", HttpStatusCode.OK) }), configuration)
+        )
+    ): MainScreenViewModel {
         return MainScreenViewModel(
             getServerStatusUseCase = GetServerStatusUseCase(statusRepository),
             monitorServerStatusAction = MonitorServerStatusAction(statusRepository),

@@ -29,3 +29,9 @@
 -keep interface org.openani.mediamp.mpv.RenderUpdateListener { *; }
 -keep class org.openani.mediamp.mpv.MPVLogKt { public static void onNativeLog(...); }
 -keep interface org.openani.mediamp.io.SeekableInput { *; }
+
+# JNA resolves native entry points, Library methods and Structure fields by name.
+-keep class com.sun.jna.** { *; }
+-keep interface * extends com.sun.jna.Library { *; }
+-keep class * implements com.sun.jna.Library { *; }
+-keep class * extends com.sun.jna.Structure { *; }

@@ -127,13 +127,13 @@ val sharedModule = module {
     factory { GetThumbnailSizesUseCase(get(), get()) }
     single { AssetEditsEnricher(get(), get(), get()) }
     single { TimelineRepository(get<AppDatabase>(), get(), get(), get(), get(), get(), get(), get()) }
-    single { TimelineMosaicCacheRepository(get(), get(), get(), get()) }
+    single { TimelineMosaicCacheRepository(get<AppDatabase>(), get(), get(), get(), get()) }
     single { AlbumRepository(get<AppDatabase>(), get(), get(), get(), get(), get(), get(), get(), get()) }
     single { PeopleRepository(get<AppDatabase>(), get(), get(), get(), get(), get(), get(), get(), get()) }
     single { SearchRepository(get()) }
     single { MemoryRepository(get()) }
     single { ServerStatusRepository(get()) }
-    single { AssetRepository(get(), get(), get(), get(), get()) }
+    single { AssetRepository(get(), get<AppDatabase>(), get(), get()) }
     single { DetailMosaicCacheRepository(get(), get()) }
     single {
         ServerScopedStateClearer(
@@ -143,6 +143,7 @@ val sharedModule = module {
             assetRepository = get(),
             detailMosaicCacheRepository = get(),
             timelineMosaicCacheRepository = get(),
+            serverStatusRepository = get(),
             apiService = get()
         )
     }

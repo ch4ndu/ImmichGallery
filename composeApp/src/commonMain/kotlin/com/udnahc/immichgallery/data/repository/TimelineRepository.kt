@@ -3,7 +3,7 @@ package com.udnahc.immichgallery.data.repository
 import androidx.room.immediateTransaction
 import androidx.room.useWriterConnection
 import com.udnahc.immichgallery.data.local.AppDatabase
-import com.udnahc.immichgallery.data.local.dao.ASSET_ID_QUERY_CHUNK_SIZE
+import com.udnahc.immichgallery.data.local.dao.SQLITE_IN_QUERY_CHUNK_SIZE
 import com.udnahc.immichgallery.data.local.dao.AssetDao
 import com.udnahc.immichgallery.data.local.dao.SyncMetadataDao
 import com.udnahc.immichgallery.data.local.dao.TimelineDao
@@ -141,29 +141,19 @@ class TimelineRepository(
             val entities = responses.mapIndexed { index, response ->
                 response.toEntity(index)
             }
-            val oldEntities = withContext(Dispatchers.IO) {
-                timelineDao.getBuckets()
-            }
-            val metadataChanges = timelineBucketMetadataChanges(oldEntities, entities)
-            val staleBucketIds = metadataChanges.staleBucketIds
-            val removedBucketIds = metadataChanges.removedBucketIds
-            log.d {
-                "Timeline bucket metadata changes stale=<redacted> " +
-                        "removed=<redacted> changed=<redacted> " +
-                        "previous=<redacted> next=<redacted>"
-            }
-            sessionStateRepository.withCommit(token) {
+            val metadataChanges = sessionStateRepository.withCommit(token) {
                 // Finish an admitted DB commit and its in-memory handoff together, even on cancellation.
                 withContext(NonCancellable + Dispatchers.IO) {
                     database.useWriterConnection { transactor ->
-                        val removedAssets = transactor.immediateTransaction {
+                        val (changes, removedAssets) = transactor.immediateTransaction {
+                            val changes = timelineBucketMetadataChanges(timelineDao.getBuckets(), entities)
                             val removedAssets = mutableListOf<AssetEntity>()
-                            if (metadataChanges.metadataChanged) {
+                            if (changes.metadataChanged) {
                                 // Count-changed buckets keep their old refs so cached Timeline
                                 // rows remain visible until that bucket's asset refresh
                                 // succeeds. Removed buckets can clear relationship rows now;
                                 // retained metadata below still lets assets move to other months.
-                                removedBucketIds.forEach { timeBucket ->
+                                changes.removedBucketIds.forEach { timeBucket ->
                                     val removedAssetIds = timelineDao.getTimelineAssetIds(timeBucket)
                                     removedAssets += readAssetRows(removedAssetIds)
                                     timelineDao.clearTimelineRefsForBucket(timeBucket)
@@ -178,11 +168,12 @@ class TimelineRepository(
                                     currentEpochMillis()
                                 )
                             )
-                            removedAssets
+                            changes to removedAssets
                         }
                         retainRemovedAssetMetadata(removedAssets)
                         metadataRevision++
                         metadataRemovalWatermark = removalWatermark
+                        changes
                     }
                 }
             }
@@ -193,8 +184,8 @@ class TimelineRepository(
             Result.success(
                 TimelineBucketSyncResult(
                     buckets = entities.map { it.toDomain() },
-                    staleBucketIds = staleBucketIds,
-                    removedBucketIds = removedBucketIds,
+                    staleBucketIds = metadataChanges.staleBucketIds,
+                    removedBucketIds = metadataChanges.removedBucketIds,
                     metadataChanged = metadataChanges.metadataChanged
                 )
             )
@@ -208,13 +199,6 @@ class TimelineRepository(
     suspend fun syncBucketAssets(timeBucket: String): Result<TimelineBucketAssetSyncResult> {
         return sessionStateRepository.withOperation { token -> try {
             log.d { "Timeline bucket asset sync started bucket=<redacted>" }
-            // Compare the persisted bucket before and after the full write path,
-            // including edit enrichment below. The ViewModel uses this changed
-            // bit to decide whether row packing and Mosaic assignments for this
-            // one bucket need a new revision.
-            val before = withContext(Dispatchers.IO) {
-                assetDao.getTimelineAssets(timeBucket)
-            }
             val allAssets = apiService.getTimelineBucket(timeBucket)
             val filtered = allAssets.filter { it.visibility != "hidden" }
             log.d {
@@ -234,33 +218,22 @@ class TimelineRepository(
                 .filter { it.isEdited }
                 .map { it.id }
                 .toSet()
-            // A retained copy still needs its destination rows/refs installed, even if an
-            // earlier pre-fetch read happened to see identical content before another removal.
-            if (preparation.retained.isEmpty() && shouldSkipTimelineBucketAssetWrite(
-                    before = before,
-                    candidateAssets = assetEntities,
-                    editedAssetIdsWithDimensions = editedAssetIdsWithDimensions
-                )
-            ) {
-                log.d {
-                    "Timeline bucket asset sync skipped unchanged write bucket=<redacted> assets=<redacted>"
-                }
-                return@withOperation Result.success(
-                    TimelineBucketAssetSyncResult(
-                        timeBucket = timeBucket,
-                        changed = false
-                    )
-                )
-            }
-            val changed = timelineBucketAssetsChanged(before, assetEntities)
-            sessionStateRepository.withCommit(token) {
+            val changed = sessionStateRepository.withCommit(token) {
                 withContext(NonCancellable + Dispatchers.IO) {
                     database.useWriterConnection { transactor ->
-                        val removedAssets = transactor.immediateTransaction {
+                        val (bucketChanged, removedAssets) = transactor.immediateTransaction<Pair<Boolean, List<AssetEntity>>?> {
+                            // A metadata refresh can retire this bucket while the network request is in flight.
+                            if (timelineDao.getBucketAssetCount(timeBucket) == null) return@immediateTransaction null
+                            val before = assetDao.getTimelineAssets(timeBucket)
                             val current = readAssetPreparation(incomingIds)
                             // Another owner may have learned richer metadata while these requests
                             // were in flight. Retry from that state instead of overwriting it.
                             check(current == preparation) { "Shared asset metadata changed during Timeline preparation" }
+                            if (preparation.retained.isEmpty() && shouldSkipTimelineBucketAssetWrite(
+                                    before, assetEntities, editedAssetIdsWithDimensions
+                                )
+                            ) return@immediateTransaction false to emptyList<AssetEntity>()
+                            val changed = timelineBucketAssetsChanged(before, assetEntities)
                             val incomingIdSet = incomingIds.toSet()
                             val removedAssetCandidates = timelineDao.getTimelineAssetIds(timeBucket)
                                 .filterNot { it in incomingIdSet }
@@ -272,10 +245,11 @@ class TimelineRepository(
                             if (changed) {
                                 clearTimelineMosaicArtifactsForBucket(timeBucket)
                             }
-                            removedAssets
-                        }
+                            changed to removedAssets
+                        } ?: return@useWriterConnection false
                         retainRemovedAssetMetadata(removedAssets)
                         incomingIds.forEach { removedAssetMetadata.remove(it) }
+                        bucketChanged
                     }
                 }
             }
@@ -307,7 +281,7 @@ class TimelineRepository(
     }
 
     private suspend fun readAssetRows(ids: List<String>): List<AssetEntity> =
-        ids.chunked(ASSET_ID_QUERY_CHUNK_SIZE).flatMap { assetDao.getAssetsByIds(it) }
+        ids.chunked(SQLITE_IN_QUERY_CHUNK_SIZE).flatMap { assetDao.getAssetsByIds(it) }
 
     private fun retainRemovedAssetMetadata(assets: List<AssetEntity>) {
         assets.forEach { asset ->

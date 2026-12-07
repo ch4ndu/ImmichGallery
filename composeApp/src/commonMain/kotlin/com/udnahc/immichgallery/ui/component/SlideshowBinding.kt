@@ -93,12 +93,14 @@ internal fun rememberSlideshowBinding(
     val latestNeed by rememberUpdatedState(onBucketNeeded)
     val latestRetry by rememberUpdatedState(onRetryBucket)
     val environment = LocalViewerPlaybackEnvironment.current
-    val binding = remember(environment) {
+    val createBinding = environment?.createBinding
+    val binding = remember(createBinding) {
         val need: (String, Boolean) -> Unit = { bucket, retry -> if (retry) latestRetry(bucket) else latestNeed(bucket) }
-        environment?.createBinding?.invoke(need) ?: SlideshowBinding(need)
+        createBinding?.invoke(need) ?: SlideshowBinding(need)
     }
-    val appForeground by AppLifecycle.isForeground.collectAsState()
-    val foreground = !LocalSlideshowUsesAppForeground.current || appForeground
+    val foreground = if (LocalSlideshowUsesAppForeground.current) {
+        AppLifecycle.isForeground.collectAsState().value
+    } else true
     val state by binding.uiState.collectAsState()
     val wakeLock = environment?.wakeLock ?: rememberScreenWakeLock()
     LaunchedEffect(binding, preferences) {
@@ -109,18 +111,22 @@ internal fun rememberSlideshowBinding(
     LaunchedEffect(binding, foreground, environmentActive) {
         binding.environment(foreground && environmentActive)
     }
-    LaunchedEffect(state.keepAwake, foreground, environmentActive) {
-        if (state.keepAwake && foreground && environmentActive) wakeLock.acquire() else wakeLock.release()
+    val keepAwake = state.keepAwake && foreground && environmentActive
+    DisposableEffect(wakeLock, keepAwake) {
+        if (keepAwake) wakeLock.acquire()
+        onDispose { if (keepAwake) wakeLock.release() }
     }
-    DisposableEffect(binding, wakeLock) {
-        onDispose { binding.close(); wakeLock.release() }
+    DisposableEffect(binding) {
+        onDispose(binding::close)
     }
     return binding
 }
 
+internal data class SlideshowFadeFrame(val url: String, val motion: SlideshowStillFrame?)
+
 internal class SlideshowPagerTransition {
     val outgoingAlpha = Animatable(0f)
-    var outgoing by mutableStateOf<Asset?>(null)
+    var outgoing by mutableStateOf<SlideshowFadeFrame?>(null)
 }
 
 @Composable
@@ -145,7 +151,14 @@ internal fun BindSlideshowPager(
                 SlideshowTransition.SLIDE -> pager.animateScrollToPage(page)
                 SlideshowTransition.CUT -> pager.scrollToPage(page)
                 SlideshowTransition.FADE -> {
-                    transition.outgoing = latestCurrent
+                    transition.outgoing = latestCurrent?.let { leaving ->
+                        val url = if (leaving.type == AssetType.VIDEO) leaving.thumbnailUrl else leaving.originalUrl
+                        val motion = state.outgoingStill?.takeIf {
+                            state.config.motion == SlideshowMotion.PAN_AND_ZOOM &&
+                                it.request.assetId == leaving.id && it.request.mediaKey == url
+                        }
+                        SlideshowFadeFrame(url, motion)
+                    }
                     transition.outgoingAlpha.snapTo(1f)
                     pager.scrollToPage(page)
                     transition.outgoingAlpha.animateTo(0f, tween(350))

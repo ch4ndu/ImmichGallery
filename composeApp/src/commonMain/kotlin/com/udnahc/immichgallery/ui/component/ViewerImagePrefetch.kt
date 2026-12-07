@@ -6,10 +6,11 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.unit.IntSize
-import coil3.SingletonImageLoader
+import coil3.PlatformContext
 import coil3.compose.LocalPlatformContext
 import coil3.request.ImageRequest
 import coil3.size.Size
+import com.udnahc.immichgallery.LocalAppActive
 import com.udnahc.immichgallery.domain.model.Asset
 import com.udnahc.immichgallery.domain.model.AssetType
 
@@ -18,7 +19,12 @@ internal data class ViewerImagePrefetchTarget(
     val url: String,
     val width: Int,
     val height: Int
-)
+) {
+    fun imageRequest(context: PlatformContext): ImageRequest = ImageRequest.Builder(context)
+        .data(url)
+        .size(Size(width, height))
+        .build()
+}
 
 internal fun viewerImagePrefetchAssets(assets: List<Asset>, settledPage: Int, upcoming: Asset?): List<Asset> =
     (listOf(settledPage - 1, settledPage, settledPage + 1).mapNotNull(assets::getOrNull) + listOfNotNull(upcoming)).distinctBy { it.id }
@@ -91,17 +97,13 @@ internal fun ViewerImagePrefetch(
 internal fun ViewerImagePrefetchCandidates(
     assets: List<Asset>
 ) {
+    if (!LocalAppActive.current) return
+    val imageLoader = thumbnailEnvironment().loader ?: return
     val context = LocalPlatformContext.current
     val viewportSize = LocalWindowInfo.current.containerSize
-    val imageLoader = remember(context) { SingletonImageLoader.get(context) }
     val controller = remember(context, imageLoader) {
         ViewerImagePrefetchController { target ->
-            val disposable = imageLoader.enqueue(
-                ImageRequest.Builder(context)
-                    .data(target.url)
-                    .size(Size(target.width, target.height))
-                    .build()
-            )
+            val disposable = imageLoader.enqueue(target.imageRequest(context))
             ViewerImagePrefetchHandle(disposable::dispose)
         }
     }

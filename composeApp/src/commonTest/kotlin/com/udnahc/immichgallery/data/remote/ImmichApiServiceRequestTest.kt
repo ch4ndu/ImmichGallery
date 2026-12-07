@@ -7,6 +7,9 @@ import io.ktor.client.engine.mock.respond
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.headersOf
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -52,6 +55,51 @@ class ImmichApiServiceRequestTest {
         assertNull(timelineRequests[0].timeBucket)
         assertEquals("true", timelineRequests[1].withStacked)
         assertEquals("2026-01-01T00:00:00.000+05:30/reserved value", timelineRequests[1].timeBucket)
+    }
+
+    @Test
+    fun clearingAnInFlightVersionLookupForcesAFreshOriginSpecificRead() = runTest {
+        val firstVersion = CompletableDeferred<Unit>()
+        val releaseVersion = CompletableDeferred<Unit>()
+        val origins = mutableListOf<String>()
+        val engine = MockEngine { request ->
+            val body = when (request.url.encodedPath) {
+                "/api/server/version" -> {
+                    origins += request.url.host
+                    if (firstVersion.complete(Unit)) releaseVersion.await()
+                    val major = if (request.url.host == "other.example") 3 else 2
+                    """{"major":$major,"minor":0,"patch":0}"""
+                }
+                "/api/timeline/bucket" -> overlongStackTimelineBucketResponse
+                else -> error("Unexpected Timeline request")
+            }
+            respond(body, headers = jsonHeaders)
+        }
+        val config = configuration()
+        val client = HttpClientFactory.create(engine)
+        val service = ImmichApiService(client, config)
+        suspend fun reportedVersion() = assertFailsWith<TimelineApiCompatibilityException> {
+            service.getTimelineBucket("bucket")
+        }.serverVersion
+        try {
+            val inFlight = async { reportedVersion() }
+            firstVersion.await()
+            val clear = async(start = CoroutineStart.UNDISPATCHED) { service.clearSessionState() }
+            try {
+                assertFalse(clear.isCompleted)
+            } finally {
+                releaseVersion.complete(Unit)
+            }
+            assertEquals("2.0.0", inFlight.await())
+            clear.await()
+            assertEquals("2.0.0", reportedVersion())
+            assertEquals("2.0.0", reportedVersion())
+            config.replaceSession("https://other.example", "other-key")
+            assertEquals("3.0.0", reportedVersion())
+            assertEquals(listOf("immich.example", "immich.example", "other.example"), origins)
+        } finally {
+            client.close()
+        }
     }
 
     @Test

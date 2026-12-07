@@ -24,7 +24,8 @@ data class TimelineManualSyncRequest(
     val mosaicEnabled: Boolean,
     val cacheMosaicResults: Boolean,
     val geometryRequest: TimelineMosaicGeometryRequest?,
-    val hadBannerError: Boolean
+    val hadBannerError: Boolean,
+    val coordinatorInstanceId: String
 )
 
 data class TimelineManualSyncResult(

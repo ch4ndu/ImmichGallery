@@ -355,6 +355,17 @@ class TimelineScrollAnchorTest {
     }
 
     @Test
+    fun bottomEdgeOfLastEstimateRestoresInsideLastMaterializedRange() {
+        val metrics = TimelineAnchorMetrics(heightPx = { it.roundToInt() }, spacingPx = 0, viewportPx = 100)
+        val before = timelineProjection(header("header"), estimate("last", 1000f, 40, 10))
+        val after = timelineProjection(header("header"), rangeBand("first", 0, 45, 900f), rangeBand("last-range", 45, 5, 100f))
+        val reconciler = TimelineScrollAnchorReconciler()
+        reconciler.observe(before, listOf(TimelineVisibleScrollItem(1, -1000, "last")), false, metrics)
+
+        assertEquals(TimelineScrollRestore(2, 80), reconciler.observe(after, visible(0, 0), false, metrics))
+    }
+
+    @Test
     fun estimatedOrdinalIsRejectedAfterBucketContentRevisionChanges() {
         val metrics = TimelineAnchorMetrics(heightPx = { it.roundToInt() }, spacingPx = 0, viewportPx = 1000)
         val before = timelineProjection(

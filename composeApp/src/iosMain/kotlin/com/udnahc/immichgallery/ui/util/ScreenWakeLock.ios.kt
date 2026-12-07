@@ -10,11 +10,21 @@ actual fun rememberScreenWakeLock(): ScreenWakeLock {
 }
 
 private class IosScreenWakeLock : ScreenWakeLock {
+    private var held = false
+
     override fun acquire() {
-        UIApplication.sharedApplication.idleTimerDisabled = true
+        if (held) return
+        held = true
+        if (owners++ == 0) UIApplication.sharedApplication.idleTimerDisabled = true
     }
 
     override fun release() {
-        UIApplication.sharedApplication.idleTimerDisabled = false
+        if (!held) return
+        held = false
+        if (--owners == 0) UIApplication.sharedApplication.idleTimerDisabled = false
+    }
+
+    private companion object {
+        var owners = 0
     }
 }

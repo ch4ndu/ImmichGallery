@@ -1,6 +1,7 @@
 package com.udnahc.immichgallery.data.local.dao
 
 import androidx.room.Dao
+import androidx.room.MapColumn
 import androidx.room.Query
 import androidx.room.Transaction
 import androidx.room.Upsert
@@ -26,7 +27,7 @@ interface AssetDao {
     suspend fun upsertAssetsRefreshingTimelineSnapshots(assets: List<AssetEntity>) {
         if (assets.isEmpty()) return
         // Compare each chunk only against its own existing rows; never rescan the whole input per chunk.
-        val changedIds = assets.chunked(ASSET_ID_QUERY_CHUNK_SIZE)
+        val changedIds = assets.chunked(SQLITE_IN_QUERY_CHUNK_SIZE)
             .flatMap { chunk ->
                 val existing = getAssetsByIds(chunk.map { it.id }).associateBy { it.id }
                 chunk.filter { orderedAssetFingerprintChanged(existing[it.id], it) }
@@ -34,7 +35,7 @@ interface AssetDao {
             }
         upsertAssets(assets)
         if (changedIds.isEmpty()) return
-        val affectedBuckets = changedIds.chunked(ASSET_ID_QUERY_CHUNK_SIZE)
+        val affectedBuckets = changedIds.chunked(SQLITE_IN_QUERY_CHUNK_SIZE)
             .flatMap { ids -> getTimelineBucketsForAssetIds(ids) }
             .distinct()
         refreshTimelineBucketSnapshots(affectedBuckets)
@@ -79,6 +80,18 @@ interface AssetDao {
     )
     suspend fun getTimelineAssets(timeBucket: String): List<AssetEntity>
 
+    @Query(
+        """
+        SELECT r.timeBucket, a.* FROM timeline_asset_refs r
+        JOIN assets a ON a.id = r.assetId
+        WHERE r.timeBucket IN (:timeBuckets)
+        ORDER BY r.timeBucket, r.sortOrder
+        """
+    )
+    suspend fun getTimelineAssetsForBuckets(
+        timeBuckets: List<String>
+    ): Map<@MapColumn(columnName = "timeBucket") String, List<AssetEntity>>
+
     @Query("SELECT COUNT(*) FROM timeline_asset_refs WHERE timeBucket = :timeBucket")
     suspend fun getTimelineAssetCount(timeBucket: String): Int
 
@@ -100,25 +113,19 @@ interface AssetDao {
 
     // Call inside the ref-removal writer transaction, after all replacement refs are installed.
     suspend fun pruneRemovedAssetCandidates(ids: List<String>) {
-        ids.distinct().chunked(ASSET_ID_QUERY_CHUNK_SIZE).forEach { chunk ->
+        ids.distinct().chunked(SQLITE_IN_QUERY_CHUNK_SIZE).forEach { chunk ->
             deleteUnreferencedAssetCandidates(chunk)
         }
     }
 
-    /** Returns asset ids that still need an `/edits` fetch to fix their aspect. */
-    @Query("SELECT id FROM assets WHERE id IN (:ids) AND isEdited = 1 AND editsResolved = 0")
-    suspend fun getUnresolvedEditedAssetIds(ids: List<String>): List<String>
-
-    /** Full rows for the given ids — used by the enrichment pass to read
-     *  original dimensions before simulating edits. */
     @Query("SELECT * FROM assets WHERE id IN (:ids)")
     suspend fun getAssetsByIds(ids: List<String>): List<AssetEntity>
 
-    @Query("UPDATE assets SET aspectRatio = :aspectRatio, editsResolved = 1 WHERE id = :id")
-    suspend fun updateAspectRatioResolved(
-        id: String,
-        aspectRatio: Float
-    )
+    @Query("UPDATE assets SET editsResolved = 0 WHERE isEdited = 1 AND editsResolved = 1")
+    suspend fun clearLegacyEditsResolved()
+
+    @Query("UPDATE assets SET editsResolved = 1 WHERE id IN (:assetIds)")
+    suspend fun markEditsResolved(assetIds: List<String>)
 }
 
-internal const val ASSET_ID_QUERY_CHUNK_SIZE = 500
+internal const val SQLITE_IN_QUERY_CHUNK_SIZE = 500

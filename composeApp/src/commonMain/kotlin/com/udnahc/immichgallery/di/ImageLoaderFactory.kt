@@ -2,11 +2,18 @@ package com.udnahc.immichgallery.di
 
 import coil3.ImageLoader
 import coil3.PlatformContext
+import coil3.disk.DiskCache
 import com.udnahc.immichgallery.data.repository.ServerConfigRepository
 import io.ktor.client.HttpClient
 import io.ktor.client.plugins.api.createClientPlugin
 import io.ktor.client.request.header
 import io.ktor.http.Url
+import okio.FileSystem
+import okio.IOException
+import okio.Path
+import okio.buffer
+import okio.use
+import kotlin.random.Random
 
 class ManagedImageLoader internal constructor(
     val imageLoader: ImageLoader,
@@ -26,8 +33,36 @@ class ManagedImageLoader internal constructor(
 expect fun createImageLoader(
     context: PlatformContext,
     httpClient: HttpClient,
-    serverConfigRepository: ServerConfigRepository
+    serverConfigRepository: ServerConfigRepository,
+    deferDiskCacheDirectoryCreation: Boolean = false
 ): ManagedImageLoader
+
+internal fun imageDiskCacheInitializer(
+    fileSystem: FileSystem,
+    deferDiskCacheDirectoryCreation: Boolean,
+    directory: () -> Path
+): () -> DiskCache {
+    val cacheDirectory = lazy {
+        directory().also { path ->
+            fileSystem.createDirectories(path)
+            if (!fileSystem.metadata(fileSystem.canonicalize(path)).isDirectory) {
+                throw IOException("Invalid image cache directory")
+            }
+        }
+    }
+    if (!deferDiskCacheDirectoryCreation) {
+        val probe = cacheDirectory.value / ".write-probe-${Random.nextBytes(16).toHexString()}"
+        val sink = fileSystem.sink(probe, mustCreate = true)
+        try {
+            sink.buffer().use { it.writeByte(0) }
+        } finally {
+            fileSystem.delete(probe, mustExist = true)
+        }
+    }
+    return {
+        DiskCache.Builder().directory(cacheDirectory.value).maxSizePercent(0.20).build()
+    }
+}
 
 internal expect fun stableImageLoaderContext(context: PlatformContext): PlatformContext
 

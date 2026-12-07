@@ -384,16 +384,15 @@ private fun PeopleRow(
         horizontalArrangement = Arrangement.spacedBy(Dimens.largeSpacing)
     ) {
         items(people, key = { it.id }) { person ->
-            val onClick = remember(person.id) { { onPersonClick(person.id, person.name) } }
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 modifier = Modifier
                     .width(Dimens.personAvatarSize)
-                    .clickable(onClick = onClick)
+                    .clickable { onPersonClick(person.id, person.name) }
             ) {
                 AdaptiveThumbnail(
                     source = ThumbnailSource(person.thumbnailUrl),
-                    contentDescription = person.name,
+                    contentDescription = null,
                     contentScale = ContentScale.Crop,
                     modifier = Modifier
                         .size(Dimens.sectionHeaderHeight)

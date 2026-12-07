@@ -1,29 +1,428 @@
 package com.udnahc.immichgallery.ui.screen.timeline
 
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.ViewModelStore
+import androidx.lifecycle.viewModelScope
+import androidx.lifecycle.viewmodel.initializer
+import androidx.lifecycle.viewmodel.viewModelFactory
+import com.russhwolf.settings.Settings
+import com.udnahc.immichgallery.data.local.AppDatabaseConstructor
+import com.udnahc.immichgallery.data.local.dao.AssetDao
+import com.udnahc.immichgallery.data.local.dao.SyncMetadataDao
+import com.udnahc.immichgallery.data.local.dao.TimelineDao
+import com.udnahc.immichgallery.data.local.entity.SyncMetadataEntity
+import com.udnahc.immichgallery.data.local.entity.TimelineBucketEntity
+import com.udnahc.immichgallery.data.remote.TimelineApiCompatibilityException
+import com.udnahc.immichgallery.data.remote.TimelineCompatibilityCategory
+import com.udnahc.immichgallery.data.repository.ServerConfigRepository
+import com.udnahc.immichgallery.data.repository.SessionOperationRejectedException
+import com.udnahc.immichgallery.data.repository.SessionOperationStamp
+import com.udnahc.immichgallery.data.repository.SessionStateRepository
+import com.udnahc.immichgallery.data.repository.TimelineRepository
+import com.udnahc.immichgallery.di.sharedModule
+import com.udnahc.immichgallery.domain.action.auth.SessionOperationRunner
+import com.udnahc.immichgallery.domain.action.timeline.TimelineManualSyncRequest
+import com.udnahc.immichgallery.domain.model.Asset
+import com.udnahc.immichgallery.domain.model.AssetType
 import com.udnahc.immichgallery.domain.model.GRID_SPACING_DP
 import com.udnahc.immichgallery.domain.model.GeometryAlignedRange
 import com.udnahc.immichgallery.domain.model.GeometryAlignedSection
 import com.udnahc.immichgallery.domain.model.HeaderItem
 import com.udnahc.immichgallery.domain.model.MosaicBandItem
+import com.udnahc.immichgallery.domain.model.MosaicLayoutSpec
+import com.udnahc.immichgallery.domain.model.MosaicRenderEngine
 import com.udnahc.immichgallery.domain.model.MosaicSectionGeometryRange
+import com.udnahc.immichgallery.domain.model.MosaicSectionState
 import com.udnahc.immichgallery.domain.model.MosaicTemplateFamily
 import com.udnahc.immichgallery.domain.model.PlaceholderItem
 import com.udnahc.immichgallery.domain.model.RowItem
 import com.udnahc.immichgallery.domain.model.RowItemKind
 import com.udnahc.immichgallery.domain.model.TimelineBucketGeometrySummary
+import com.udnahc.immichgallery.domain.model.TimelineBucketSyncResult
 import com.udnahc.immichgallery.domain.model.TimelineGroupSize
 import com.udnahc.immichgallery.domain.model.TimelineMosaicBucketSkeleton
 import com.udnahc.immichgallery.domain.model.TimelineMosaicGeometryRequest
 import com.udnahc.immichgallery.domain.model.TimelineMosaicGeometrySummary
+import com.udnahc.immichgallery.domain.model.ViewConfig
+import com.udnahc.immichgallery.domain.model.buildMosaicAssignments
+import com.udnahc.immichgallery.test.TestSettings
+import com.udnahc.immichgallery.ui.model.ConnectionUiMessage
+import com.udnahc.immichgallery.ui.util.PlatformSyncActivityNotifier
+import com.udnahc.immichgallery.ui.util.TimelineManualSyncStarter
+import io.ktor.client.HttpClient
+import io.ktor.client.engine.mock.MockEngine
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.job
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.test.setMain
+import org.koin.dsl.koinApplication
+import org.koin.dsl.module
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 class TimelineSkeletonStateTest {
+    @Test
+    fun assignmentOnlyReadyChangeReplacesMemoizedFallbackRows() {
+        val key = MosaicCacheKey("b", "s", 4, 0, "four")
+        val assets = List(4) { index -> Asset("p$index", AssetType.IMAGE, "p.jpg", "", "", "") }
+        val layout = MosaicLayoutSpec(4, 400f, 100f)
+        val engine = MosaicRenderEngine()
+        val cache = mutableMapOf<MosaicCacheKey, TimelineMosaicReadyMemo>()
+        fun items(state: MosaicSectionState.Ready) = cache.readyItems(key, state, assets) {
+            engine.projectReadySection(assets, state.assignments, 0, "s", layout, 0f, 500f)
+        }
+
+        val fallback = MosaicSectionState.Ready(emptyList())
+        assertTrue(items(fallback).first() is RowItem)
+        val packed = MosaicSectionState.Ready(buildMosaicAssignments(assets, layout, 0f))
+        assertSame(fallback.displayRecords, packed.displayRecords)
+        val projected = items(packed)
+        assertTrue(projected.single() is MosaicBandItem)
+        assertSame(projected, items(packed))
+    }
+
+    @Test
+    fun revisionChangePrunesEveryObsoleteSectionOnlyInItsBucket() {
+        val key = MosaicCacheKey("a", "month", 4, 0, "four")
+        val otherSection = key.copy(sectionKey = "day")
+        val otherBucket = key.copy(timeBucket = "b")
+        val current = key.copy(assetRevision = 1)
+        val state = MosaicSectionState.Ready(emptyList())
+        val cache = mutableMapOf<MosaicCacheKey, TimelineMosaicReadyMemo>()
+        for (entry in listOf(key, otherSection, otherBucket, current)) {
+            cache.readyItems(entry, state, emptyList()) { emptyList() }
+        }
+
+        cache.pruneObsoleteRevisions(mapOf("a" to 1))
+        assertEquals(setOf(current, otherBucket), cache.keys)
+    }
+
+    @Test
+    fun retryAfterColdFailureBlocksUntilCompletionMarkerButWarmSkeletonRetryDoesNotWriteIt() = runTest {
+        var markerWrites = 0
+        val cold = TimelineColdSyncRecovery { markerWrites++ }
+        cold.runAttempt { token ->
+            cold.begin(token)
+            assertFalse(cold.complete(token, publish = { error("failed to publish initial cache") }, afterMarker = {}))
+        }
+        assertEquals(ConnectionUiMessage.NoConnectionToServer, cold.failure.value)
+        assertFalse(cold.isBuilding.value)
+        assertEquals(0, markerWrites)
+
+        val prepared = CompletableDeferred<Unit>()
+        val finished = CompletableDeferred<Unit>()
+        cold.retry(
+            syncJobActive = false,
+            startColdSync = {
+                launch(start = CoroutineStart.UNDISPATCHED) {
+                    cold.runAttempt { token ->
+                        assertTrue(cold.complete(token, publish = { prepared.await() }, afterMarker = {}))
+                    }
+                    finished.complete(Unit)
+                }
+            },
+            startManualSync = { error("A failed cold sync needs the blocking path") }
+        )
+        assertTrue(cold.isBuilding.value)
+        assertEquals(0, markerWrites)
+        prepared.complete(Unit)
+        finished.await()
+        assertEquals(1, markerWrites)
+        assertFalse(cold.isBuilding.value)
+        assertNull(cold.failure.value)
+
+        val harness = coordinatorHarness()
+        harness.skeletonState.value = harness.skeletonState.value.startingLoad(identity)
+        assertTrue(harness.coordinator.failFullLoad(identity))
+        cold.retry(
+            syncJobActive = false,
+            startColdSync = { error("A warm skeleton error cannot restart cold sync") },
+            startManualSync = {
+                assertNotNull(harness.coordinator.beginFullLoad(
+                    identity, setOf("b"), true, emptyMap(), TimelineRuntimeGenerationSnapshot(0L, emptyMap())
+                ))
+            }
+        )
+        assertEquals(TimelineSkeletonLoadStatus.Loading, harness.skeletonState.value.status)
+        assertFalse(cold.isBuilding.value)
+        assertEquals(1, markerWrites)
+    }
+
+    @Test
+    fun cancellingOlderColdBuildKeepsTheNewerBuildBlockingUntilItWritesTheMarker() = runTest {
+        var markerWrites = 0
+        val cold = TimelineColdSyncRecovery { markerWrites++ }
+        val older = launch(start = CoroutineStart.UNDISPATCHED) {
+            cold.runAttempt { token ->
+                cold.begin(token)
+                awaitCancellation()
+            }
+        }
+        val releaseNewer = CompletableDeferred<Unit>()
+        val newer = launch(start = CoroutineStart.UNDISPATCHED) {
+            cold.runAttempt { token ->
+                cold.begin(token)
+                assertTrue(cold.complete(token, publish = { releaseNewer.await() }, afterMarker = {}))
+            }
+        }
+
+        older.cancelAndJoin()
+
+        assertTrue(newer.isActive)
+        assertTrue(cold.isBuilding.value)
+        assertNull(cold.failure.value)
+        assertEquals(0, markerWrites)
+        releaseNewer.complete(Unit)
+        newer.join()
+        assertFalse(cold.isBuilding.value)
+        assertNull(cold.failure.value)
+        assertEquals(1, markerWrites)
+    }
+
+    @Test
+    fun rejectedColdRetryRestoresThePreviousErrorAndToolbarRefreshCompletesAfterReadmission() = runTest {
+        val rejected = CompletableDeferred<Unit>()
+        val deliverRejection = CompletableDeferred<Unit>()
+        withColdSyncViewModel(wrapSessionRunner = { runner ->
+            object : SessionOperationRunner by runner {
+                override suspend fun <T> runStampedForOwner(
+                    ownerEpoch: Long,
+                    block: suspend (stamp: SessionOperationStamp) -> T
+                ): T = try {
+                    runner.runStampedForOwner(ownerEpoch, block)
+                } catch (error: SessionOperationRejectedException) {
+                    rejected.complete(Unit)
+                    deliverRejection.await()
+                    throw error
+                }
+            }
+        }) { viewModel, metadataResults, marker, manualStart, session ->
+            val incompatible = TimelineApiCompatibilityException(
+                serverVersion = "1.142.0",
+                endpoint = "/api/timeline/bucket",
+                category = TimelineCompatibilityCategory.SHAPE
+            )
+            metadataResults.send(Result.failure(incompatible))
+            val previousError = viewModel.buildError.first { it != null }
+            assertEquals(ConnectionUiMessage.IncompatibleTimelineApi, previousError)
+            viewModel.isBuilding.first { !it }
+            assertNull(marker.value)
+
+            val originalOwner = session.awaitAdmittedStamp().ownerEpoch
+            assertFailsWith<IllegalStateException> {
+                session.mutate {
+                    viewModel.retryBuild()
+                    rejected.await()
+                    assertTrue(viewModel.isBuilding.value)
+                    viewModel.buildError.first { it == null }
+                    deliverRejection.complete(Unit)
+                    viewModel.isBuilding.first { !it }
+                    assertEquals(previousError, viewModel.buildError.first { it != null })
+                    assertNull(marker.value)
+                    assertFalse(manualStart.isCompleted)
+                    error("logout failed")
+                }
+            }
+            assertEquals(originalOwner, session.awaitAdmittedStamp().ownerEpoch)
+            viewModel.refreshAll()
+
+            assertTrue(viewModel.isBuilding.value)
+            viewModel.buildError.first { it == null }
+            assertNull(marker.value)
+            metadataResults.send(Result.success(TimelineBucketSyncResult(emptyList())))
+            viewModel.isBuilding.first { !it }
+            assertEquals(TimelineRepository.SYNC_SCOPE_TIMELINE_COLD_COMPLETE, marker.value?.scope)
+            assertFalse(manualStart.isCompleted)
+            viewModel.refreshAll()
+            manualStart.await()
+        }
+    }
+
+    @Test
+    fun retainedOwnerCanRestartACancelledMarkerReadAndRetryAnInterruptedColdBuild() = runTest {
+        val markerReads = Channel<Job>()
+        val releaseMarkerRead = CompletableDeferred<Unit>()
+        withColdSyncViewModel(beforeColdMarkerRead = {
+            markerReads.send(currentCoroutineContext().job)
+            releaseMarkerRead.await()
+        }) { viewModel, metadataResults, marker, manualStart, session ->
+            val originalRead = markerReads.receive()
+            val initialStamp = session.awaitAdmittedStamp()
+            assertFalse(viewModel.isBuilding.value)
+            assertNull(viewModel.buildError.value)
+
+            viewModel.refreshAll()
+
+            assertTrue(originalRead.isActive)
+            assertFalse(manualStart.isCompleted)
+
+            assertFailsWith<IllegalStateException> { session.mutate { error("logout failed") } }
+            assertTrue(originalRead.isCancelled)
+            val readmitted = session.awaitAdmittedStamp()
+            assertEquals(initialStamp.ownerEpoch, readmitted.ownerEpoch)
+            assertTrue(readmitted.generation > initialStamp.generation)
+            assertNull(marker.value)
+
+            releaseMarkerRead.complete(Unit)
+            viewModel.refreshAll()
+            markerReads.receive()
+            viewModel.isBuilding.first { it }
+            assertNull(marker.value)
+
+            assertFailsWith<IllegalStateException> {
+                session.mutate {
+                    assertFalse(viewModel.isBuilding.value)
+                    assertEquals(ConnectionUiMessage.NoConnectionToServer, viewModel.buildError.first { it != null })
+                    assertNull(marker.value)
+                    assertFalse(manualStart.isCompleted)
+                    error("logout failed during the cold build")
+                }
+            }
+            assertEquals(initialStamp.ownerEpoch, session.awaitAdmittedStamp().ownerEpoch)
+            viewModel.retryBuild()
+            markerReads.receive()
+            viewModel.isBuilding.first { it }
+            viewModel.buildError.first { it == null }
+            metadataResults.send(Result.success(TimelineBucketSyncResult(emptyList())))
+            viewModel.isBuilding.first { !it }
+            assertEquals(TimelineRepository.SYNC_SCOPE_TIMELINE_COLD_COMPLETE, marker.value?.scope)
+            assertNull(viewModel.buildError.value)
+            assertFalse(manualStart.isCompleted)
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private suspend fun TestScope.withColdSyncViewModel(
+        beforeColdMarkerRead: suspend () -> Unit = {},
+        wrapSessionRunner: (SessionOperationRunner) -> SessionOperationRunner = { it },
+        verify: suspend (
+            viewModel: TimelineViewModel,
+            metadataResults: Channel<Result<TimelineBucketSyncResult>>,
+            marker: StateFlow<SyncMetadataEntity?>,
+            manualStart: Deferred<Unit>,
+            session: SessionStateRepository
+        ) -> Unit
+    ) {
+        val metadataResults = Channel<Result<TimelineBucketSyncResult>>()
+        val marker = MutableStateFlow<SyncMetadataEntity?>(null)
+        val manualStart = CompletableDeferred<Unit>()
+        val database = AppDatabaseConstructor.initialize()
+        val client = HttpClient(MockEngine) { engine { addHandler { error("Unexpected HTTP request") } } }
+        val graph = koinApplication {
+            modules(sharedModule, module {
+                single { database }
+                single { client }
+                single<Settings> { TestSettings() }
+                single<TimelineDao> {
+                    object : TimelineDao by database.timelineDao() {
+                        override fun observeBuckets() = emptyFlow<List<TimelineBucketEntity>>()
+                        override suspend fun getBucketCount() = 0
+                    }
+                }
+                single<AssetDao> {
+                    object : AssetDao by database.assetDao() {
+                        override suspend fun getLoadedTimelineBuckets() = emptyList<String>()
+                    }
+                }
+                single<SyncMetadataDao> {
+                    object : SyncMetadataDao by database.syncMetadataDao() {
+                        override suspend fun getLastSyncedAt(scope: String): Long? {
+                            if (scope == TimelineRepository.SYNC_SCOPE_TIMELINE_COLD_COMPLETE) beforeColdMarkerRead()
+                            return marker.value?.takeIf { it.scope == scope }?.lastSyncedAt
+                        }
+
+                        override suspend fun upsert(metadata: SyncMetadataEntity) {
+                            marker.value = metadata
+                        }
+                    }
+                }
+                single<PlatformSyncActivityNotifier> {
+                    object : PlatformSyncActivityNotifier {
+                        override fun onActiveSyncCountChanged(activeCount: Int) = Unit
+                    }
+                }
+                single<TimelineManualSyncStarter> {
+                    object : TimelineManualSyncStarter {
+                        override fun start(request: TimelineManualSyncRequest): Boolean {
+                            manualStart.complete(Unit)
+                            return true
+                        }
+                    }
+                }
+            })
+        }
+        val store = ViewModelStore()
+        var ownerJob: Job? = null
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        try {
+            graph.koin.get<ServerConfigRepository>().setViewConfig(ViewConfig(mosaicEnabled = false))
+            val factory = viewModelFactory {
+                initializer<TimelineViewModel> {
+                    with(graph.koin) {
+                        TimelineViewModel(
+                            getTimelineBucketsUseCase = get(),
+                            getBucketAssetsUseCase = get(),
+                            loadBucketAssetsAction = get(),
+                            syncAllTimelineAssetsAction = get(),
+                            prepareTimelineMosaicCacheAction = get(),
+                            repairTimelineMosaicCacheAction = get(),
+                            getTimelineMosaicCacheStatusUseCase = get(),
+                            getTimelineMosaicSkeletonUseCase = get(),
+                            clearTimelineMosaicCacheAction = get(),
+                            overlayCoordinator = get(),
+                            getTimelineGroupSizeUseCase = get(),
+                            getTargetRowHeightUseCase = get(),
+                            getViewConfigUseCase = get(),
+                            setTimelineGroupSizeAction = get(),
+                            setTargetRowHeightAction = get(),
+                            setViewConfigAction = get(),
+                            timelineMosaicDispatcherProvider = get(),
+                            timelineManualSyncCoordinator = get(),
+                            timelineManualSyncStarter = get(),
+                            mosaicConfigPreparationCoordinator = get(),
+                            syncActivityTracker = get(),
+                            sessionOperationRunner = wrapSessionRunner(get()),
+                            syncBucketMetadata = metadataResults::receive
+                        )
+                    }
+                }
+            }
+            val viewModel = ViewModelProvider.create(store, factory)[TimelineViewModel::class]
+            ownerJob = viewModel.viewModelScope.coroutineContext.job
+            viewModel.setTimelineLayoutMetrics(400f, 600f, 4)
+            verify(viewModel, metadataResults, marker, manualStart, graph.koin.get<SessionStateRepository>())
+        } finally {
+            store.clear()
+            ownerJob?.join()
+            graph.close()
+            client.close()
+            Dispatchers.resetMain()
+        }
+    }
+
     @Test
     fun gateStaysClosedUntilSkeletonForCurrentIdentityLoads() {
         val loading = TimelineSkeletonState().startingLoad(identity)

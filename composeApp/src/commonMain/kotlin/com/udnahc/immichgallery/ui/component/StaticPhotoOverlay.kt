@@ -15,7 +15,6 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -24,9 +23,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Composable
@@ -45,13 +45,16 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.layer.drawLayer
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.lerp
 import com.udnahc.immichgallery.domain.model.Asset
@@ -78,6 +81,23 @@ import kotlin.math.abs
 
 private const val PAGE_INDICATOR_BACKGROUND_ALPHA = 0.45f
 private const val INACTIVE_PAGE_DOT_ALPHA = 0.55f
+
+internal fun canStartInPlaceSlideshow(pageCount: Int): Boolean = pageCount > 1
+
+internal fun ViewerChromeState.confirmSlideshowLaunch(
+    config: SlideshowConfig,
+    pageCount: Int,
+    pendingWindow: Pair<SlideshowWindowSource, String>?,
+    launchWindow: SlideshowWindowLaunch?,
+    startInPlace: (SlideshowConfig) -> Unit
+) {
+    if (pendingWindow != null) {
+        launchWindow?.invoke(pendingWindow.first, pendingWindow.second, config)
+    } else if (canStartInPlaceSlideshow(pageCount)) {
+        startInPlace(config)
+        hide()
+    }
+}
 
 internal fun allPageDotsFit(
     totalPages: Int,
@@ -290,9 +310,9 @@ fun StaticPhotoOverlay(
                 showSlideshowDialog = false
                 val pending = pendingWindowLaunch
                 pendingWindowLaunch = null
-                if (pending != null) launchInWindow?.invoke(pending.first, pending.second, config)
-                else slideshow.start(config, pagerState.settledPage, preferences)
-                chrome.hide()
+                chrome.confirmSlideshowLaunch(config, assets.size, pending, launchInWindow) {
+                    slideshow.start(it, pagerState.settledPage, preferences)
+                }
             },
             onDismiss = { showSlideshowDialog = false; pendingWindowLaunch = null }
         )
@@ -319,9 +339,6 @@ fun StaticPhotoOverlay(
     LaunchedEffect(pagerState.settledPage) { isCurrentPageZoomed = false }
 
     val gestureEnabled = !showDetailSheet && !isSlideshow && !autoStartPending && !singletonThumbnail && !isCoveredByStack
-    LaunchedEffect(gestureEnabled) {
-        if (!gestureEnabled && dragState.isActive) dragState.cancel()
-    }
 
     val isNormalVideo = !isSlideshow && !autoStartPending && !singletonThumbnail && currentAsset?.type == AssetType.VIDEO
     // Fullscreen changes are interactions: normal video reveals chrome with a fresh interval.
@@ -336,13 +353,12 @@ fun StaticPhotoOverlay(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color.Black.copy(alpha = dragState.scrimAlpha))
+            .drawBehind { drawRect(Color.Black.copy(alpha = dragState.scrimAlpha)) }
             .dragToDismiss(
                 state = dragState,
                 enabled = gestureEnabled,
                 isZoomed = { isCurrentPageZoomed },
                 dismissThresholdPx = dismissThresholdPx,
-                flickVelocityPx = flickVelocityPx,
                 onDismiss = {
                     slideshow.send { it.stop() }
                     dismissBase(assets.getOrNull(pagerState.settledPage)?.id)
@@ -369,7 +385,7 @@ fun StaticPhotoOverlay(
                 },
                 onToggleSlideshow = {
                     if (isSlideshow) slideshow.send { it.togglePause() }
-                    else showSlideshowDialog = true
+                    else if (canStartInPlaceSlideshow(assets.size)) showSlideshowDialog = true
                 },
                 onInfo = { showDetailSheet = true },
                 onToggleFullscreen = if (fullscreen.isSupported) toggleFullscreen else null,
@@ -452,7 +468,7 @@ fun StaticPhotoOverlay(
             onInfo = { showDetailSheet = true },
             onToggleFullscreen = if (fullscreen.isSupported) toggleFullscreen else null,
             isFullscreen = fullscreen.isFullscreen,
-            onSlideshow = if (assets.size > 1) {
+            onSlideshow = if (canStartInPlaceSlideshow(assets.size)) {
                 { showSlideshowDialog = true }
             } else null,
             onSlideshowInNewWindow = if (launchInWindow != null && slideshowWindowSource != null && currentAsset != null) {
@@ -488,8 +504,9 @@ fun StaticPhotoOverlay(
                     .onSizeChanged { bottomChromeHeightPx = it.height }
             ) {
                 if (showPageIndicator && assets.size > 1) PhotoPageIndicator(
-                    currentPage = pagerState.currentPage,
-                    currentPageOffsetFraction = pagerState.currentPageOffsetFraction,
+                    pagePosition = {
+                        pageIndicatorPosition(pagerState.currentPage, assets.size, pagerState.currentPageOffsetFraction)
+                    },
                     settledPage = pagerState.settledPage, totalPages = assets.size,
                     modifier = Modifier.padding(vertical = Dimens.smallSpacing))
                 // Holds cover the strip, its controls and the handle; the indicator stays outside.
@@ -557,19 +574,13 @@ fun StaticPhotoOverlay(
 
 @Composable
 private fun PhotoPageIndicator(
-    currentPage: Int,
-    currentPageOffsetFraction: Float,
+    pagePosition: () -> Float,
     settledPage: Int,
     totalPages: Int,
     modifier: Modifier = Modifier
 ) {
     val density = LocalDensity.current
     val clampedSettledPage = settledPage.coerceIn(0, (totalPages - 1).coerceAtLeast(0))
-    val pagePosition = pageIndicatorPosition(
-        currentPage = currentPage,
-        totalPages = totalPages,
-        currentPageOffsetFraction = currentPageOffsetFraction
-    )
     val positionDescription = stringResource(
         Res.string.asset_position,
         clampedSettledPage + 1,
@@ -596,32 +607,17 @@ private fun PhotoPageIndicator(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 repeat(totalPages) { page ->
-                    val activeness = pageDotActiveness(page, totalPages, pagePosition)
-                    val dotSize = lerp(
-                        Dimens.pageIndicatorDotSize,
-                        Dimens.pageIndicatorActiveDotSize,
-                        activeness
-                    )
-                    Box(
-                        modifier = Modifier.size(Dimens.pageIndicatorActiveDotSize),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(dotSize)
-                                .background(
-                                    color = Color.White.copy(
-                                        alpha = INACTIVE_PAGE_DOT_ALPHA +
-                                            (1f - INACTIVE_PAGE_DOT_ALPHA) * activeness
-                                    ),
-                                    shape = CircleShape
-                                )
+                    Canvas(Modifier.size(Dimens.pageIndicatorActiveDotSize)) {
+                        val activeness = pageDotActiveness(page, totalPages, pagePosition())
+                        val diameter = lerp(Dimens.pageIndicatorDotSize, Dimens.pageIndicatorActiveDotSize, activeness)
+                        drawCircle(
+                            color = Color.White.copy(alpha = INACTIVE_PAGE_DOT_ALPHA + (1f - INACTIVE_PAGE_DOT_ALPHA) * activeness),
+                            radius = diameter.toPx() / 2f
                         )
                     }
                 }
             }
         } else {
-            val progress = pageIndicatorProgress(totalPages, pagePosition)
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -635,31 +631,30 @@ private fun PhotoPageIndicator(
                         vertical = Dimens.smallSpacing
                     )
             ) {
-                Box(
+                Canvas(
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(Dimens.pageIndicatorProgressHeight)
                         .clip(RoundedCornerShape(50))
                         .background(Color.White.copy(alpha = INACTIVE_PAGE_DOT_ALPHA))
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxHeight()
-                            .fillMaxWidth(progress)
-                            .background(Color.White)
-                    )
-                    Canvas(modifier = Modifier.fillMaxSize()) {
-                        val dividerWidth = Dimens.pageIndicatorSegmentDividerWidth.toPx()
-                        repeat(totalPages - 1) { index ->
-                            val x = size.width * (index + 1) / totalPages
-                            drawLine(
-                                color = Color.Black,
-                                start = Offset(x, 0f),
-                                end = Offset(x, size.height),
-                                strokeWidth = dividerWidth
-                            )
+                        .drawWithCache {
+                            val dividers = obtainGraphicsLayer()
+                            dividers.record {
+                                val dividerWidth = Dimens.pageIndicatorSegmentDividerWidth.toPx()
+                                repeat(totalPages - 1) { index ->
+                                    val x = size.width * (index + 1) / totalPages
+                                    drawLine(Color.Black, Offset(x, 0f), Offset(x, size.height), strokeWidth = dividerWidth)
+                                }
+                            }
+                            onDrawWithContent {
+                                drawContent()
+                                drawLayer(dividers)
+                            }
                         }
-                    }
+                ) {
+                    val width = size.width * pageIndicatorProgress(totalPages, pagePosition())
+                    val start = if (layoutDirection == LayoutDirection.Rtl) size.width - width else 0f
+                    drawRect(Color.White, topLeft = Offset(start, 0f), size = Size(width, size.height))
                 }
             }
         }

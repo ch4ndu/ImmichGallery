@@ -6,8 +6,12 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.systemBarsPadding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -42,12 +46,16 @@ import org.koin.compose.viewmodel.koinViewModel
 fun LoginScreen(
     onLoginSuccess: () -> Unit,
     showLocalNetworkPermissionMessage: Boolean = false,
-    viewModel: LoginViewModel = koinViewModel()
+    viewModel: LoginViewModel = koinViewModel(),
+    onPermissionMessageShown: () -> Unit = {}
 ) {
     val state by viewModel.state.collectAsState()
 
     LaunchedEffect(showLocalNetworkPermissionMessage) {
-        if (showLocalNetworkPermissionMessage) viewModel.showLocalNetworkPermissionMessage()
+        if (showLocalNetworkPermissionMessage) {
+            viewModel.showLocalNetworkPermissionMessage()
+            onPermissionMessageShown()
+        }
     }
 
     LaunchedEffect(state.isLoggedIn) {
@@ -74,6 +82,9 @@ fun LoginContent(
     Column(
         modifier = Modifier
             .fillMaxSize()
+            .systemBarsPadding()
+            .imePadding()
+            .verticalScroll(rememberScrollState())
             .padding(Dimens.screenPadding),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center

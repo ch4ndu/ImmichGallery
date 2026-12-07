@@ -2,6 +2,9 @@ package com.udnahc.immichgallery.domain.model
 
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class MosaicDisplayCacheTest {
@@ -17,6 +20,10 @@ class MosaicDisplayCacheTest {
     fun cacheDimensionKeysMatchExpectedPrecision() {
         assertEquals(401, mosaicDisplayCacheWidthKey(400.6f))
         assertEquals(12346, mosaicDisplayCacheDimensionKey(123.456f))
+        for (invalid in listOf(Float.NaN, Float.POSITIVE_INFINITY)) {
+            assertEquals(0, mosaicDisplayCacheWidthKey(invalid))
+            assertEquals(0, mosaicDisplayCacheDimensionKey(invalid))
+        }
     }
 
     @Test
@@ -105,6 +112,34 @@ class MosaicDisplayCacheTest {
         )
 
         assertTrue(records.displayRecordsCoverOrderedAssets(assets))
+    }
+
+    @Test
+    fun nonFiniteGeometryIsRejectedWhenWritingAndReadingDisplayRecords() {
+        val assets = sampleAssets(1)
+        val band = mosaicBand(assets, sourceStartIndex = 0, sourceCount = 1)
+        val tile = band.tiles.single()
+        val row = RowItem("row", 0, "section", listOf(tile.photo), 100f, kind = RowItemKind.MOSAIC_FALLBACK)
+        val realRecord = assertNotNull(band.toDisplayItemRecordOrNull())
+        val fallback = assertNotNull(row.toFallbackDisplayItemRecordOrNull())
+        for (invalid in listOf(Float.NaN, Float.POSITIVE_INFINITY)) {
+            assertNull(band.copy(bandHeight = invalid).toDisplayItemRecordOrNull())
+            assertNull(row.copy(rowHeight = invalid).toFallbackDisplayItemRecordOrNull())
+            for (record in listOf(realRecord, fallback)) {
+                assertFalse(listOf(record.copy(height = invalid)).displayRecordsCoverOrderedAssets(assets))
+            }
+            val invalidTiles = listOf(
+                tile.copy(width = invalid), tile.copy(height = invalid),
+                tile.copy(x = invalid), tile.copy(y = invalid)
+            )
+            for (invalidTile in invalidTiles) {
+                val invalidBand = band.copy(tiles = listOf(invalidTile))
+                assertNull(invalidBand.toDisplayItemRecordOrNull())
+                val storedRecord = realRecord.copy(tiles = invalidBand.toDisplayRecord().tiles)
+                assertFalse(listOf(storedRecord).displayRecordsCoverOrderedAssets(assets))
+                assertTrue(listOf(storedRecord).toPhotoGridDisplayItems(assets, 0, "section").isEmpty())
+            }
+        }
     }
 
     @Test

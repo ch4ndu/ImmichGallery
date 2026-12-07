@@ -1,9 +1,22 @@
 package com.udnahc.immichgallery.ui.component
 
+import com.udnahc.immichgallery.domain.model.SlideshowMediaRequest
+import com.udnahc.immichgallery.domain.model.SlideshowSlot
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertTrue
 
 class KenBurnsImageTest {
+    @Test
+    fun independentlyResolvedPresetsReproduceTheLeavingVisitAtFrozenProgress() {
+        val request = SlideshowMediaRequest(7, SlideshowSlot.Asset("still"), "still", "original")
+        val livePreset = kenBurnsPreset(request)
+        val fadePreset = kenBurnsPreset(request.copy())
+        val live = interpolateKenBurnsTransform(livePreset, 200f, 140f, 0.4f)
+        assertTrue(live.scale > 1f)
+        assertTransformEquals(live, interpolateKenBurnsTransform(fadePreset, 200f, 140f, 0.4f))
+    }
+
     @Test
     fun interpolateKenBurnsTransformUsesClampedProgress() {
         val preset = KenBurnsPreset(

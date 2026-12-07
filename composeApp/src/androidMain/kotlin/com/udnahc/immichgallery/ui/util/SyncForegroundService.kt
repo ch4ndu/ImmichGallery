@@ -1,5 +1,6 @@
 package com.udnahc.immichgallery.ui.util
 
+import android.app.ForegroundServiceStartNotAllowedException
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -31,66 +32,56 @@ import kotlinx.coroutines.launch
 import org.koin.mp.KoinPlatform
 import org.lighthousegames.logging.logging
 
+private const val EXTRA_COORDINATOR_INSTANCE_ID = "coordinator_instance_id"
+
 class SyncForegroundService : Service() {
     private val log = logging("SyncForegroundService")
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val mainHandler = Handler(Looper.getMainLooper())
     private val ownership = SyncForegroundServiceOwnership()
     private val manualJobsByStartId = mutableMapOf<Int, Job>()
+    private val manualSyncCoordinator by lazy { KoinPlatform.getKoin().get<TimelineManualSyncCoordinator>() }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val request = intent?.takeIf { it.action == ACTION_MANUAL_TIMELINE_SYNC }?.toManualSyncRequest()
         if (!ownership.onServiceStart(startId)) {
             // A start queued behind a terminal timeout belongs to this expired
             // instance and must not recreate its cancelled foreground work.
             serviceStarted = false
+            request?.let { manualSyncCoordinator.reportStartFailureIfUnclaimed(it, CancellationException("Service stopped")) }
             stopSelf()
             return START_NOT_STICKY
         }
         when (intent?.action) {
-            ACTION_MANUAL_TIMELINE_SYNC -> {
-                // Satisfy the foreground-service startup deadline while the
-                // coordinator registers the manual sync with the shared tracker.
-                startForegroundNow(activeCount = maxOf(currentTrackedCount(), 1))
-                val request = intent.toManualSyncRequest() ?: run {
-                    reconcileForegroundState()
-                    return START_NOT_STICKY
+            ACTION_MANUAL_TIMELINE_SYNC, ACTION_UPDATE -> {
+                // These commands may arrive through startForegroundService.
+                startForegroundNow(maxOf(currentTrackedCount(), 1), request) {
+                    if (request != null) startManualJob(startId, request) else reconcileForegroundState()
                 }
-                val job = serviceScope.launch(start = CoroutineStart.LAZY) {
-                    try {
-                        KoinPlatform.getKoin()
-                            .get<TimelineManualSyncCoordinator>()
-                            .run(request)
-                    } catch (error: CancellationException) {
-                        throw error
-                    } catch (_: Exception) {
-                        log.e { "Manual Timeline sync failed in foreground service" }
-                    }
-                }
-                manualJobsByStartId[startId] = job
-                ownership.onManualJobStarted(startId)
-                job.invokeOnCompletion {
-                    mainHandler.post {
-                        onManualJobFinished(startId, job)
-                    }
-                }
-                job.start()
-                return START_NOT_STICKY
             }
 
-            ACTION_UPDATE -> {
-                // UPDATE may have arrived through startForegroundService, so
-                // enter foreground before consulting the authoritative tracker.
-                startForegroundNow(activeCount = maxOf(currentTrackedCount(), 1))
-                reconcileForegroundState()
-                return START_NOT_STICKY
-            }
+            else -> reconcileForegroundState()
+        }
+        return START_NOT_STICKY
+    }
 
-            else -> {
-                reconcileForegroundState()
-                return START_NOT_STICKY
+    private fun startManualJob(startId: Int, request: TimelineManualSyncRequest) {
+        val coordinator = manualSyncCoordinator
+        val job = serviceScope.launch(start = CoroutineStart.LAZY) {
+            try {
+                coordinator.run(request)
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                log.e { "Manual Timeline sync failed in foreground service" }
             }
+        }
+        manualJobsByStartId[startId] = job
+        ownership.onManualJobStarted(startId)
+        job.startManualSync(request, coordinator) {
+            mainHandler.post { onManualJobFinished(startId, job) }
         }
     }
 
@@ -107,19 +98,27 @@ class SyncForegroundService : Service() {
         super.onDestroy()
     }
 
-    private fun startForegroundNow(activeCount: Int) {
-        createNotificationChannel()
-        val notification = buildNotification(activeCount)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-            )
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
-        }
-        serviceStarted = true
+    private fun startForegroundNow(
+        activeCount: Int,
+        request: TimelineManualSyncRequest? = null,
+        onPromoted: () -> Unit = {}
+    ) {
+        withForegroundPromotion(
+            sdkInt = Build.VERSION.SDK_INT,
+            request = request,
+            coordinator = { manualSyncCoordinator },
+            promote = {
+                createNotificationChannel()
+                val notification = buildNotification(activeCount)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+                } else {
+                    startForeground(NOTIFICATION_ID, notification)
+                }
+            },
+            stop = ::stopSelf,
+            onPromoted = onPromoted
+        )
     }
 
     override fun onTimeout(startId: Int, fgsType: Int) {
@@ -230,16 +229,52 @@ class SyncForegroundService : Service() {
         private const val NOTIFICATION_ID = 1001
 
         @Volatile
-        private var serviceStarted = false
+        internal var serviceStarted = false
+            private set
+
+        internal fun withForegroundPromotion(
+            sdkInt: Int,
+            request: TimelineManualSyncRequest?,
+            coordinator: () -> TimelineManualSyncCoordinator,
+            promote: () -> Unit,
+            stop: () -> Unit,
+            onPromoted: () -> Unit
+        ) {
+            try {
+                promote()
+            } catch (error: RuntimeException) {
+                if (error !is SecurityException &&
+                    !(sdkInt >= Build.VERSION_CODES.S && error is ForegroundServiceStartNotAllowedException)
+                ) throw error
+                serviceStarted = false
+                if (request != null) coordinator().reportStartFailureIfUnclaimed(request, error)
+                stop()
+                return
+            }
+            serviceStarted = true
+            onPromoted()
+        }
 
         fun startManualTimelineSync(
             context: Context,
             request: TimelineManualSyncRequest
         ): Boolean {
             val appContext = context.applicationContext
-            val intent = Intent(appContext, SyncForegroundService::class.java).apply {
+            val intent = manualSyncCommand(Intent(appContext, SyncForegroundService::class.java), request)
+            return runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    appContext.startForegroundService(intent)
+                } else {
+                    appContext.startService(intent)
+                }
+            }.isSuccess
+        }
+
+        internal fun manualSyncCommand(intent: Intent, request: TimelineManualSyncRequest): Intent =
+            intent.apply {
                 action = ACTION_MANUAL_TIMELINE_SYNC
                 putExtra(EXTRA_MANUAL_SYNC_REQUEST_ID, request.requestId)
+                putExtra(EXTRA_COORDINATOR_INSTANCE_ID, request.coordinatorInstanceId)
                 putExtra(EXTRA_SESSION_GENERATION, request.sessionStamp.generation)
                 putExtra(EXTRA_SESSION_OWNER_EPOCH, request.sessionStamp.ownerEpoch)
                 putExtra(EXTRA_GROUP_SIZE, request.groupSize.apiValue)
@@ -259,14 +294,6 @@ class SyncForegroundService : Service() {
                     putExtra(EXTRA_SPACING, geometry.spacing)
                 }
             }
-            return runCatching {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    appContext.startForegroundService(intent)
-                } else {
-                    appContext.startService(intent)
-                }
-            }.isSuccess
-        }
 
         fun update(context: Context, activeCount: Int) {
             val appContext = context.applicationContext
@@ -295,7 +322,20 @@ class SyncForegroundService : Service() {
     }
 }
 
-private fun Intent.toManualSyncRequest(): TimelineManualSyncRequest? {
+internal fun Job.startManualSync(
+    request: TimelineManualSyncRequest,
+    coordinator: TimelineManualSyncCoordinator,
+    onFinished: () -> Unit
+) {
+    invokeOnCompletion { cause ->
+        if (cause != null) coordinator.reportStartFailureIfUnclaimed(request, cause)
+        onFinished()
+    }
+    start()
+}
+
+internal fun Intent.toManualSyncRequest(): TimelineManualSyncRequest? {
+    val instanceId = getStringExtra(EXTRA_COORDINATOR_INSTANCE_ID)?.takeIf { it.isNotBlank() } ?: return null
     val groupSizeValue = getStringExtra("group_size") ?: return null
     val groupSize = TimelineGroupSize.entries.firstOrNull { it.apiValue == groupSizeValue }
         ?: return null
@@ -316,6 +356,7 @@ private fun Intent.toManualSyncRequest(): TimelineManualSyncRequest? {
         }
     return TimelineManualSyncRequest(
         requestId = getLongExtra("manual_sync_request_id", Long.MIN_VALUE),
+        coordinatorInstanceId = instanceId,
         sessionStamp = SessionOperationStamp(
             generation = getLongExtra("session_generation", Long.MIN_VALUE),
             ownerEpoch = getLongExtra("session_owner_epoch", Long.MIN_VALUE)

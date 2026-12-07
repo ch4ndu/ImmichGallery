@@ -49,8 +49,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -116,12 +114,6 @@ fun SearchScreen(
         assetIds = state.resultIds,
         isPending = state.isLoading || state.isLoadingMore || state.nextPage != null
     )
-
-    // Scroll back to last viewed asset when returning from detail
-    LaunchedEffect(viewModel.lastViewedAssetId) {
-        val rowIndex = viewModel.getDisplayItemIndexForReturn() ?: return@LaunchedEffect
-        listState.ensureReturnSourceVisible(rowIndex)
-    }
 
     PhotoOverlayHost(
         initialIndexKey = overlaySource,
@@ -450,7 +442,6 @@ private fun ExploreCollectionEntry(
         modifier = modifier
             .fillMaxWidth()
             .heightIn(min = Dimens.searchBarHeight)
-            .semantics { contentDescription = title }
     ) {
         Icon(
             painter = painterResource(icon),
@@ -513,7 +504,7 @@ private fun SearchResultsGrid(
             .collect { focusManager.clearFocus() }
     }
 
-    val shouldLoadMore by remember {
+    val shouldLoadMore by remember(listState) {
         derivedStateOf {
             val info = listState.layoutInfo
             val total = info.totalItemsCount

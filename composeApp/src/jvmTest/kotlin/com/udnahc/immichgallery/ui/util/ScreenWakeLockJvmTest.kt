@@ -1,6 +1,10 @@
 package com.udnahc.immichgallery.ui.util
 
 import java.util.Collections
+import java.awt.EventQueue
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import kotlin.concurrent.thread
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -14,25 +18,71 @@ class ScreenWakeLockJvmTest {
         val first = JvmScreenWakeLock(manager)
         val second = JvmScreenWakeLock(manager)
 
+        second.release()
         first.acquire()
         first.acquire()
         second.acquire()
-        assertEquals(1, backend.starts)
-
         first.release()
         first.release()
-        assertEquals(0, backend.stops)
+        first.acquire() // The second owner still holds the original lease.
         second.release()
-        assertEquals(1, backend.stops)
-
+        first.release()
         first.acquire()
-        assertEquals(2, backend.starts)
         manager.shutdown()
+        assertEquals(2, backend.starts)
+        assertEquals(1, backend.stops)
         assertEquals(1, backend.closes)
 
         first.release()
         first.acquire()
         assertEquals(2, backend.starts)
+    }
+
+    @Test
+    fun blockedBackendLeavesEdtFreeAndShutdownDrainsQueuedTransitions() {
+        val started = CountDownLatch(1)
+        val unblock = CountDownLatch(1)
+        val returned = CountDownLatch(1)
+        val events = Collections.synchronizedList(mutableListOf<String>())
+        val manager = DesktopWakeInhibitionManager {
+            object : DesktopWakeInhibitor {
+                override fun start(): Boolean {
+                    events += "start"
+                    started.countDown()
+                    unblock.await()
+                    return true
+                }
+                override fun stop() { events += "stop" }
+                override fun close() { events += "close" }
+            }
+        }
+        val handle = JvmScreenWakeLock(manager)
+        try {
+            EventQueue.invokeLater { handle.acquire() }
+            assertTrue(started.await(5, TimeUnit.SECONDS))
+            EventQueue.invokeLater {
+                handle.release()
+                handle.acquire()
+                returned.countDown()
+            }
+            assertTrue(returned.await(5, TimeUnit.SECONDS), "The EDT waited for the wake backend")
+            assertEquals(listOf("start"), events.toList())
+            val shuttingDown = CountDownLatch(1)
+            val drained = CountDownLatch(1)
+            thread(isDaemon = true) {
+                shuttingDown.countDown()
+                manager.shutdown()
+                drained.countDown()
+            }
+            assertTrue(shuttingDown.await(5, TimeUnit.SECONDS))
+            assertFalse(drained.await(100, TimeUnit.MILLISECONDS), "Shutdown skipped blocked and queued work")
+            unblock.countDown()
+            assertTrue(drained.await(5, TimeUnit.SECONDS))
+        } finally {
+            unblock.countDown()
+            manager.shutdown()
+        }
+        assertEquals(listOf("start", "stop", "start", "close"), events.toList())
     }
 
     @Test
@@ -73,22 +123,23 @@ class ScreenWakeLockJvmTest {
     @Test
     fun windowsAcquireResetAndShutdownUseOneDedicatedOwnerThread() {
         val flags = Collections.synchronizedList(mutableListOf<Int>())
-        val threadNames = Collections.synchronizedList(mutableListOf<String>())
+        val threads = Collections.synchronizedList(mutableListOf<Thread>())
         val inhibitor = WindowsWakeInhibitor(
             executionStateApi = WindowsExecutionStateApi { state ->
                 flags += state
-                threadNames += Thread.currentThread().name
+                threads += Thread.currentThread()
                 true
             },
-            ownerThread = DedicatedWakeOwnerThread(),
         )
 
-        assertTrue(inhibitor.start())
-        assertTrue(inhibitor.start())
-        inhibitor.stop()
-        inhibitor.stop()
-        assertTrue(inhibitor.start())
-        inhibitor.close()
+        val manager = DesktopWakeInhibitionManager { inhibitor }
+        val handle = JvmScreenWakeLock(manager)
+        handle.acquire()
+        handle.acquire()
+        handle.release()
+        handle.release()
+        handle.acquire()
+        manager.shutdown()
 
         assertEquals(
             listOf(
@@ -99,8 +150,9 @@ class ScreenWakeLockJvmTest {
             ),
             flags,
         )
-        assertEquals(1, threadNames.distinct().size)
-        assertEquals("ImmichGallery-WakeInhibition", threadNames.distinct().single())
+        val worker = threads.distinct().single()
+        assertTrue(worker.isDaemon)
+        assertEquals("ImmichGallery-WakeInhibition", worker.name)
     }
 
     @Test

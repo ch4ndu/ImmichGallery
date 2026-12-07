@@ -4,10 +4,19 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 
 actual object AppLifecycle {
-    private val foregroundState = MutableStateFlow(true)
+    private var startedActivities = 0
+    private val foregroundState = MutableStateFlow(false)
     actual val isForeground: StateFlow<Boolean> = foregroundState
 
-    internal fun setForeground(isForeground: Boolean) {
-        foregroundState.value = isForeground
+    @Synchronized
+    internal fun activityStarted() {
+        startedActivities++
+        foregroundState.value = true
+    }
+
+    @Synchronized
+    internal fun activityStopped() {
+        startedActivities = (startedActivities - 1).coerceAtLeast(0)
+        foregroundState.value = startedActivities > 0
     }
 }

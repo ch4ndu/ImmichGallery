@@ -31,7 +31,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -251,12 +250,9 @@ private fun MemoriesContent(
                     verticalArrangement = Arrangement.spacedBy(Dimens.largeSpacing)
                 ) {
                     items(state.memories, key = Memory::id) { memory ->
-                        val onClick = remember(memory.id, onMemoryClick) {
-                            { onMemoryClick(memory) }
-                        }
                         MemoryCard(
                             memory = memory,
-                            onClick = onClick,
+                            onClick = { onMemoryClick(memory) },
                             sharedTransitionScope = sharedTransitionScope,
                             transitionAssetId = transitionAssetId,
                             hiddenAssetId = hiddenAssetId

@@ -1,7 +1,8 @@
 package com.udnahc.immichgallery.data.repository
 
-import com.udnahc.immichgallery.data.local.dao.AssetDao
-import com.udnahc.immichgallery.data.local.dao.SyncMetadataDao
+import androidx.room.immediateTransaction
+import androidx.room.useWriterConnection
+import com.udnahc.immichgallery.data.local.AppDatabase
 import com.udnahc.immichgallery.data.remote.ImmichApiService
 import com.udnahc.immichgallery.domain.model.AssetDetail
 import com.udnahc.immichgallery.domain.model.AssetStackAccessException
@@ -18,8 +19,7 @@ import kotlinx.coroutines.withContext
 
 class AssetRepository(
     private val apiService: ImmichApiService,
-    private val assetDao: AssetDao,
-    private val syncMetadataDao: SyncMetadataDao,
+    private val database: AppDatabase,
     private val serverConfigRepository: ServerConfigRepository,
     private val sessionStateRepository: SessionStateRepository
 ) {
@@ -53,8 +53,12 @@ class AssetRepository(
 
     internal suspend fun clearCacheForSessionMutation() {
         withContext(Dispatchers.IO) {
-            assetDao.clearAll()
-            syncMetadataDao.clearAll()
+            database.useWriterConnection { writer ->
+                writer.immediateTransaction {
+                    database.assetDao().clearAll()
+                    database.syncMetadataDao().clearAll()
+                }
+            }
         }
     }
 }

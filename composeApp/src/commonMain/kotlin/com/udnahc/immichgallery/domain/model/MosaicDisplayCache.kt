@@ -147,6 +147,14 @@ data class DetailMosaicArtifactsUpsert(
     val aggregateGeometry: DetailMosaicAggregateGeometryEntry? = null
 )
 
+private fun Float.isPositiveFinite(): Boolean = isFinite() && this > 0f
+
+private fun MosaicDisplayTileRecord.hasValidGeometry(): Boolean =
+    x.isFinite() && y.isFinite() && width.isPositiveFinite() && height.isPositiveFinite()
+
+private fun MosaicTile.toDisplayTileRecord(): MosaicDisplayTileRecord =
+    MosaicDisplayTileRecord(photo.asset.id, visualOrder, x, y, width, height)
+
 fun MosaicBandItem.toDisplayRecord(): MosaicDisplayBandRecord =
     MosaicDisplayBandRecord(
         sourceStartIndex = sourceStartIndex,
@@ -156,32 +164,15 @@ fun MosaicBandItem.toDisplayRecord(): MosaicDisplayBandRecord =
             MosaicBandKind.REAL -> MosaicDisplayBandKind.REAL
             MosaicBandKind.FALLBACK -> MosaicDisplayBandKind.FALLBACK
         },
-        tiles = tiles.map { tile ->
-            MosaicDisplayTileRecord(
-                assetId = tile.photo.asset.id,
-                visualOrder = tile.visualOrder,
-                x = tile.x,
-                y = tile.y,
-                width = tile.width,
-                height = tile.height
-            )
-        }
+        tiles = tiles.map { it.toDisplayTileRecord() }
     )
 
 fun MosaicBandItem.toDisplayItemRecordOrNull(): MosaicDisplayItemRecord? {
-    if (kind != MosaicBandKind.REAL || bandHeight <= 0f || sourceCount <= 0) return null
-    val tileRecords = tiles.map { tile ->
-        if (tile.width <= 0f || tile.height <= 0f) return null
-        MosaicDisplayTileRecord(
-            assetId = tile.photo.asset.id,
-            visualOrder = tile.visualOrder,
-            x = tile.x,
-            y = tile.y,
-            width = tile.width,
-            height = tile.height
-        )
-    }
-    if (tileRecords.size != sourceCount) return null
+    if (kind != MosaicBandKind.REAL || !bandHeight.isPositiveFinite() ||
+        sourceCount <= 0 || tiles.size != sourceCount
+    ) return null
+    val tileRecords = tiles.map { it.toDisplayTileRecord() }
+    if (tileRecords.any { !it.hasValidGeometry() }) return null
     return MosaicDisplayItemRecord(
         kind = MosaicDisplayItemRecordKind.REAL_BAND,
         sourceStartIndex = sourceStartIndex,
@@ -192,7 +183,7 @@ fun MosaicBandItem.toDisplayItemRecordOrNull(): MosaicDisplayItemRecord? {
 }
 
 fun RowItem.toFallbackDisplayItemRecordOrNull(): MosaicDisplayItemRecord? {
-    if (kind != RowItemKind.MOSAIC_FALLBACK || rowHeight <= 0f || sourceCount <= 0) return null
+    if (kind != RowItemKind.MOSAIC_FALLBACK || !rowHeight.isPositiveFinite() || sourceCount <= 0) return null
     val assetIds = photos.map { it.asset.id }
     if (assetIds.size != sourceCount) return null
     return MosaicDisplayItemRecord(
@@ -240,11 +231,13 @@ fun List<MosaicDisplayItemRecord>.toPhotoGridDisplayItems(
 ): List<PhotoGridDisplayItem> {
     val assetsById = assets.associateBy { it.id }
     return mapNotNull { record ->
+        if (!record.height.isPositiveFinite()) return@mapNotNull null
         when (record.kind) {
             MosaicDisplayItemRecordKind.REAL_BAND -> {
                 if (record.tiles.size != record.sourceCount) return@mapNotNull null
                 val tiles = mutableListOf<MosaicTile>()
                 record.tiles.forEach { tile ->
+                    if (!tile.hasValidGeometry()) return@mapNotNull null
                     val asset = assetsById[tile.assetId] ?: return@mapNotNull null
                     tiles.add(
                         MosaicTile(
@@ -313,10 +306,11 @@ fun List<MosaicDisplayBandRecord>.toRealMosaicDisplayItems(
 ): List<PhotoGridDisplayItem> {
     val assetsById = assets.associateBy { it.id }
     return mapNotNull { band ->
-        if (band.kind != MosaicDisplayBandKind.REAL) return@mapNotNull null
+        if (band.kind != MosaicDisplayBandKind.REAL || !band.bandHeight.isPositiveFinite()) return@mapNotNull null
         if (band.tiles.size != band.sourceCount) return@mapNotNull null
         val tiles = mutableListOf<MosaicTile>()
         band.tiles.forEach { tile ->
+            if (!tile.hasValidGeometry()) return@mapNotNull null
             val asset = assetsById[tile.assetId] ?: return@mapNotNull null
             tiles.add(
                 MosaicTile(
@@ -355,10 +349,10 @@ fun List<MosaicDisplayItemRecord>.displayRecordsCoverOrderedAssets(assets: List<
     val seenIds = mutableSetOf<String>()
     var cursor = 0
     for (record in this) {
-        if (record.sourceCount <= 0 || record.height <= 0f) return false
+        if (record.sourceCount <= 0 || !record.height.isPositiveFinite()) return false
         if (record.sourceStartIndex != cursor) return false
-        val endExclusive = record.sourceStartIndex + record.sourceCount
-        if (endExclusive > assets.size) return false
+        if (record.sourceCount > assets.size - cursor) return false
+        val endExclusive = cursor + record.sourceCount
         val expectedSlice = expectedIds.subList(record.sourceStartIndex, endExclusive)
         val recordIds = when (record.kind) {
             MosaicDisplayItemRecordKind.REAL_BAND -> {
@@ -366,7 +360,7 @@ fun List<MosaicDisplayItemRecord>.displayRecordsCoverOrderedAssets(assets: List<
                 val visualOrders = mutableSetOf<Int>()
                 record.tiles.map { tile ->
                     if (tile.assetId !in knownIds) return false
-                    if (tile.width <= 0f || tile.height <= 0f) return false
+                    if (!tile.hasValidGeometry()) return false
                     if (tile.visualOrder !in 0 until record.sourceCount) return false
                     if (!visualOrders.add(tile.visualOrder)) return false
                     tile.assetId
@@ -419,7 +413,7 @@ fun mosaicDisplayCacheFamiliesKey(families: Set<MosaicTemplateFamily>): String =
     families.normalizedMosaicFamilies().map { it.persistedId }.sorted().joinToString("|")
 
 fun mosaicDisplayCacheWidthKey(width: Float): Int =
-    width.roundToInt()
+    if (width.isPositiveFinite()) width.roundToInt() else 0
 
 fun mosaicDisplayCacheDimensionKey(value: Float): Int =
-    (value * 100f).roundToInt()
+    if (value.isPositiveFinite()) (value * 100f).roundToInt() else 0

@@ -68,7 +68,9 @@ fun SlideshowWindowContent(
             SlideshowWindowState.Closed -> Unit
             else -> {
                 PlatformBackHandler(enabled = true, onBack = onClose)
-                Box(Modifier.fillMaxSize().background(Color.Black), contentAlignment = Alignment.Center) {
+                Box(Modifier.fillMaxSize().background(Color.Black)
+                    .viewerStatusEscape(current == SlideshowWindowState.Loading, onClose),
+                    contentAlignment = Alignment.Center) {
                     Column(
                         Modifier.padding(Dimens.largeSpacing),
                         horizontalAlignment = Alignment.CenterHorizontally,

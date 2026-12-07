@@ -39,6 +39,7 @@ import org.lighthousegames.logging.KmLog
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
+import kotlin.test.assertSame
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
@@ -761,6 +762,53 @@ class SearchViewModelTest {
                 state.state.valueOrNull()
             )
         }
+
+    @Test
+    fun completedRowsAreRejectedWhenPackingInputsChangeInTheSameRequest() {
+        val assets = listOf(asset("a"))
+        val snapshot = SearchState(results = assets, availableWidth = 360f,
+            submittedSession = SearchSession(SearchCriteria(query = "lake"), SearchEndpoint.SMART, generation = 1))
+        val rows = packIntoRows(assets = assets, availableWidth = 360f, targetRowHeight = 100f,
+            spacing = GRID_SPACING_DP, maxRowHeight = snapshot.rowHeightBounds.max)
+        assertEquals(rows, snapshot.withPackedRows(snapshot, rows, true).rows)
+        for (newer in listOf(snapshot.copy(results = listOf(asset("b"))),
+            snapshot.copy(availableWidth = 480f), snapshot.copy(targetRowHeight = 180f))) {
+            assertSame(newer, newer.withPackedRows(snapshot, rows, true))
+        }
+        assertSame(snapshot, snapshot.withPackedRows(snapshot, rows, false))
+    }
+
+    @Test
+    fun cachedTupleCancelsThePendingLookupAndRejectsItsLateResult() = runTest(dispatcher.scheduler) {
+        val cached = SearchSuggestionRequest(SearchSuggestionType.CITY, country = "US")
+        val pending = cached.copy(state = "Texas")
+        val cancelled = CompletableDeferred<Unit>()
+        val values = listOf(SearchSuggestion.Value("Portland"))
+        val calls = mutableListOf<SearchSuggestionRequest>()
+        val vm = viewModel(searchAssets = { _, _, _ -> Result.success(SearchResult(emptyList(), null)) },
+            loadSuggestions = { request ->
+                calls += request
+                if (request == cached) Result.success(values) else {
+                    try {
+                        kotlinx.coroutines.awaitCancellation()
+                    } catch (_: CancellationException) {
+                        cancelled.complete(Unit)
+                        Result.success(listOf(SearchSuggestion.Value("stale")))
+                    }
+                }
+            })
+        vm.loadSuggestionOptions(cached)
+        runCurrent()
+        vm.loadSuggestionOptions(pending)
+        runCurrent()
+        vm.loadSuggestionOptions(cached)
+        runCurrent()
+        assertTrue(cancelled.isCompleted)
+        val published = vm.state.value.suggestionOptions.getValue(cached.type)
+        assertEquals(cached, published.request)
+        assertEquals(values, published.state.valueOrNull())
+        assertEquals(listOf(cached, pending), calls)
+    }
 
     private fun viewModel(
         searchAssets: suspend (SearchEndpoint, SearchCriteria, Int) -> Result<SearchResult>,

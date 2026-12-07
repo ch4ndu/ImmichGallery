@@ -30,14 +30,18 @@ class DetailMosaicCacheRepository(
 ) {
     suspend fun getArtifacts(
         lookup: DetailMosaicCacheLookup,
-        geometryVersion: Int
+        geometryVersion: Int,
+        expectedOwnerFingerprint: String? = null
     ): DetailMosaicArtifacts =
-        DetailMosaicArtifacts(
-            assignments = getAssignments(lookup),
-            displayCache = getDisplayCache(lookup),
-            sectionGeometry = getSectionGeometry(lookup, geometryVersion),
-            aggregateGeometry = getAggregateGeometry(lookup, geometryVersion)
-        )
+        withContext(Dispatchers.IO) {
+            val rows = getArtifactsSnapshot(lookup, geometryVersion, expectedOwnerFingerprint)
+            DetailMosaicArtifacts(
+                assignments = rows.assignments.mapNotNull { it.toAssignmentDomainOrNull() },
+                displayCache = rows.displayCache.mapNotNull { it.toDomainOrNull() },
+                sectionGeometry = rows.sectionGeometry.mapNotNull { it.toSectionGeometryDomainOrNull() },
+                aggregateGeometry = rows.aggregateGeometry?.toAggregateGeometryDomainOrNull()
+            )
+        }
 
     suspend fun getAssignments(lookup: DetailMosaicCacheLookup): List<DetailMosaicAssignmentEntry> =
         withContext(Dispatchers.IO) {
@@ -87,9 +91,11 @@ class DetailMosaicCacheRepository(
 
     suspend fun getAggregateGeometry(
         lookup: DetailMosaicCacheLookup,
-        geometryVersion: Int
-    ): DetailMosaicAggregateGeometryEntry? =
-        withContext(Dispatchers.IO) {
+        geometryVersion: Int,
+        expectedOwnerFingerprint: String? = null
+    ): DetailMosaicAggregateGeometryEntry? {
+        if (expectedOwnerFingerprint == null) return null
+        return withContext(Dispatchers.IO) {
             detailMosaicCacheDao.getAggregateGeometry(
                 ownerType = lookup.ownerType.name,
                 ownerId = lookup.ownerId,
@@ -100,9 +106,30 @@ class DetailMosaicCacheRepository(
                 cellHeightKey = lookup.cellHeightKey,
                 maxRowHeightKey = lookup.maxRowHeightKey,
                 spacingKey = lookup.spacingKey,
-                geometryVersion = geometryVersion
+                geometryVersion = geometryVersion,
+                assetFingerprint = expectedOwnerFingerprint
             )?.toAggregateGeometryDomainOrNull()
         }
+    }
+
+    private suspend fun getArtifactsSnapshot(
+        lookup: DetailMosaicCacheLookup,
+        geometryVersion: Int,
+        expectedOwnerFingerprint: String?
+    ) = detailMosaicCacheDao.getArtifactsSnapshot(
+        ownerType = lookup.ownerType.name,
+        ownerId = lookup.ownerId,
+        groupSize = lookup.groupSize.name,
+        columnCount = lookup.columnCount,
+        familiesKey = lookup.familiesKey,
+        availableWidthKey = lookup.availableWidthKey,
+        cellHeightKey = lookup.cellHeightKey,
+        maxRowHeightKey = lookup.maxRowHeightKey,
+        spacingKey = lookup.spacingKey,
+        displayVersion = lookup.displayVersion,
+        geometryVersion = geometryVersion,
+        assetFingerprint = expectedOwnerFingerprint
+    )
 
     suspend fun upsertAssignments(entries: List<DetailMosaicAssignmentEntry>) {
         if (entries.isEmpty()) return

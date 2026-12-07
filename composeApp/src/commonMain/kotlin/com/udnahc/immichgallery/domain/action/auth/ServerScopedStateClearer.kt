@@ -5,6 +5,7 @@ import com.udnahc.immichgallery.data.repository.AlbumRepository
 import com.udnahc.immichgallery.data.repository.AssetRepository
 import com.udnahc.immichgallery.data.repository.DetailMosaicCacheRepository
 import com.udnahc.immichgallery.data.repository.PeopleRepository
+import com.udnahc.immichgallery.data.repository.ServerStatusRepository
 import com.udnahc.immichgallery.data.repository.TimelineMosaicCacheRepository
 import com.udnahc.immichgallery.data.repository.TimelineRepository
 
@@ -18,6 +19,7 @@ class ServerScopedStateClearer internal constructor(
         assetRepository: AssetRepository,
         detailMosaicCacheRepository: DetailMosaicCacheRepository,
         timelineMosaicCacheRepository: TimelineMosaicCacheRepository,
+        serverStatusRepository: ServerStatusRepository,
         apiService: ImmichApiService
     ) : this(
         listOf(
@@ -27,6 +29,7 @@ class ServerScopedStateClearer internal constructor(
             { assetRepository.clearCacheForSessionMutation() },
             { detailMosaicCacheRepository.clearAllForSessionMutation() },
             { timelineMosaicCacheRepository.clearAllForSessionMutation() },
+            { serverStatusRepository.stopMonitoring() },
             { apiService.clearSessionState() }
         )
     )

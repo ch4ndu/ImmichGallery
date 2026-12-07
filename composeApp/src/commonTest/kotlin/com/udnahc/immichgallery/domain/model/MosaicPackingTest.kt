@@ -4,12 +4,123 @@ import kotlin.math.abs
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.job
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.yield
 
 class MosaicPackingTest {
+    @Test
+    fun cancellationCheckInterruptsTheFirstCandidateBeforeAnyProgress() = runTest {
+        var checks = 0
+        var interrupted: MosaicAssignmentCheckpoint? = null
+        assertFailsWith<CancellationException> {
+            buildMosaicAssignmentsWithProgress(
+                assets = sampleAssets(8), layoutSpec = layoutSpec(4), spacing = 0f, maxRowHeight = 500f,
+                onProgressChunk = { error("A cancelled window cannot publish a chunk") },
+                onCheckpoint = { interrupted = it },
+                shouldContinue = { if (++checks == 8) throw CancellationException("stop scoring") }
+            )
+        }
+        assertEquals(8, checks)
+        assertEquals(0, assertNotNull(interrupted).sourceIndex)
+    }
+
+    @Test
+    fun cancelledPackingPersistsASuspendingCheckpointAndResumesAtTheLastBand() = runTest {
+        val assets = sampleAssets(16, aspectRatio = 1f)
+        val families = setOf(MosaicTemplateFamily.FOUR_TILE)
+        val checkpoints = mutableListOf<MosaicAssignmentCheckpoint>()
+        val published = mutableListOf<MosaicAssignmentProgressChunk>()
+        var checksAfterProgress = 0
+        val worker = launch {
+            val job = coroutineContext.job
+            buildMosaicAssignmentsWithProgress(
+                assets = assets, layoutSpec = layoutSpec(4), spacing = 0f, maxRowHeight = 500f,
+                enabledFamilies = families, progressBandBatchSize = 1,
+                onProgressChunk = { published.add(it) },
+                onCheckpoint = {
+                    yield()
+                    checkpoints.add(it)
+                },
+                shouldContinue = {
+                    if (published.isNotEmpty() && ++checksAfterProgress == 5) job.cancel()
+                }
+            )
+        }
+        worker.join()
+
+        assertTrue(worker.isCancelled)
+        assertEquals(5, checksAfterProgress)
+        assertEquals(2, checkpoints.size)
+        val saved = checkpoints.last()
+        assertEquals(published.single().sourceEndExclusive, saved.sourceIndex)
+        val resumed = buildMosaicAssignmentsWithProgress(
+            assets = assets, layoutSpec = layoutSpec(4), spacing = 0f, maxRowHeight = 500f,
+            enabledFamilies = families, resumeCheckpoint = saved, onProgressChunk = { published.add(it) }
+        )
+        assertEquals(buildMosaicAssignments(assets, layoutSpec(4), 0f, families), resumed)
+        assertEquals(resumed, published.flatMap { it.assignments })
+    }
+
+    @Test
+    fun interruptedChunkDeliveryIsReplayedFromTheSavedCheckpoint() = runTest {
+        val assets = sampleAssets(12, aspectRatio = 1f)
+        val spec = layoutSpec(4)
+        val families = setOf(MosaicTemplateFamily.FOUR_TILE)
+        var saved: MosaicAssignmentCheckpoint? = null
+        assertFailsWith<CancellationException> {
+            buildMosaicAssignmentsWithProgress(
+                assets, spec, 0f, enabledFamilies = families,
+                progressBandBatchSize = 1, maxRowHeight = 500f,
+                onProgressChunk = { throw CancellationException("chunk interrupted") },
+                onCheckpoint = { saved = it }
+            )
+        }
+        val checkpoint = assertNotNull(saved)
+        assertTrue(checkpoint.assignments.isNotEmpty())
+        assertEquals(0, checkpoint.lastEmittedBandCount)
+        val delivered = mutableListOf<MosaicBandAssignment>()
+        val resumed = buildMosaicAssignmentsWithProgress(
+            assets, spec, 0f, enabledFamilies = families,
+            progressBandBatchSize = 1, maxRowHeight = 500f, resumeCheckpoint = checkpoint,
+            onProgressChunk = { delivered.addAll(it.assignments) }
+        )
+        assertEquals(buildMosaicAssignments(assets, spec, 0f, families), resumed)
+        assertEquals(resumed, delivered)
+    }
+
+    @Test
+    fun nonFiniteDimensionsSpacingAndAspectsCannotProduceMosaicBands() {
+        val spec = layoutSpec(4)
+        val assets = sampleAssets(4, aspectRatio = 1f)
+        for (invalid in listOf(Float.NaN, Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY)) {
+            assertEquals(DEFAULT_GRID_COLUMN_COUNT, nearestMosaicColumnCount(invalid, 100f))
+            assertNull(mosaicLayoutSpecFor(400f, invalid))
+            assertNull(mosaicLayoutSpecForColumnCount(invalid, 4))
+            assertTrue(buildMosaicAssignments(assets, spec, invalid).isEmpty())
+            assertTrue(buildMosaicAssignments(assets, spec.copy(cellHeight = invalid), 0f).isEmpty())
+            assertTrue(buildMosaicAssignments(assets, spec, 0f, bandHeightLimit = invalid).isEmpty())
+            assertTrue(buildPhotoGridItemsWithMosaic(assets, emptyList(), 0, "s", spec, 0f, invalid).isEmpty())
+            val badAspect = assets.toMutableList().apply { this[0] = first().copy(aspectRatio = invalid) }
+            assertTrue(buildMosaicAssignments(badAspect, spec, 0f).isEmpty())
+            val items = buildPhotoGridItemsWithMosaic(
+                badAspect, listOf(manualAssignment(0, 4)), 0, "s", spec, 0f, 500f
+            )
+            assertEquals(assets.map { it.id }, collectedAssetIds(items))
+            assertTrue(items.all { item ->
+                item is RowItem && item.rowHeight.isFinite() && item.photos.all { it.asset.aspectRatio.isFinite() }
+            })
+        }
+    }
+
     @Test
     fun buildsRuntimeAssignmentsForAllSupportedColumnCounts() {
         val assets = sampleAssets(8)

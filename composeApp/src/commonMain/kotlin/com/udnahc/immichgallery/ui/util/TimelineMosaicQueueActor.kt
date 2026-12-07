@@ -22,7 +22,8 @@ internal sealed interface TimelineMosaicQueueCommand {
     ) : TimelineMosaicQueueCommand
 
     data class Defer(
-        val requests: List<TimelineMosaicQueueRequest>
+        val requests: List<TimelineMosaicQueueRequest>,
+        val workerToken: Long? = null
     ) : TimelineMosaicQueueCommand
 
     data object PauseForScroll : TimelineMosaicQueueCommand
@@ -109,6 +110,7 @@ internal class TimelineMosaicQueueActor(
             }
 
             is TimelineMosaicQueueCommand.Defer -> {
+                if (command.workerToken != null && command.workerToken != running?.token) return
                 command.requests
                     .filterNot { paused && it.source == TimelineMosaicWorkSource.RenderDemand }
                     .forEach(::mergeDeferred)
@@ -218,6 +220,7 @@ internal class TimelineMosaicQueueActor(
         if (!shouldAccept(request)) return
         removeSuperseded(request)
         pending.removeAll { it.timeBucket == request.timeBucket && it.source == request.source }
+        deferred.removeAll { it.timeBucket == request.timeBucket && it.source == request.source }
         if (insertIndex != null) {
             pending.add(insertIndex.coerceIn(0, pending.size), request)
         } else {
@@ -262,8 +265,13 @@ internal class TimelineMosaicQueueActor(
     }
 
     private suspend fun startNextIfEligible() {
-        if (activeResetId != null || paused || running != null || pending.isEmpty()) return
-        val request = pending.removeAt(0)
+        if (activeResetId != null || paused || running != null) return
+        if (pending.isEmpty() && deferred.isNotEmpty()) {
+            val deferredRequests = deferred.toList()
+            deferred.clear()
+            deferredRequests.forEach(::mergePending)
+        }
+        val request = pending.removeFirstOrNull() ?: return
         val token = nextToken++
         running = RunningTimelineMosaicRequest(request, token)
         _effects.send(TimelineMosaicQueueEffect.StartWork(request, token))

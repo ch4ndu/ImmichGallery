@@ -6,6 +6,20 @@ import kotlin.test.assertTrue
 
 class PhotoGridPlaceholdersTest {
     @Test
+    fun nonFiniteHeightsWidthsAndSpacingDoNotAllocatePlaceholders() {
+        for (invalid in listOf(Float.NaN, Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY)) {
+            assertEquals(0, photoGridPlaceholderChunkCount(invalid))
+            assertTrue(buildPhotoGridPlaceholderItemsForHeight(0, "s", invalid).isEmpty())
+            assertTrue(buildPhotoGridPlaceholderItemsForHeight(0, "s", 50f, invalid).isEmpty())
+            assertTrue(buildPhotoGridPlaceholderItems(0, "s", 8, invalid, 100f).isEmpty())
+            assertTrue(buildPhotoGridPlaceholderItems(0, "s", 8, 400f, invalid).isEmpty())
+            val ranges = listOf(MosaicSectionGeometryRange(0, 4, invalid))
+            assertTrue(buildPhotoGridPlaceholderItemsForGeometryRanges(0, "s", ranges).isEmpty())
+            assertEquals(0f, estimatePhotoGridDisplayItemsHeight(listOf(PlaceholderItem("p", 0, "s", invalid)), 0f))
+        }
+    }
+
+    @Test
     fun placeholderItemsForHeightPreserveRequestedTotalHeight() {
         val placeholders = buildPhotoGridPlaceholderItemsForHeight(
             bucketIndex = 2,

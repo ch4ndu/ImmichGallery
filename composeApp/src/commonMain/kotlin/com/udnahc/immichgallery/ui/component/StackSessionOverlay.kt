@@ -17,6 +17,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -35,6 +36,7 @@ import com.udnahc.immichgallery.ui.model.StackUiMessage
 import com.udnahc.immichgallery.ui.model.asText
 import com.udnahc.immichgallery.ui.theme.Dimens
 import com.udnahc.immichgallery.ui.util.PlatformBackHandler
+import com.udnahc.immichgallery.ui.util.desktopDetailShortcuts
 import immichgallery.composeapp.generated.resources.Res
 import immichgallery.composeapp.generated.resources.back
 import immichgallery.composeapp.generated.resources.loading_stack
@@ -349,6 +351,7 @@ private fun StackSessionStatus(
         modifier = Modifier
             .fillMaxSize()
             .background(Color.Black)
+            .viewerStatusEscape(loading, onBack)
             .pointerInput(Unit) {
                 awaitEachGesture {
                     awaitPointerEvent(stackSessionStatusPointerEventPass).changes.forEach { change ->
@@ -382,3 +385,11 @@ private fun StackSessionStatus(
         }
     }
 }
+
+@Composable
+internal fun Modifier.viewerStatusEscape(loading: Boolean, onDismiss: () -> Unit): Modifier =
+    key(loading) {
+        // Re-enter the desktop shortcut focus effect when Retry or its status replaces the focused control.
+        desktopDetailShortcuts(enabled = true, onDismiss = onDismiss, onPrev = {}, onNext = {},
+            onToggleSlideshow = {}, onInfo = {})
+    }

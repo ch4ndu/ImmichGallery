@@ -1,9 +1,15 @@
 package com.udnahc.immichgallery.ui.component
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Column
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assert
@@ -21,6 +27,7 @@ import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
@@ -31,9 +38,11 @@ import com.udnahc.immichgallery.domain.model.SlideshowMotion
 import com.udnahc.immichgallery.domain.model.SlideshowOrder
 import com.udnahc.immichgallery.domain.model.SlideshowTransition
 import com.udnahc.immichgallery.domain.model.SlideshowVideoPolicy
+import com.udnahc.immichgallery.ui.util.ScreenWakeLock
 import org.junit.Rule
 import org.junit.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 class SlideshowOptionsUiTest {
@@ -45,6 +54,79 @@ class SlideshowOptionsUiTest {
     private var changeCount = 0
     private var dismissCount = 0
     private val started = mutableListOf<SlideshowConfig>()
+
+    @Test
+    fun slideshowMuteActionShowsTheCurrentSpeakerStateAndNamesTheNextAction() {
+        var config by mutableStateOf(SlideshowConfig(videoPolicy = SlideshowVideoPolicy.PLAY, muted = true))
+        compose.setContent {
+            MaterialTheme {
+                Column(Modifier.background(Color.Black)) {
+                    SlideshowControls(SlideshowPlaybackState(config = config), onPrevious = {}, onPauseResume = {},
+                        onNext = {}, onExit = {}, onRetry = {}, onMute = { config = config.copy(muted = !config.muted) },
+                        onInfo = {}, onFocusChanged = {})
+                    MuteIconReference(config.muted)
+                }
+            }
+        }
+        compose.assertMuteIcon(muted = true)
+        compose.onNodeWithContentDescription("Unmute video").performClick()
+        compose.assertMuteIcon(muted = false)
+        compose.onNodeWithContentDescription("Mute video").performClick()
+        compose.assertMuteIcon(muted = true)
+    }
+
+    @Test
+    fun replacingTheWakeLockTransfersTheLeaseWithoutReplacingOrClosingPlayback() {
+        val events = mutableListOf<String>()
+        fun lock(name: String) = object : ScreenWakeLock {
+            override fun acquire() { events += "acquire $name" }
+            override fun release() { events += "release $name" }
+        }
+        var wakeLock by mutableStateOf<ScreenWakeLock>(lock("first"))
+        var mounted by mutableStateOf(true)
+        val fixture = ViewerOverlayUiFixture()
+        try {
+            compose.setContent { fixture.Content {
+                val base = requireNotNull(LocalViewerPlaybackEnvironment.current)
+                val environment = remember(base, wakeLock) {
+                    ViewerPlaybackEnvironment(base.createBinding, wakeLock, base.mediaContent)
+                }
+                CompositionLocalProvider(LocalViewerPlaybackEnvironment provides environment,
+                    LocalSlideshowUsesAppForeground provides false) {
+                    if (mounted) rememberSlideshowBinding(environmentActive = true, preferences = fixture.preferences)
+                }
+            } }
+            val binding = compose.runOnIdle { fixture.binding }
+            compose.runOnIdle {
+                binding.source { staticSlideshowSource(listOf(viewerFixtureAsset("a"), viewerFixtureAsset("b"))) }
+                binding.start(SlideshowConfig(), 0, fixture.preferences)
+                binding.send {
+                    it.navigationFinished(it.state.value.navigationId)
+                    it.mediaEvent(requireNotNull(it.state.value.request), SlideshowMediaEvent.ImageReady)
+                }
+            }
+            val request = compose.runOnIdle {
+                assertEquals(listOf("acquire first"), events)
+                assertTrue(binding.state.value.keepAwake)
+                wakeLock = lock("second")
+                binding.state.value.request
+            }
+            compose.runOnIdle {
+                assertEquals(listOf("acquire first", "release first", "acquire second"), events)
+                assertSame(binding, fixture.bindings.single())
+                assertEquals(request, binding.state.value.request)
+                assertTrue(binding.state.value.keepAwake)
+                binding.send { it.next() }
+            }
+            compose.runOnIdle {
+                assertEquals("b", binding.state.value.asset?.id)
+                mounted = false
+            }
+            compose.runOnIdle { assertEquals(listOf("acquire first", "release first", "acquire second", "release second"), events) }
+        } finally {
+            fixture.dispose()
+        }
+    }
 
     @Test
     fun invalidDurationsShowAnErrorAndDisableStartWhileBothBoundsRemainUsable() {

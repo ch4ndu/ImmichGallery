@@ -11,6 +11,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import org.koin.mp.KoinPlatformTools
+import org.koin.mp.Lockable
 
 class ServerStatusRepository(
     private val apiService: ImmichApiService
@@ -18,30 +20,39 @@ class ServerStatusRepository(
     private val _isOnline = MutableStateFlow(false)
     val isOnline: StateFlow<Boolean> = _isOnline.asStateFlow()
 
+    private val monitorLock = Lockable()
     private var monitoringJob: Job? = null
 
     fun startMonitoring(scope: CoroutineScope) {
-        // Idempotent: a previous call's job is still running, don't start a
-        // second one. Must be called from a single thread (DI / app init).
-        if (monitoringJob?.isActive == true) return
-        monitoringJob = scope.launch(Dispatchers.IO) {
-            while (true) {
-                _isOnline.value = try {
-                    apiService.ping()
-                    true
-                } catch (error: CancellationException) {
-                    throw error
-                } catch (_: Exception) {
-                    false
+        KoinPlatformTools.synchronized(monitorLock) {
+            if (monitoringJob?.isActive != true) {
+                monitoringJob = scope.launch(Dispatchers.IO) {
+                    val job = coroutineContext[Job]
+                    while (true) {
+                        val online = try {
+                            apiService.ping()
+                            true
+                        } catch (error: CancellationException) {
+                            throw error
+                        } catch (_: Exception) {
+                            false
+                        }
+                        KoinPlatformTools.synchronized(monitorLock) {
+                            if (monitoringJob === job) _isOnline.value = online
+                        }
+                        delay(PING_INTERVAL_MS)
+                    }
                 }
-                delay(PING_INTERVAL_MS)
             }
         }
     }
 
     fun stopMonitoring() {
-        monitoringJob?.cancel()
-        monitoringJob = null
+        KoinPlatformTools.synchronized(monitorLock) {
+            monitoringJob?.cancel()
+            monitoringJob = null
+            _isOnline.value = false
+        }
     }
 
     companion object {

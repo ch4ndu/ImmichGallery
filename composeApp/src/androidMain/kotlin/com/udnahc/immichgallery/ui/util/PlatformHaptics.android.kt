@@ -9,7 +9,7 @@ import androidx.compose.ui.platform.LocalView
 @Composable
 actual fun rememberHapticFeedback(): HapticFeedbackHandler {
     val view = LocalView.current
-    return remember { HapticFeedbackHandler(view) }
+    return remember(view) { HapticFeedbackHandler(view) }
 }
 
 actual class HapticFeedbackHandler(private val view: View) {

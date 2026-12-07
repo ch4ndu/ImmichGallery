@@ -9,7 +9,8 @@ class GetDetailMosaicArtifactsUseCase(
 ) {
     suspend operator fun invoke(
         lookup: DetailMosaicCacheLookup,
-        geometryVersion: Int
+        geometryVersion: Int,
+        expectedOwnerFingerprint: String? = null
     ): DetailMosaicArtifacts =
-        repository.getArtifacts(lookup, geometryVersion)
+        repository.getArtifacts(lookup, geometryVersion, expectedOwnerFingerprint)
 }

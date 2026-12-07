@@ -8,13 +8,13 @@ import android.net.DnsResolver
 import android.net.Uri
 import android.os.Build
 import android.os.CancellationSignal
-import android.os.Handler
-import android.os.Looper
 import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.RequiresApi
+import androidx.lifecycle.DefaultLifecycleObserver
+import androidx.lifecycle.LifecycleOwner
 import com.udnahc.immichgallery.domain.action.auth.LocalNetworkAccessController
 import com.udnahc.immichgallery.domain.action.auth.LocalNetworkAccessResult
 import com.udnahc.immichgallery.domain.model.BoundedEndpointHostResolver
@@ -30,28 +30,41 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 
 internal class AndroidLocalNetworkAccessController(
     private val context: Context
 ) : LocalNetworkAccessController {
-    private val mainHandler = Handler(Looper.getMainLooper())
     private val requestMutex = Mutex()
     private val endpointClassifier = LocalNetworkEndpointClassifier(AndroidEndpointHostResolver())
 
-    @Volatile
     private var permissionLauncher: ActivityResultLauncher<String>? = null
-
-    @Volatile
     private var pendingRequest: CompletableDeferred<LocalNetworkAccessResult>? = null
+    private var pendingLauncher: ActivityResultLauncher<String>? = null
 
     fun bindTo(activity: ComponentActivity) {
-        permissionLauncher = activity.registerForActivityResult(
+        lateinit var launcher: ActivityResultLauncher<String>
+        launcher = activity.registerForActivityResult(
             ActivityResultContracts.RequestPermission()
         ) { granted ->
-            pendingRequest?.complete(
-                if (granted) LocalNetworkAccessResult.Granted else LocalNetworkAccessResult.Denied
-            )
+            if (pendingLauncher === launcher || (pendingLauncher == null && permissionLauncher === launcher)) {
+                pendingRequest?.complete(
+                    if (granted) LocalNetworkAccessResult.Granted else LocalNetworkAccessResult.Denied
+                )
+            }
         }
+        permissionLauncher = launcher
+        activity.lifecycle.addObserver(object : DefaultLifecycleObserver {
+            override fun onDestroy(owner: LifecycleOwner) {
+                val wasBound = permissionLauncher === launcher
+                if (wasBound) permissionLauncher = null
+                if (pendingLauncher === launcher || (wasBound && pendingLauncher == null)) {
+                    pendingLauncher = null
+                    // A recreated activity can still receive the registry's pending result.
+                    if (activity.isFinishing) pendingRequest?.complete(LocalNetworkAccessResult.Unavailable)
+                }
+            }
+        })
     }
 
     override suspend fun ensureAccess(serverUrl: String): LocalNetworkAccessResult {
@@ -65,31 +78,39 @@ internal class AndroidLocalNetworkAccessController(
     }
 
     override fun openAppSettings() {
-        context.startActivity(
-            Intent(
-                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                Uri.fromParts("package", context.packageName, null)
-            ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        )
+        try {
+            context.startActivity(
+                Intent(
+                    Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.fromParts("package", context.packageName, null)
+                ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            )
+        } catch (_: RuntimeException) {
+            // Settings can be unavailable or disallowed. Keep the login recovery screen usable.
+        }
     }
 
     private suspend fun requestAccess(): LocalNetworkAccessResult {
         if (hasAccess()) return LocalNetworkAccessResult.Granted
 
-        return requestMutex.withLock {
-            if (hasAccess()) return@withLock LocalNetworkAccessResult.Granted
-            val launcher = permissionLauncher ?: return@withLock LocalNetworkAccessResult.Unavailable
-            val request = CompletableDeferred<LocalNetworkAccessResult>()
-            pendingRequest = request
-            mainHandler.post {
-                if (pendingRequest === request) {
-                    launcher.launch(Manifest.permission.ACCESS_LOCAL_NETWORK)
+        return withContext(Dispatchers.Main.immediate) {
+            requestMutex.withLock {
+                if (hasAccess()) return@withLock LocalNetworkAccessResult.Granted
+                val launcher = permissionLauncher ?: return@withLock LocalNetworkAccessResult.Unavailable
+                val request = CompletableDeferred<LocalNetworkAccessResult>()
+                pendingRequest = request
+                pendingLauncher = launcher
+                try {
+                    try {
+                        launcher.launch(Manifest.permission.ACCESS_LOCAL_NETWORK)
+                    } catch (_: RuntimeException) {
+                        return@withLock LocalNetworkAccessResult.Unavailable
+                    }
+                    request.await()
+                } finally {
+                    pendingRequest = null
+                    pendingLauncher = null
                 }
-            }
-            try {
-                request.await()
-            } finally {
-                if (pendingRequest === request) pendingRequest = null
             }
         }
     }

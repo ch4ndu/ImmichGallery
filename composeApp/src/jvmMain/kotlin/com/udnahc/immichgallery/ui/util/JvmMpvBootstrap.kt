@@ -1,7 +1,16 @@
 package com.udnahc.immichgallery.ui.util
 
 import java.io.IOException
+import java.nio.channels.FileChannel
 import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.Path
+import java.nio.file.StandardOpenOption
+import java.nio.file.attribute.BasicFileAttributes
+import java.time.Duration
+import java.time.Instant
+import kotlin.io.path.ExperimentalPathApi
+import kotlin.io.path.deleteRecursively
 import kotlin.coroutines.EmptyCoroutineContext
 import org.openani.mediamp.mpv.MpvMediampPlayer
 
@@ -12,11 +21,14 @@ import org.openani.mediamp.mpv.MpvMediampPlayer
 internal object JvmMpvBootstrap {
     private val preparation = JvmMpvPreparation { retrying ->
         if (!retrying) {
+            if (JvmDesktopTarget.detect()?.operatingSystem == JvmDesktopOperatingSystem.Windows) {
+                pruneStaleMpvRetryDirectories(Path.of(System.getProperty("java.io.tmpdir")))
+            }
             MpvMediampPlayer.prepareLibraries()
         } else {
             // MediaMP skips extraction when its wrapper file already exists. A failed copy
             // may have left that wrapper behind, so retry only in a new owned directory.
-            val directory = Files.createTempDirectory("immichgallery-mpv-retry").toFile()
+            val directory = Files.createTempDirectory("immichgallery-mpv-retry-${ProcessHandle.current().pid()}-").toFile()
             try {
                 MpvMediampPlayer.prepareLibraries(directory.absolutePath)
             } catch (failure: IOException) {
@@ -51,6 +63,46 @@ internal object JvmMpvBootstrap {
             null
         }
 }
+
+private val retryDirectoryName = Regex("""immichgallery-mpv-retry(?:-(\d+)-)?\d+""")
+private val legacyRetryInactivity = Duration.ofDays(1)
+
+@OptIn(ExperimentalPathApi::class)
+internal fun pruneStaleMpvRetryDirectories(root: Path, now: Instant = Instant.now()) {
+    try {
+        Files.newDirectoryStream(root, "immichgallery-mpv-retry*").use { directories ->
+            for (directory in directories) {
+                val match = retryDirectoryName.matchEntire(directory.fileName.toString()) ?: continue
+                try {
+                    if (!Files.isDirectory(directory, LinkOption.NOFOLLOW_LINKS)) continue
+                    val owner = match.groups[1]?.value?.toLong()
+                    if (owner == null) {
+                        if (!isUnusedLegacyRetryDirectory(directory, now.minus(legacyRetryInactivity))) continue
+                    } else if (ProcessHandle.of(owner).map { it.isAlive }.orElse(false)) continue
+                    directory.deleteRecursively()
+                } catch (_: Exception) {
+                    // A locked or inaccessible sibling must not prevent cleanup of the others.
+                }
+            }
+        }
+    } catch (_: Exception) {
+        // Temp-directory enumeration is best effort; allow native preparation to proceed.
+    }
+}
+
+private fun isUnusedLegacyRetryDirectory(directory: Path, cutoff: Instant): Boolean =
+    Files.walk(directory).use { entries ->
+        entries.allMatch { path ->
+            val attributes = Files.readAttributes(path, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+            if (attributes.lastModifiedTime().toInstant().isAfter(cutoff)) return@allMatch false
+            if (attributes.isDirectory) return@allMatch true
+            if (!attributes.isRegularFile) return@allMatch false
+            // Check the whole tree before deleting even an unlocked sibling of a loaded DLL.
+            FileChannel.open(path, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS).use { channel ->
+                channel.tryLock()?.use { true } == true
+            }
+        }
+    }
 
 internal enum class JvmMpvAvailability { Ready, RetryableFailure, Unavailable }
 

@@ -24,7 +24,6 @@ val LocalAppActive = compositionLocalOf { true }
 
 @Composable
 fun App() {
-    val isAppActive by AppLifecycle.isForeground.collectAsState()
     AppKoin {
         ImmichGalleryTheme {
             val httpClient: HttpClient = koinInject()
@@ -37,18 +36,27 @@ fun App() {
             remember(stablePlatformContext, httpClient, serverConfigRepository, imageCacheController) {
                 imageCacheController.registerInitial(
                     createInitial = {
-                        createImageLoader(stablePlatformContext, httpClient, serverConfigRepository)
+                        createImageLoader(
+                            stablePlatformContext, httpClient, serverConfigRepository,
+                            deferDiskCacheDirectoryCreation = true
+                        )
                     },
                     createReplacement = {
                         createImageLoader(stablePlatformContext, httpClient, serverConfigRepository)
                     }
                 )
             }
-            CompositionLocalProvider(LocalAppActive provides isAppActive) {
-                Surface(modifier = Modifier.fillMaxSize()) {
-                    AppNavigation()
-                }
-            }
+            ForegroundAwareNavigation()
+        }
+    }
+}
+
+@Composable
+private fun ForegroundAwareNavigation() {
+    val isAppActive by AppLifecycle.isForeground.collectAsState()
+    CompositionLocalProvider(LocalAppActive provides isAppActive) {
+        Surface(modifier = Modifier.fillMaxSize()) {
+            AppNavigation()
         }
     }
 }

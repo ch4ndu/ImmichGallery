@@ -10,25 +10,21 @@ import com.udnahc.immichgallery.data.model.MemoryResponse
 import com.udnahc.immichgallery.data.model.PersonResponse
 import com.udnahc.immichgallery.data.model.StackResponse
 import com.udnahc.immichgallery.data.model.TimeBucketResponse
+import com.udnahc.immichgallery.data.model.orientedDimensions
 
 private fun AssetResponse.computeAspectRatio(): Float {
-    // For edited assets, the server does NOT update width/height/ratio after
-    // a non-destructive edit — those reflect the original. Only the thumbnail
-    // (and its thumbhash) is regenerated. Prefer thumbhash when edited so the
-    // grid cell at least matches the displayed thumbnail's orientation; a
-    // background enrichment pass fetches /edits and replaces this with the
-    // precise cropped aspect.
+    // Prefer the regenerated thumbnail's aspect until edit simulation resolves the exact dimensions.
     val sources: List<() -> Float?> = if (isEdited) {
         listOf(
             { thumbhash?.let { thumbhashToAspectRatio(it) } },
             { aspectFromWidthHeight() },
-            { ratio?.takeIf { it > 0f } },
+            { ratio?.takeIf { it.isFinite() && it > 0f } },
             { aspectFromExif() },
         )
     } else {
         listOf(
             { aspectFromWidthHeight() },
-            { ratio?.takeIf { it > 0f } },
+            { ratio?.takeIf { it.isFinite() && it > 0f } },
             { aspectFromExif() },
             { thumbhash?.let { thumbhashToAspectRatio(it) } },
         )
@@ -36,17 +32,15 @@ private fun AssetResponse.computeAspectRatio(): Float {
     return sources.firstNotNullOfOrNull { it() } ?: 1f
 }
 
-private fun AssetResponse.aspectFromWidthHeight(): Float? {
-    val w = width;
-    val h = height
-    return if (w != null && h != null && h > 0) w.toFloat() / h.toFloat() else null
+private fun aspectFromDimensions(w: Int?, h: Int?): Float? {
+    if (w == null || h == null || w <= 0 || h <= 0) return null
+    return (w.toFloat() / h).takeIf { it.isFinite() && it > 0f }
 }
 
-private fun AssetResponse.aspectFromExif(): Float? = exifInfo?.let { exif ->
-    val w = exif.exifImageWidth
-    val h = exif.exifImageHeight
-    if (w != null && h != null && h > 0) w.toFloat() / h.toFloat() else null
-}
+private fun AssetResponse.aspectFromWidthHeight(): Float? = aspectFromDimensions(width, height)
+
+private fun AssetResponse.aspectFromExif(): Float? =
+    exifInfo?.orientedDimensions()?.let { (w, h) -> aspectFromDimensions(w, h) }
 
 // --- AssetResponse -> Domain ---
 
@@ -151,21 +145,8 @@ fun AssetResponse.toAssetEntity(): AssetEntity =
 
 // --- Room Entity -> Domain ---
 
-fun AssetEntity.toDomain(baseUrl: String): Asset = Asset(
-    id = id,
-    type = requireNotNull(type.toSupportedAssetTypeOrNull()) {
-        "Unsupported cached Immich asset type: $type"
-    },
-    fileName = fileName,
-    createdAt = createdAt,
-    thumbnailUrl = "$baseUrl/api/assets/$id/thumbnail?size=thumbnail&edited=true",
-    originalUrl = "$baseUrl/api/assets/$id/original?edited=true",
-    videoPlaybackUrl = "$baseUrl/api/assets/$id/video/playback?edited=true",
-    isFavorite = isFavorite,
-    stackCount = stackCount,
-    aspectRatio = aspectRatio,
-    isEdited = isEdited
-)
+fun AssetEntity.toDomain(baseUrl: String): Asset =
+    requireNotNull(toDomainOrNull(baseUrl)) { "Unsupported cached Immich asset type: $type" }
 
 fun AssetEntity.toDomainOrNull(baseUrl: String): Asset? {
     val assetType = type.toSupportedAssetTypeOrNull() ?: return null
@@ -179,7 +160,7 @@ fun AssetEntity.toDomainOrNull(baseUrl: String): Asset? {
         videoPlaybackUrl = "$baseUrl/api/assets/$id/video/playback?edited=true",
         isFavorite = isFavorite,
         stackCount = stackCount,
-        aspectRatio = aspectRatio,
+        aspectRatio = aspectRatio.takeIf { it.isFinite() && it > 0f } ?: 1f,
         isEdited = isEdited
     )
 }

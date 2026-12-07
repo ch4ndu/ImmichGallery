@@ -1,6 +1,7 @@
 package com.udnahc.immichgallery.di
 
 import com.udnahc.immichgallery.data.repository.SERVER_SETTING_DESCRIPTORS
+import com.udnahc.immichgallery.data.repository.ServerConfigRepository
 import com.udnahc.immichgallery.data.repository.ServerSettingValueType
 import java.util.prefs.AbstractPreferences
 import java.util.prefs.BackingStoreException
@@ -8,6 +9,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class JvmSettingsFactoryTest {
@@ -18,12 +20,12 @@ class JvmSettingsFactoryTest {
 
         val settings = createJvmSettings(root, appNode)
 
-        assertTrue(appNode.getBoolean(JVM_SETTINGS_MIGRATION_MARKER, false))
-        assertEquals(setOf(JVM_SETTINGS_MIGRATION_MARKER), settings.keys)
+        assertTrue(appNode.node("migration").getBoolean(JVM_SETTINGS_MIGRATION_MARKER, false))
+        assertTrue(settings.keys.isEmpty())
     }
 
     @Test
-    fun completedMigrationDoesNotTouchLegacyOrDestinationState() {
+    fun legacyCompletionMarkerMovesBeforeRootImportAndSurvivesLogout() {
         val root = MemoryPreferences()
         val appNode = root.node(JVM_SETTINGS_NODE)
         val ownedKey = SERVER_SETTING_DESCRIPTORS.first().key
@@ -31,10 +33,19 @@ class JvmSettingsFactoryTest {
         appNode.put(ownedKey, "destination")
         appNode.putBoolean(JVM_SETTINGS_MIGRATION_MARKER, true)
 
-        createJvmSettings(root, appNode)
+        val settings = createJvmSettings(root, appNode)
 
         assertEquals("legacy", root.get(ownedKey, null))
         assertEquals("destination", appNode.get(ownedKey, null))
+        assertNull(appNode.get(JVM_SETTINGS_MIGRATION_MARKER, null))
+        val migration = appNode.node("migration")
+        assertTrue(migration.getBoolean(JVM_SETTINGS_MIGRATION_MARKER, false))
+        ServerConfigRepository(settings).clear()
+        appNode.clear()
+        createJvmSettings(root, appNode)
+        assertTrue(migration.getBoolean(JVM_SETTINGS_MIGRATION_MARKER, false))
+        assertNull(appNode.get(ownedKey, null))
+        assertEquals("legacy", root.get(ownedKey, null))
     }
 
     @Test
@@ -63,7 +74,7 @@ class JvmSettingsFactoryTest {
         assertFalse(root.keys().any { it in setOf(stringKey, intKey, floatKey, booleanKey) })
         assertEquals("keep", root.get("unknown-root-key", null))
         assertEquals("keep-sibling", sibling.get("unknown-sibling-key", null))
-        assertTrue(appNode.getBoolean(JVM_SETTINGS_MIGRATION_MARKER, false))
+        assertTrue(appNode.node("migration").getBoolean(JVM_SETTINGS_MIGRATION_MARKER, false))
 
         root.putInt(intKey, 99)
         createJvmSettings(root, appNode)
@@ -85,7 +96,7 @@ class JvmSettingsFactoryTest {
         }
 
         assertEquals("legacy", root.get(ownedKey, null))
-        assertFalse(appNode.getBoolean(JVM_SETTINGS_MIGRATION_MARKER, false))
+        assertFalse(appNode.node("migration").getBoolean(JVM_SETTINGS_MIGRATION_MARKER, false))
     }
 
     private fun descriptor(type: ServerSettingValueType): String =

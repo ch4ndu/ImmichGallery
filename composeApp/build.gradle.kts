@@ -90,6 +90,7 @@ abstract class GenerateLocalLoginDefaultsTask : DefaultTask() {
             this@kotlinLiteral.forEach { char ->
                 when (char) {
                     '\\' -> append("\\\\")
+                    '$' -> append("\\$")
                     '"' -> append("\\\"")
                     '\n' -> append("\\n")
                     '\r' -> append("\\r")

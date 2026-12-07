@@ -39,6 +39,7 @@ import com.udnahc.immichgallery.ui.util.MosaicConfigPreparationCoordinator
 import com.udnahc.immichgallery.ui.util.MosaicWorkScheduler
 import com.udnahc.immichgallery.ui.util.SyncActivityKey
 import com.udnahc.immichgallery.ui.util.SyncActivityTracker
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
 import kotlinx.coroutines.Job
@@ -90,7 +91,8 @@ class PersonDetailViewModel(
     private val upsertDetailMosaicArtifactsAction: UpsertDetailMosaicArtifactsAction,
     private val syncActivityTracker: SyncActivityTracker,
     private val personId: String,
-    private val sessionOperationRunner: SessionOperationRunner = DirectSessionOperationRunner
+    private val sessionOperationRunner: SessionOperationRunner = DirectSessionOperationRunner,
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
 ) : ViewModel() {
 
     val apiKey: String = getApiKeyUseCase()
@@ -139,11 +141,13 @@ class PersonDetailViewModel(
         withViewConfig = { state, viewConfig -> state.copy(viewConfig = viewConfig) },
         withDisplayItems = { state, items -> state.withDisplayItems(items) },
         persistTargetRowHeight = { scope, height -> setTargetRowHeightAction(scope, height) },
-        persistViewConfig = setViewConfigAction::invoke,
+        persistViewConfig = { setViewConfigAction(it) },
         cacheOwnerType = DetailMosaicCacheOwnerType.PERSON,
         cacheOwnerId = personId,
         isPersistentCacheComplete = { _state.value.hasMore == false },
-        readPersistentArtifacts = getDetailMosaicArtifactsUseCase::invoke,
+        readPersistentArtifacts = { lookup, version, ownerFingerprint ->
+            getDetailMosaicArtifactsUseCase(lookup, version, expectedOwnerFingerprint = ownerFingerprint)
+        },
         upsertPersistentArtifacts = upsertDetailMosaicArtifactsAction::invoke,
         sessionOperationRunner = sessionOperationRunner
     )
@@ -163,7 +167,7 @@ class PersonDetailViewModel(
     }
 
     init {
-        viewModelScope.launch(Dispatchers.IO) {
+        viewModelScope.launch(ioDispatcher) {
             getPersonAssetsUseCase.observe(personId).collect { assets ->
                 log.d { "Room emitted <redacted> assets for person <redacted>" }
                 _state.update {
@@ -205,66 +209,49 @@ class PersonDetailViewModel(
         layoutCoordinator.setGroupSize(size)
     }
 
-    fun setViewConfig(config: ViewConfig) {
+    suspend fun setViewConfig(config: ViewConfig) {
         layoutCoordinator.setViewConfig(config)
     }
 
     suspend fun prepareMosaicViewConfig(config: ViewConfig): Result<Unit> =
         withContext(Dispatchers.Default) {
+            val normalized = config.normalized
+            if (!normalized.cacheMosaicResults || !normalized.mosaicEnabled) return@withContext Result.success(Unit)
             syncActivityTracker.track(SyncActivityKey.MosaicPreparation) {
-                val normalized = config.normalized
-                if (!normalized.cacheMosaicResults || !normalized.mosaicEnabled) return@track Result.success(
-                    Unit
-                )
                 mosaicConfigPreparationCoordinator.cancelObsoleteWork()
                 syncJob?.takeIf { it.isActive }?.join()
                 loadMoreJob?.takeIf { it.isActive }?.join()
-                val fullSyncResult = detailSyncGate.run {
-                    if (!_state.value.hasMore) {
-                        null
-                    } else {
-                        val hasCachedAssets = getPersonAssetsUseCase.hasCachedAssets(personId)
-                        _state.update {
-                            if (hasCachedAssets) {
-                                it.copy(isSyncing = true, bannerError = null)
-                            } else {
-                                it.copy(isBuilding = true, error = null)
-                            }
-                        }
+                val fullSync = detailSyncGate.run {
+                    if (!_state.value.hasMore) return@run null
+                    val hasCachedAssets = getPersonAssetsUseCase.hasCachedAssets(personId)
+                    _state.update {
+                        if (hasCachedAssets) it.copy(isSyncing = true, bannerError = null)
+                        else it.copy(isBuilding = true, error = null)
+                    }
+                    try {
                         val result = getPersonAssetsUseCase.syncAll(personId)
-                        result.onSuccess { syncResult ->
-                            val assets = getPersonAssetsUseCase.getAssets(personId)
-                            val assetIds = assets.map(Asset::id)
-                            val lastSync = getPersonAssetsUseCase.getLastSyncedAt(personId)
-                            _state.update {
-                                it.copy(
-                                    assets = assets,
-                                    assetIds = assetIds,
-                                    isSourceReady = true,
-                                    hasMore = false,
-                                    nextPage = null,
-                                    isBuilding = false,
-                                    isSyncing = false,
-                                    isLoadingMore = false,
-                                    lastSyncedAt = lastSync
-                                )
-                            }
-                            handleSyncedContentChange(syncResult.changed)
-                        }.onFailure {
-                            _state.update { state ->
-                                state.copy(isBuilding = false, isSyncing = false)
-                            }
+                        val syncResult = result.getOrElse { return@run result }
+                        val assets = checkNotNull(syncResult.completeAssets)
+                        val assetIds = assets.map(Asset::id)
+                        val lastSync = getPersonAssetsUseCase.getLastSyncedAt(personId)
+                        _state.update {
+                            it.copy(
+                                assets = assets,
+                                assetIds = assetIds,
+                                isSourceReady = true,
+                                hasMore = false,
+                                nextPage = null,
+                                lastSyncedAt = lastSync
+                            )
                         }
+                        handleSyncedContentChange(syncResult.changed)
                         result
+                    } finally {
+                        _state.update { it.copy(isBuilding = false, isSyncing = false) }
                     }
                 }
-                if (fullSyncResult?.isFailure == true) {
-                    return@track Result.failure(
-                        fullSyncResult.exceptionOrNull()
-                            ?: IllegalStateException("Person detail full sync failed")
-                    )
-                }
-                return@track layoutCoordinator.prepareMosaicViewConfig(normalized)
+                val syncResult = fullSync?.getOrElse { return@track Result.failure(it) }
+                layoutCoordinator.prepareMosaicViewConfig(normalized, syncResult?.completeAssets)
             }
         }
 
@@ -277,30 +264,23 @@ class PersonDetailViewModel(
     }
 
     fun loadMore() {
-        // Atomic claim: only the caller that flips isLoadingMore from false to
-        // true proceeds. Without compareAndSet, two near-simultaneous near-end
-        // triggers could both observe isLoadingMore=false before either wrote
-        // it, and both would launch duplicate requests — and both would try
-        // to advance nextPage, skipping or refetching pages.
-        val prev = _state.value
-        if (syncJob?.isActive == true || prev.isSyncing || prev.isBuilding) {
-            _state.update { it.copy(snackbarMessage = PersonDetailUiMessage.SyncInProgress) }
-            return
+        val requestedPage = _state.value.nextPage
+        while (true) {
+            val current = _state.value
+            if (syncJob?.isActive == true || current.isSyncing || current.isBuilding) {
+                _state.update { it.copy(snackbarMessage = PersonDetailUiMessage.SyncInProgress) }
+                return
+            }
+            if (current.isLoadingMore || !current.hasMore) return
+            if (requestedPage == null || current.nextPage != requestedPage) return
+            if (_state.compareAndSet(current, current.copy(isLoadingMore = true))) break
         }
-        if (prev.isLoadingMore || !prev.hasMore) return
 
-        loadMoreJob = viewModelScope.launch(Dispatchers.IO) {
+        loadMoreJob = viewModelScope.launch(ioDispatcher) {
             detailSyncGate.run {
                 val current = _state.value
-                if (current.isSyncing || current.isBuilding || current.isLoadingMore || !current.hasMore) {
-                    if (current.isSyncing || current.isBuilding) {
-                        _state.update { it.copy(snackbarMessage = PersonDetailUiMessage.SyncInProgress) }
-                    }
-                    return@run
-                }
                 val page = current.nextPage ?: return@run
-                if (!_state.compareAndSet(current, current.copy(isLoadingMore = true))) return@run
-
+                if (current.isSyncing || current.isBuilding || !current.hasMore || page != requestedPage) return@run
                 getPersonAssetsPageUseCase(personId, page = page).fold(
                     onSuccess = { result ->
                         val assets = getPersonAssetsUseCase.getAssets(personId)
@@ -317,7 +297,6 @@ class PersonDetailViewModel(
                                 isSourceReady = true,
                                 hasMore = result.hasMore,
                                 nextPage = result.nextPage,
-                                isLoadingMore = false,
                                 lastSyncedAt = lastSync ?: it.lastSyncedAt
                             )
                         }
@@ -331,7 +310,6 @@ class PersonDetailViewModel(
                                 failure = failure
                             )
                             it.copy(
-                                isLoadingMore = false,
                                 hasMore = cursor.hasMore,
                                 nextPage = cursor.nextPage
                             )
@@ -339,6 +317,8 @@ class PersonDetailViewModel(
                     }
                 )
             }
+        }.also { job ->
+            job.invokeOnCompletion { _state.update { it.copy(isLoadingMore = false) } }
         }
     }
 
@@ -361,7 +341,7 @@ class PersonDetailViewModel(
 
     private fun syncFromServer() {
         if (syncJob?.isActive == true || _state.value.isLoadingMore || loadMoreJob?.isActive == true) return
-        syncJob = viewModelScope.launch(Dispatchers.IO) {
+        syncJob = viewModelScope.launch(ioDispatcher) {
             syncActivityTracker.track(SyncActivityKey.PersonDetail(personId)) {
                 detailSyncGate.run {
                     val hasCachedAssets = getPersonAssetsUseCase.hasCachedAssets(personId)

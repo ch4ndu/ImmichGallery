@@ -2,6 +2,8 @@ package com.udnahc.immichgallery.domain.model
 
 import androidx.compose.runtime.Immutable
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.serialization.Serializable
 import org.lighthousegames.logging.logging
 import kotlin.math.ceil
@@ -271,6 +273,8 @@ class MosaicRenderEngine : MosaicSectionComputer {
                     shouldContinue = shouldContinue
                 )
             }
+            currentCoroutineContext().ensureActive()
+            shouldContinue()
             val displayItems = projectReadySection(
                 assets = request.assets,
                 assignments = timed.value,
@@ -370,7 +374,11 @@ class MosaicRenderEngine : MosaicSectionComputer {
         spacing: Float,
         maxRowHeight: Float
     ): List<PhotoGridDisplayItem> {
-        if (assets.isEmpty()) return emptyList()
+        if (assets.isEmpty() || !layoutSpec.hasValidGeometry(spacing) ||
+            !maxRowHeight.isFinite() || maxRowHeight <= 0f
+        ) {
+            return emptyList()
+        }
         val items = mutableListOf<PhotoGridDisplayItem>()
         var cursor = 0
         chunks.sortedBy { it.sourceStartIndex }.forEach { chunk ->
@@ -447,6 +455,7 @@ class MosaicRenderEngine : MosaicSectionComputer {
         maxRowHeight: Float
     ): List<PhotoGridDisplayItem>? {
         if (assets.isEmpty()) return emptyList()
+        if (!layoutSpec.hasValidGeometry(spacing) || !maxRowHeight.isFinite() || maxRowHeight <= 0f) return null
         if (!geometryRanges.coversGeometrySourceRange(0, assets.size)) return null
         val items = mutableListOf<PhotoGridDisplayItem>()
         var cursor = 0
@@ -569,7 +578,9 @@ class MosaicRenderEngine : MosaicSectionComputer {
             displayItemCount = displayItems.size,
             ranges = displayItems.mapNotNull { item ->
                 when (item) {
-                    is MosaicBandItem -> item.takeIf { it.kind == MosaicBandKind.REAL }
+                    is MosaicBandItem -> item.takeIf {
+                        it.kind == MosaicBandKind.REAL && it.bandHeight.isFinite() && it.bandHeight > 0f
+                    }
                         ?.let { band ->
                             MosaicSectionGeometryRange(
                                 sourceStartIndex = band.sourceStartIndex,
@@ -578,7 +589,9 @@ class MosaicRenderEngine : MosaicSectionComputer {
                             )
                         }
 
-                    is RowItem -> item.takeIf { it.kind == RowItemKind.MOSAIC_FALLBACK }
+                    is RowItem -> item.takeIf {
+                        it.kind == RowItemKind.MOSAIC_FALLBACK && it.rowHeight.isFinite() && it.rowHeight > 0f
+                    }
                         ?.let { row ->
                             MosaicSectionGeometryRange(
                                 sourceStartIndex = row.sourceStartIndex,
@@ -606,7 +619,13 @@ class MosaicRenderEngine : MosaicSectionComputer {
         return AggregateGeometry(
             owner = owner,
             key = key,
-            placeholderHeight = height.coerceAtLeast(0f),
+            placeholderHeight = height.takeIf {
+                it.isFinite() && it >= 0f && spacing.isFinite() && spacing >= 0f &&
+                        headerEstimatedHeight.isFinite() && headerEstimatedHeight >= 0f &&
+                        sectionGeometries.all { section ->
+                            section.placeholderHeight.isFinite() && section.placeholderHeight >= 0f
+                        }
+            } ?: 0f,
             displayItemCount = sectionGeometries.sumOf { it.displayItemCount } + headerCount
         )
     }
@@ -629,7 +648,7 @@ private fun List<MosaicSectionGeometryRange>.coversGeometrySourceRange(
     filter { it.sourceStartIndex >= sourceStartIndex && it.sourceStartIndex < sourceEndExclusive }
         .sortedBy { it.sourceStartIndex }
         .forEach { range ->
-            if (range.sourceCount <= 0 || range.height <= 0f) return false
+            if (range.sourceCount <= 0 || !range.height.isFinite() || range.height <= 0f) return false
             if (range.sourceStartIndex != cursor) return false
             cursor += range.sourceCount
             if (cursor > sourceEndExclusive) return false
@@ -647,8 +666,8 @@ private fun List<MosaicSectionGeometryRange>.heightForSourceRange(
         filter { it.sourceStartIndex >= sourceStartIndex && it.sourceStartIndex < sourceEndExclusive }
             .sortedBy { it.sourceStartIndex }
     if (ranges.isEmpty()) return 0f
-    return ranges.sumOf { it.height.toDouble() }.toFloat() +
-            spacing * (ranges.size - 1).coerceAtLeast(0)
+    val height = ranges.sumOf { it.height.toDouble() }.toFloat() + spacing * (ranges.size - 1)
+    return height.takeIf { it.isFinite() && it > 0f }
 }
 
 private fun projectGeometryPlaceholderRange(

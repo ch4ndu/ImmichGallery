@@ -8,6 +8,8 @@ import kotlinx.coroutines.flow.asStateFlow
 
 internal data class SlideshowCaptionContent(val assetId: String, val dateTime: String?, val location: String?, val description: String?)
 
+private const val MAX_CACHED_CAPTIONS = 256
+
 internal class SlideshowCaptionLoader(
     private val scope: CoroutineScope,
     private val dispatcher: CoroutineDispatcher = Dispatchers.IO,
@@ -15,7 +17,7 @@ internal class SlideshowCaptionLoader(
 ) {
     private val mutableState = MutableStateFlow<SlideshowCaptionContent?>(null)
     val state = mutableState.asStateFlow()
-    private val cache = mutableMapOf<String, SlideshowCaptionContent>()
+    private val cache = linkedMapOf<String, SlideshowCaptionContent>()
     private var selected: SlideshowMediaRequest? = null
     private var job: Job? = null
     private var generation = 0L
@@ -31,7 +33,11 @@ internal class SlideshowCaptionLoader(
         job?.cancel()
         mutableState.value = null
         val id = next?.assetId ?: return
-        cache[id]?.let { mutableState.value = it; return }
+        cache.remove(id)?.let { caption ->
+            cache[id] = caption
+            mutableState.value = caption
+            return
+        }
         job = scope.launch {
             val detail = withContext(dispatcher) { getDetail(id) }.getOrNull() ?: return@launch
             ensureActive()
@@ -40,6 +46,7 @@ internal class SlideshowCaptionLoader(
                 listOfNotNull(detail.city, detail.state, detail.country).filter { it.isNotBlank() }.joinToString(", ").ifBlank { null },
                 detail.description?.trim()?.takeIf { it.isNotEmpty() })
             cache[id] = caption
+            if (cache.size > MAX_CACHED_CAPTIONS) cache.remove(cache.keys.first())
             mutableState.value = caption
         }
     }

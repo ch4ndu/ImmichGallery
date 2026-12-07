@@ -3,6 +3,7 @@ package com.udnahc.immichgallery.data.repository
 import androidx.room.immediateTransaction
 import androidx.room.useWriterConnection
 import com.udnahc.immichgallery.data.local.AppDatabase
+import com.udnahc.immichgallery.data.local.dao.SQLITE_IN_QUERY_CHUNK_SIZE
 import com.udnahc.immichgallery.data.local.dao.AssetDao
 import com.udnahc.immichgallery.data.local.dao.DetailMosaicCacheDao
 import com.udnahc.immichgallery.data.local.dao.PersonDao
@@ -128,8 +129,7 @@ class PeopleRepository(
                     database.useWriterConnection { transactor ->
                         transactor.immediateTransaction {
                         val removedPersonIds = personDao.getPersonIds().toSet() - entities.map { it.id }.toSet()
-                        if (removedPersonIds.isNotEmpty()) {
-                            val removedIds = removedPersonIds.toList()
+                        removedPersonIds.chunked(SQLITE_IN_QUERY_CHUNK_SIZE).forEach { removedIds ->
                             val removedAssetIds = removedIds.flatMap { id ->
                                 personDao.getPersonAssetRefOrders(id).map { it.assetId }
                             }
@@ -169,9 +169,6 @@ class PeopleRepository(
         return sessionStateRepository.withOperation { token -> runSuspendCatching {
             val pageWindow = peoplePaginationContract { detailRawPageWindow(page, size) }
             val baseRawOffset = pageWindow.startSortOrder
-            val before = withContext(Dispatchers.IO) {
-                personDao.getPersonAssets(personId)
-            }
             val response = apiService.getPersonAssets(personId, page, size)
             val nextPage = response.assets.personNextPageNumberAfter(page)
             nextPage?.let { peoplePaginationContract { detailRawPageWindow(it, size) } }
@@ -188,6 +185,7 @@ class PeopleRepository(
             val skippedRange = peoplePaginationContract {
                 detailSkippedForwardRawRange(page, nextPage, size)
             }
+            sessionStateRepository.withCommit(token) { database.ensureEditsResolutionVersion() }
             val assetEntities = prepareDetailAssetEntities(
                 supportedAssets.map { it.response },
                 assetDao,
@@ -200,6 +198,7 @@ class PeopleRepository(
                 withContext(Dispatchers.IO) {
                     database.useWriterConnection { transactor ->
                         transactor.immediateTransaction {
+                        val before = personDao.getPersonAssets(personId)
                         val existingWindowRefs = personDao.getPersonAssetRefOrdersInSortRange(
                             personId = personId,
                             startSortOrder = baseRawOffset,
@@ -215,28 +214,27 @@ class PeopleRepository(
                             tailRefsAfterWindow = tailRefsAfterWindow,
                             hasMore = hasMore
                         )
-                        val skipAssetWrite = detailRawPageWriteUnchanged(
+                        val existingAssetsById = before.associateBy { it.id }
+                        val skipReplacement = detailRawPageWriteUnchanged(
                             existingWindowRefs = existingWindowRefs,
                             fetchedRefs = fetchedRefs,
                             tailRefsAfterWindow = tailRefsAfterWindow,
-                            existingAssetsById = before.associateBy { it.id },
+                            existingAssetsById = existingAssetsById,
                             candidates = assetEntities,
                             hasMore = hasMore
                         )
-                        val skippedRefs = skippedRange
-                            ?.takeIf { range -> range.startSortOrder < range.endSortOrder }
-                            ?.let { range ->
-                                personDao.getPersonAssetRefOrdersInSortRange(
-                                    personId = personId,
-                                    startSortOrder = range.startSortOrder,
-                                    endSortOrder = range.endSortOrder
-                                )
-                            }
-                            .orEmpty()
-                        val removedAssetCandidates = existingWindowRefs.map { it.assetId } +
-                            (if (rawWindowChanged) tailRefsAfterWindow.map { it.assetId } else emptyList()) +
-                            skippedRefs.map { it.assetId }
-                        if (!skipAssetWrite) {
+                        val rangeToClear = skippedRange.takeUnless { rawWindowChanged }
+                        val skippedAssetIds = rangeToClear?.let { range ->
+                            personDao.getPersonAssetRefOrdersInSortRange(
+                                personId, range.startSortOrder, range.endSortOrder
+                            ).map { it.assetId }
+                        }.orEmpty()
+                        val removedAssetCandidates = if (rawWindowChanged) {
+                            existingWindowRefs.map { it.assetId } + tailRefsAfterWindow.map { it.assetId }
+                        } else skippedAssetIds
+                        if (skipReplacement) {
+                            assetDao.markNewlyResolvedDetailEdits(existingAssetsById, assetEntities)
+                        } else {
                             assetDao.upsertAssetsRefreshingTimelineSnapshots(assetEntities)
                             if (rawWindowChanged) {
                                 // If a fetched page changed, later cached pages may now be
@@ -257,26 +255,16 @@ class PeopleRepository(
                                 )
                             }
                         }
-                        skippedRange
-                            ?.takeIf { range ->
-                                skippedRefs.isNotEmpty() && range.startSortOrder < range.endSortOrder
-                            }
-                            ?.let { range ->
-                                personDao.clearPersonRefsInSortRange(
-                                    personId = personId,
-                                    startSortOrder = range.startSortOrder,
-                                    endSortOrder = range.endSortOrder
-                                )
-                            }
-                        val after = if (skipAssetWrite && skippedRefs.isEmpty()) {
-                            before
-                        } else {
-                            personDao.getPersonAssets(personId)
+                        if (rangeToClear != null && skippedAssetIds.isNotEmpty()) {
+                            personDao.clearPersonRefsInSortRange(
+                                personId, rangeToClear.startSortOrder, rangeToClear.endSortOrder
+                            )
                         }
-                        if (!skipAssetWrite || skippedRefs.isNotEmpty()) {
+                        if (removedAssetCandidates.isNotEmpty()) {
                             assetDao.pruneRemovedAssetCandidates(removedAssetCandidates)
                         }
-                        changed = orderedAssetsChanged(before, after)
+                        changed = (!skipReplacement || skippedAssetIds.isNotEmpty()) &&
+                            orderedAssetsChanged(before, personDao.getPersonAssets(personId))
                         if (changed) {
                             detailMosaicCacheDao.clearOwnerCache(
                                 DetailMosaicCacheOwnerType.PERSON.name,
@@ -313,12 +301,6 @@ class PeopleRepository(
      */
     suspend fun syncAllPersonAssets(personId: String): Result<PersonAssetsSyncResult> {
         return sessionStateRepository.withOperation { token -> runSuspendCatching {
-            val before = withContext(Dispatchers.IO) {
-                personDao.getPersonAssets(personId)
-            }
-            val beforeRefs = withContext(Dispatchers.IO) {
-                personDao.getPersonAssetRefOrders(personId).personRefOrdersToDetailRefs()
-            }
             val pageSize = 250
             val allItems = mutableListOf<DetailRawAssetResponse>()
             val consumedPages = mutableSetOf<Int>()
@@ -340,6 +322,7 @@ class PeopleRepository(
                 nextPage?.let { peoplePaginationContract { detailRawPageWindow(it, pageSize) } }
                 page = nextPage ?: break
             }
+            sessionStateRepository.withCommit(token) { database.ensureEditsResolutionVersion() }
             val assetEntities = prepareDetailAssetEntities(
                 allItems.map { it.response },
                 assetDao,
@@ -353,21 +336,24 @@ class PeopleRepository(
                 withContext(Dispatchers.IO) {
                     database.useWriterConnection { transactor ->
                         transactor.immediateTransaction {
-                        val skipAssetWrite = detailRawFullWriteUnchanged(
+                        val before = personDao.getPersonAssets(personId)
+                        val beforeRefs = personDao.getPersonAssetRefOrders(personId).personRefOrdersToDetailRefs()
+                        val existingAssetsById = before.associateBy { it.id }
+                        val skipReplacement = detailRawFullWriteUnchanged(
                             existingRefs = beforeRefs,
                             fetchedRefs = fetchedRefs,
-                            existingAssetsById = before.associateBy { it.id },
+                            existingAssetsById = existingAssetsById,
                             candidates = assetEntities
                         )
-                        if (!skipAssetWrite) {
-                            val removedAssetCandidates = personDao.getPersonAssetRefOrders(personId)
-                                .map { it.assetId }
+                        if (skipReplacement) {
+                            assetDao.markNewlyResolvedDetailEdits(existingAssetsById, assetEntities)
+                        } else {
+                            val removedAssetCandidates = beforeRefs.map { it.assetId }
                             assetDao.upsertAssetsRefreshingTimelineSnapshots(assetEntities)
                             personDao.replacePersonRefs(personId, crossRefs)
                             assetDao.pruneRemovedAssetCandidates(removedAssetCandidates)
                         }
-                        val after = if (skipAssetWrite) before else personDao.getPersonAssets(personId)
-                        changed = !skipAssetWrite && orderedAssetsChanged(before, after)
+                        changed = !skipReplacement && orderedAssetsChanged(before, personDao.getPersonAssets(personId))
                         // Capture the complete prepared source under the same commit as its cache write.
                         // Never reread shared refs after publication: another page refresh may truncate them.
                         completeAssets = assetEntities.mapNotNull { it.toDomainOrNull(baseUrl()) }.toList()

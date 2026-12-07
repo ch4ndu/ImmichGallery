@@ -9,7 +9,10 @@ import com.udnahc.immichgallery.domain.action.auth.LocalNetworkAccessController
 import com.udnahc.immichgallery.domain.action.auth.LocalNetworkAccessResult
 import com.udnahc.immichgallery.domain.action.auth.OpenLocalNetworkSettingsAction
 import com.udnahc.immichgallery.domain.action.auth.ReplaceServerSessionAction
-import com.udnahc.immichgallery.domain.action.auth.ServerConfiguration
+import com.udnahc.immichgallery.data.repository.ServerSessionConfiguration
+import com.udnahc.immichgallery.data.repository.SessionStateRepository
+import com.udnahc.immichgallery.domain.action.auth.ServerScopedImageCache
+import com.udnahc.immichgallery.domain.action.auth.ServerScopedStateClearer
 import com.udnahc.immichgallery.domain.usecase.auth.GetApiKeyUseCase
 import com.udnahc.immichgallery.domain.usecase.auth.GetServerUrlUseCase
 import com.udnahc.immichgallery.domain.usecase.auth.ValidateServerUseCase
@@ -54,7 +57,7 @@ class LoginViewModelTest {
     @Test
     fun submissionLocksTheCapturedPairBeforeDispatchAndThroughoutValidation() = runTest(dispatcher.scheduler) {
         val validation = CompletableDeferred<Unit>()
-        val submitted = mutableListOf<ServerConfiguration>()
+        val submitted = mutableListOf<ServerSessionConfiguration>()
         val fixture = fixture(validation, submitted)
         val viewModel = fixture.viewModel
         viewModel.updateServerUrl("https://submitted.example/")
@@ -76,7 +79,7 @@ class LoginViewModelTest {
         validation.complete(Unit)
         advanceUntilIdle()
 
-        assertEquals(listOf(ServerConfiguration("https://submitted.example", "submitted-key")), submitted)
+        assertEquals(listOf(ServerSessionConfiguration("https://submitted.example", "submitted-key")), submitted)
         assertEquals("https://submitted.example", fixture.configuration.getServerUrl())
         assertEquals("submitted-key", fixture.configuration.getApiKey())
         assertTrue(viewModel.state.value.isLoggedIn)
@@ -86,7 +89,7 @@ class LoginViewModelTest {
     @Test
     fun failedSubmissionUnlocksEditingAndNewRetryUsesNewPair() = runTest(dispatcher.scheduler) {
         val validation = CompletableDeferred<Unit>()
-        val submitted = mutableListOf<ServerConfiguration>()
+        val submitted = mutableListOf<ServerSessionConfiguration>()
         val fixture = fixture(validation, submitted, failFirst = true)
         val viewModel = fixture.viewModel
         viewModel.updateServerUrl("https://first.example")
@@ -114,10 +117,31 @@ class LoginViewModelTest {
         assertEquals(2, submitted.size)
     }
 
+    @Test
+    fun retryClearsPermissionSettingsWhilePendingAndAfterConnectionFailure() = runTest(dispatcher.scheduler) {
+        val validation = CompletableDeferred<Unit>()
+        val viewModel = fixture(validation, mutableListOf(), failFirst = true, denyFirst = true).viewModel
+        viewModel.updateServerUrl("https://immich.example")
+        viewModel.updateApiKey("key")
+        viewModel.login()
+        advanceUntilIdle()
+        assertEquals(LoginUiMessage.LocalNetworkPermissionDenied, viewModel.state.value.error)
+        assertTrue(viewModel.state.value.canOpenLocalNetworkSettings)
+
+        viewModel.login()
+        assertFalse(viewModel.state.value.canOpenLocalNetworkSettings)
+        validation.complete(Unit)
+        advanceUntilIdle()
+
+        assertEquals(LoginUiMessage.ConnectionFailed, viewModel.state.value.error)
+        assertFalse(viewModel.state.value.canOpenLocalNetworkSettings)
+    }
+
     private fun fixture(
         validation: CompletableDeferred<Unit>,
-        submitted: MutableList<ServerConfiguration>,
-        failFirst: Boolean = false
+        submitted: MutableList<ServerSessionConfiguration>,
+        failFirst: Boolean = false,
+        denyFirst: Boolean = false
     ): Fixture {
         val configuration = ServerConfigRepository(TestSettings())
         val client = HttpClientFactory.create(MockEngine.create {
@@ -128,7 +152,7 @@ class LoginViewModelTest {
                 if (request.url.encodedPath == "/api/server/ping") {
                     respond("{}", headers = headersOf(HttpHeaders.ContentType, "application/json"))
                 } else {
-                    submitted += ServerConfiguration(
+                    submitted += ServerSessionConfiguration(
                         "${request.url.protocol.name}://${request.url.host}",
                         request.headers["x-api-key"].orEmpty()
                     )
@@ -142,20 +166,21 @@ class LoginViewModelTest {
             }
         }).also(clients::add)
         val controller = object : LocalNetworkAccessController {
-            override suspend fun ensureAccess(serverUrl: String) = LocalNetworkAccessResult.NotRequired
+            var denied = denyFirst
+            override suspend fun ensureAccess(serverUrl: String): LocalNetworkAccessResult {
+                if (!denied) return LocalNetworkAccessResult.NotRequired
+                denied = false
+                return LocalNetworkAccessResult.Denied
+            }
             override fun openAppSettings() = Unit
         }
         return Fixture(
             LoginViewModel(
                 validateServerUseCase = ValidateServerUseCase(AuthRepository(ImmichApiService(client, configuration))),
                 replaceServerSessionAction = ReplaceServerSessionAction(
-                    currentConfiguration = {
-                        ServerConfiguration(configuration.getServerUrl(), configuration.getApiKey())
-                    },
-                    mutate = { it() },
-                    rotateImageCache = { it() },
-                    clearServerState = {},
-                    replaceConfiguration = { configuration.replaceSession(it.serverUrl, it.apiKey) }
+                    configuration, SessionStateRepository(), object : ServerScopedImageCache {
+                        override suspend fun rotateAndClearAround(block: suspend () -> Unit) = block()
+                    }, ServerScopedStateClearer(emptyList())
                 ),
                 getServerUrlUseCase = GetServerUrlUseCase(configuration),
                 getApiKeyUseCase = GetApiKeyUseCase(configuration),

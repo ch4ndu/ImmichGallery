@@ -3,9 +3,7 @@ package com.udnahc.immichgallery.ui.util
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
 import androidx.compose.ui.input.pointer.pointerInput
@@ -20,8 +18,11 @@ fun Modifier.pinchToZoomRowHeight(
     bounds: RowHeightBounds,
     onHeightChanged: (Float) -> Unit
 ): Modifier = composed {
-    var zoomAccumulator by remember { mutableFloatStateOf(1f) }
-    pointerInput(currentHeight, bounds) {
+    val latestHeight by rememberUpdatedState(currentHeight)
+    val latestBounds by rememberUpdatedState(bounds)
+    val latestOnHeightChanged by rememberUpdatedState(onHeightChanged)
+    pointerInput(Unit) {
+        var zoomAccumulator = 1f
         awaitEachGesture {
             awaitFirstDown(requireUnconsumed = false)
             var previousDistance = 0f
@@ -34,14 +35,14 @@ fun Modifier.pinchToZoomRowHeight(
                         val zoom = dist / previousDistance
                         zoomAccumulator *= zoom
                         if (zoomAccumulator > ZOOM_STEP_THRESHOLD) {
-                            val newHeight = (currentHeight * ZOOM_IN_FACTOR)
-                                .coerceIn(bounds.min, bounds.max)
-                            onHeightChanged(newHeight)
+                            val newHeight = (latestHeight * ZOOM_IN_FACTOR)
+                                .coerceIn(latestBounds.min, latestBounds.max)
+                            latestOnHeightChanged(newHeight)
                             zoomAccumulator = 1f
                         } else if (zoomAccumulator < 1f / ZOOM_STEP_THRESHOLD) {
-                            val newHeight = (currentHeight * ZOOM_OUT_FACTOR)
-                                .coerceIn(bounds.min, bounds.max)
-                            onHeightChanged(newHeight)
+                            val newHeight = (latestHeight * ZOOM_OUT_FACTOR)
+                                .coerceIn(latestBounds.min, latestBounds.max)
+                            latestOnHeightChanged(newHeight)
                             zoomAccumulator = 1f
                         }
                     }

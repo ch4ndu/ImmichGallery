@@ -93,6 +93,7 @@ interface DetailMosaicCacheDao {
             AND groupSize = :groupSize
             AND columnCount = :columnCount
             AND familiesKey = :familiesKey
+            AND assetFingerprint = :assetFingerprint
             AND availableWidthKey = :availableWidthKey
             AND cellHeightKey = :cellHeightKey
             AND maxRowHeightKey = :maxRowHeightKey
@@ -110,8 +111,42 @@ interface DetailMosaicCacheDao {
         cellHeightKey: Int,
         maxRowHeightKey: Int,
         spacingKey: Int,
-        geometryVersion: Int
+        geometryVersion: Int,
+        assetFingerprint: String
     ): DetailMosaicAggregateGeometryEntity?
+
+    @Transaction
+    suspend fun getArtifactsSnapshot(
+        ownerType: String,
+        ownerId: String,
+        groupSize: String,
+        columnCount: Int,
+        familiesKey: String,
+        availableWidthKey: Int,
+        cellHeightKey: Int,
+        maxRowHeightKey: Int,
+        spacingKey: Int,
+        displayVersion: Int,
+        geometryVersion: Int,
+        assetFingerprint: String?
+    ): DetailMosaicArtifactRows =
+        DetailMosaicArtifactRows(
+            assignments = getAssignments(ownerType, ownerId, groupSize, columnCount, familiesKey),
+            displayCache = getDisplayCache(
+                ownerType, ownerId, groupSize, columnCount, familiesKey,
+                availableWidthKey, cellHeightKey, maxRowHeightKey, spacingKey, displayVersion
+            ),
+            sectionGeometry = getSectionGeometry(
+                ownerType, ownerId, groupSize, columnCount, familiesKey,
+                availableWidthKey, cellHeightKey, maxRowHeightKey, spacingKey, geometryVersion
+            ),
+            aggregateGeometry = assetFingerprint?.let {
+                getAggregateGeometry(
+                    ownerType, ownerId, groupSize, columnCount, familiesKey,
+                    availableWidthKey, cellHeightKey, maxRowHeightKey, spacingKey, geometryVersion, it
+                )
+            }
+        )
 
     @Upsert
     suspend fun upsertAssignments(rows: List<DetailMosaicAssignmentEntity>)
@@ -237,3 +272,10 @@ interface DetailMosaicCacheDao {
         clearAllAggregateGeometry()
     }
 }
+
+data class DetailMosaicArtifactRows(
+    val assignments: List<DetailMosaicAssignmentEntity>,
+    val displayCache: List<DetailMosaicDisplayCacheEntity>,
+    val sectionGeometry: List<DetailMosaicSectionGeometryEntity>,
+    val aggregateGeometry: DetailMosaicAggregateGeometryEntity?
+)

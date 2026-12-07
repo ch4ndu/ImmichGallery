@@ -39,6 +39,8 @@ import kotlinx.coroutines.IO
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
@@ -361,8 +363,10 @@ class PrepareTimelineMosaicCacheAction(
             maxRowHeight = request.maxRowHeight,
             enabledFamilies = request.enabledFamilies
         )
+        val context = currentCoroutineContext()
         return when (val result = mosaicRenderEngine.computeSection(
             request = sectionRequest,
+            shouldContinue = { context.ensureActive() },
             onProgressChunk = { chunk ->
                 onProgressChunk(
                     TimelineMosaicProgressChunk(

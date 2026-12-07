@@ -1,6 +1,10 @@
 package com.udnahc.immichgallery.domain.model
 
 import androidx.compose.runtime.Immutable
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -68,6 +72,12 @@ data class MosaicLayoutSpec(
     val cellHeight: Float
 )
 
+internal fun MosaicLayoutSpec.hasValidGeometry(spacing: Float): Boolean =
+    columnCount in SUPPORTED_MOSAIC_COLUMN_COUNTS &&
+            availableWidth.isFinite() && availableWidth > 0f &&
+            cellHeight.isFinite() && cellHeight > 0f &&
+            spacing.isFinite() && spacing >= 0f
+
 @Immutable
 data class MosaicTileAssignment(
     val assetId: String,
@@ -104,7 +114,9 @@ fun nearestMosaicColumnCount(
     availableWidth: Float,
     targetRowHeight: Float
 ): Int {
-    if (availableWidth <= 0f || targetRowHeight <= 0f) return DEFAULT_GRID_COLUMN_COUNT
+    if (!availableWidth.isFinite() || availableWidth <= 0f ||
+        !targetRowHeight.isFinite() || targetRowHeight <= 0f
+    ) return DEFAULT_GRID_COLUMN_COUNT
     // Mosaic treats the row-height preference as a density hint. The resolved
     // column count then defines the real cell height used by bands, placeholders,
     // and fallback rows. This keeps Mosaic available at dense zoom levels where
@@ -118,7 +130,9 @@ fun mosaicLayoutSpecFor(
     availableWidth: Float,
     targetRowHeight: Float
 ): MosaicLayoutSpec? {
-    if (availableWidth <= 0f || targetRowHeight <= 0f) return null
+    if (!availableWidth.isFinite() || availableWidth <= 0f ||
+        !targetRowHeight.isFinite() || targetRowHeight <= 0f
+    ) return null
     val columnCount = nearestMosaicColumnCount(availableWidth, targetRowHeight)
     if (columnCount !in SUPPORTED_MOSAIC_COLUMN_COUNTS) return null
     return MosaicLayoutSpec(
@@ -132,7 +146,7 @@ fun mosaicLayoutSpecForColumnCount(
     availableWidth: Float,
     columnCount: Int
 ): MosaicLayoutSpec? {
-    if (availableWidth <= 0f || columnCount !in SUPPORTED_MOSAIC_COLUMN_COUNTS) return null
+    if (!availableWidth.isFinite() || availableWidth <= 0f || columnCount !in SUPPORTED_MOSAIC_COLUMN_COUNTS) return null
     return MosaicLayoutSpec(
         columnCount = columnCount,
         availableWidth = availableWidth,
@@ -180,7 +194,7 @@ fun mosaicFallbackMinRowHeight(
     // look accidental and tiny. The median valid band height gives a stable
     // local reference without letting one extreme band dominate the fallback.
     val representativeBandHeight = mosaicBandHeights
-        .filter { it > 0f }
+        .filter { it.isFinite() && it > 0f }
         .sorted()
         .let { heights ->
             when {
@@ -205,7 +219,7 @@ fun mosaicFallbackRowMinHeight(
     maxRowHeight: Float = Float.MAX_VALUE
 ): Float {
     val mixedFloor = realMosaicBandHeights
-        .filter { it > 0f }
+        .filter { it.isFinite() && it > 0f }
         .sorted()
         .let { heights ->
             when {
@@ -235,7 +249,7 @@ fun buildMosaicAssignments(
     shouldContinue: () -> Unit = {}
 ): List<MosaicBandAssignment> {
     if (assets.size < MIN_MOSAIC_ASSETS ||
-        layoutSpec.columnCount !in SUPPORTED_MOSAIC_COLUMN_COUNTS ||
+        !layoutSpec.hasValidGeometry(spacing) || !bandHeightLimit.isFinite() || bandHeightLimit <= 0f ||
         enabledFamilies.isEmpty()
     ) return emptyList()
     /*
@@ -293,7 +307,8 @@ suspend fun buildMosaicAssignmentsWithProgress(
     shouldContinue: () -> Unit = {}
 ): List<MosaicBandAssignment> {
     if (assets.size < MIN_MOSAIC_ASSETS ||
-        layoutSpec.columnCount !in SUPPORTED_MOSAIC_COLUMN_COUNTS ||
+        !layoutSpec.hasValidGeometry(spacing) || !displayLayoutSpec.hasValidGeometry(spacing) ||
+        !bandHeightLimit.isFinite() || bandHeightLimit <= 0f || !maxRowHeight.isFinite() || maxRowHeight <= 0f ||
         enabledFamilies.isEmpty()
     ) return emptyList()
     val checkpoint = resumeCheckpoint?.takeIf { it.isValidFor(assets) }
@@ -303,17 +318,33 @@ suspend fun buildMosaicAssignmentsWithProgress(
     var chunkStartIndex = checkpoint?.chunkStartIndex ?: 0
     var lastEmittedBandCount = checkpoint?.lastEmittedBandCount ?: 0
     val width = layoutSpec.columnCount * MOSAIC_CANONICAL_CELL_SIZE
-    fun currentCheckpoint(): MosaicAssignmentCheckpoint =
+    val context = currentCoroutineContext()
+    fun checkActive() {
+        shouldContinue()
+        context.ensureActive()
+    }
+    fun currentCheckpoint(
+        nextChunkStart: Int = chunkStartIndex,
+        emittedBandCount: Int = lastEmittedBandCount
+    ): MosaicAssignmentCheckpoint =
         MosaicAssignmentCheckpoint(
             assignments = assignments.toList(),
             sourceIndex = sourceIndex,
             bandIndex = bandIndex,
-            chunkStartIndex = chunkStartIndex,
-            lastEmittedBandCount = lastEmittedBandCount
+            chunkStartIndex = nextChunkStart,
+            lastEmittedBandCount = emittedBandCount
         )
+    suspend fun emitChunk(endExclusive: Int, chunkAssignments: List<MosaicBandAssignment>) {
+        // Consumers pair the checkpoint with the following chunk. Keep the previous cursor
+        // until delivery succeeds so interruption can save the still-unpublished range.
+        onCheckpoint(currentCheckpoint(endExclusive, assignments.size))
+        onProgressChunk(MosaicAssignmentProgressChunk(chunkStartIndex, endExclusive, chunkAssignments))
+        chunkStartIndex = endExclusive
+        lastEmittedBandCount = assignments.size
+    }
     try {
         while (sourceIndex <= assets.size - MIN_MOSAIC_ASSETS) {
-            shouldContinue()
+            checkActive()
             val candidate = bestCandidate(
                 assets = assets,
                 sourceStartIndex = sourceIndex,
@@ -322,7 +353,7 @@ suspend fun buildMosaicAssignmentsWithProgress(
                 spacing = spacing,
                 bandHeightLimit = bandHeightLimit,
                 enabledFamilies = enabledFamilies,
-                shouldContinue = shouldContinue
+                shouldContinue = ::checkActive
             )
             if (candidate != null) {
                 assignments.add(candidate.assignment)
@@ -344,42 +375,27 @@ suspend fun buildMosaicAssignmentsWithProgress(
                             maxRowHeight = maxRowHeight
                         )
                     ) {
-                        val emittedStartIndex = chunkStartIndex
-                        chunkStartIndex = chunkEndIndex
-                        lastEmittedBandCount = assignments.size
-                        onCheckpoint(currentCheckpoint())
-                        onProgressChunk(
-                            MosaicAssignmentProgressChunk(
-                                sourceStartIndex = emittedStartIndex,
-                                sourceEndExclusive = chunkEndIndex,
-                                assignments = chunkAssignments
-                            )
-                        )
+                        emitChunk(chunkEndIndex, chunkAssignments)
                     }
                 }
             } else {
                 sourceIndex += 1
             }
         }
+        checkActive()
         val remainingAssignments = assignments.drop(lastEmittedBandCount)
         val remainingEndIndex = remainingAssignments.lastOrNull()
             ?.let { it.sourceStartIndex + it.sourceCount }
         if (remainingAssignments.isNotEmpty() && remainingEndIndex != null && remainingEndIndex > chunkStartIndex) {
-            val emittedStartIndex = chunkStartIndex
-            chunkStartIndex = remainingEndIndex
-            lastEmittedBandCount = assignments.size
-            onCheckpoint(currentCheckpoint())
-            onProgressChunk(
-                MosaicAssignmentProgressChunk(
-                    sourceStartIndex = emittedStartIndex,
-                    sourceEndExclusive = remainingEndIndex,
-                    assignments = remainingAssignments
-                )
-            )
+            emitChunk(remainingEndIndex, remainingAssignments)
         }
         return assignments
     } catch (e: Exception) {
-        onCheckpoint(currentCheckpoint())
+        try {
+            withContext(NonCancellable) { onCheckpoint(currentCheckpoint()) }
+        } catch (checkpointError: Exception) {
+            if (checkpointError !== e) e.addSuppressed(checkpointError)
+        }
         throw e
     }
 }
@@ -433,7 +449,9 @@ fun buildPhotoGridItemsWithMosaic(
 ): List<PhotoGridDisplayItem> {
     @Suppress("UNUSED_VARIABLE")
     val legacyFallbackPolicy = promoteWideImages to minCompleteRowPhotos
-    if (assets.isEmpty() || layoutSpec.availableWidth <= 0f) return emptyList()
+    if (assets.isEmpty() || !layoutSpec.hasValidGeometry(spacing) ||
+        !maxRowHeight.isFinite() || maxRowHeight <= 0f
+    ) return emptyList()
     /*
      * Rendering is intentionally more defensive than assignment. Assignments
      * can be produced by previous async work and then consumed after dimensions,
@@ -588,9 +606,17 @@ fun buildFallbackMosaicRows(
     maxRowHeight: Float,
     minCompleteRowHeight: Float
 ): List<RowItem> {
-    if (sourceEndIndex <= sourceStartIndex) return emptyList()
+    if (sourceEndIndex <= sourceStartIndex || !availableWidth.isFinite() || availableWidth <= 0f ||
+        !targetRowHeight.isFinite() || targetRowHeight <= 0f || !maxRowHeight.isFinite() || maxRowHeight <= 0f ||
+        !spacing.isFinite() || spacing < 0f || !minCompleteRowHeight.isFinite() || minCompleteRowHeight < 0f
+    ) return emptyList()
+    val source = assets.subList(sourceStartIndex, sourceEndIndex)
+    // Preserve source coverage in fallback rows without passing invalid aspect ratios to row packing.
+    val rowAssets = if (source.any { !it.aspectRatio.isFinite() || it.aspectRatio <= 0f }) {
+        source.map { if (it.aspectRatio.isFinite() && it.aspectRatio > 0f) it else it.copy(aspectRatio = 1f) }
+    } else source
     return packIntoRows(
-        assets = assets.subList(sourceStartIndex, sourceEndIndex),
+        assets = rowAssets,
         bucketIndex = bucketIndex,
         sectionLabel = sectionLabel,
         availableWidth = availableWidth,
@@ -634,6 +660,7 @@ private fun bestCandidate(
         }
         if (templates.isEmpty()) continue
         val window = assets.subList(sourceStartIndex, sourceStartIndex + count)
+        if (window.any { !it.aspectRatio.isFinite() || it.aspectRatio <= 0f }) continue
         for (permutation in mosaicCandidatePermutations(window, count)) {
             shouldContinue()
             // permutation[slot] maps a template slot to a source asset. This is
@@ -726,7 +753,7 @@ private fun scoreCandidate(
     // Reject unusable geometry before comparing aesthetics. These thresholds
     // protect rendering from huge bands, tiny tap targets, and degenerate
     // templates produced by extreme aspect ratios.
-    if (height <= 0f || height > bandHeightLimit) return null
+    if (!height.isFinite() || height <= 0f || height > bandHeightLimit) return null
     if (!rectsFormValidBand(rects, width, height)) return null
     if (rects.any { it.width < MIN_TILE_SIZE || it.height < MIN_TILE_SIZE }) return null
     val area = rects.map { it.width * it.height }
@@ -756,6 +783,7 @@ private fun MosaicBandAssignment.toDisplayItem(
     if (orderedTiles.size != template.slotCount) return null
     val tileAssets =
         orderedTiles.map { assignment -> assetsById[assignment.assetId] ?: return null }
+    if (tileAssets.any { !it.aspectRatio.isFinite() || it.aspectRatio <= 0f }) return null
     val aspects = FloatArray(tileAssets.size) { index ->
         tileAssets[index].aspectRatio.coerceAtLeast(MIN_ASPECT_RATIO)
     }
@@ -797,7 +825,9 @@ private fun MosaicBandItem.isValidFor(layoutSpec: MosaicLayoutSpec): Boolean {
     // Validation is the final guardrail before a Mosaic band reserves assets in
     // the display list. Any failure falls back to justified rows, which is safer
     // than rendering overlapping tiles or a band far larger than nearby content.
-    if (bandHeight <= 0f || bandHeight > layoutSpec.cellHeight * MOSAIC_MAX_BAND_HEIGHT_TARGET_MULTIPLIER) return false
+    if (!bandHeight.isFinite() || bandHeight <= 0f ||
+        bandHeight > layoutSpec.cellHeight * MOSAIC_MAX_BAND_HEIGHT_TARGET_MULTIPLIER
+    ) return false
     if (tiles.any { it.width < MIN_TILE_SIZE || it.height < MIN_TILE_SIZE }) return false
     return rectsFormValidBand(
         rects = tiles.map { TileRect(it.visualOrder, it.x, it.y, it.width, it.height) },

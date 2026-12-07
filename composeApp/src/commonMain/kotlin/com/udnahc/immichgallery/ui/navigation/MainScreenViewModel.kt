@@ -24,6 +24,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import com.udnahc.immichgallery.ui.model.MainUiMessage
 
 @androidx.compose.runtime.Immutable
@@ -49,6 +50,8 @@ class MainScreenViewModel(
 
     private val _screenState = MutableStateFlow(MainScreenState())
     val screenState: StateFlow<MainScreenState> = _screenState.asStateFlow()
+    // A server-state clear can stop the poller while Main is still in the foreground.
+    private var monitoringActive = false
 
     val isServerOnline: StateFlow<Boolean> = getServerStatusUseCase()
     val timelineGroupSize: StateFlow<TimelineGroupSize> =
@@ -68,9 +71,15 @@ class MainScreenViewModel(
                 getViewConfigUseCase()
             )
 
-    fun startServerStatusMonitoring() = monitorServerStatusAction(viewModelScope)
+    fun startServerStatusMonitoring() {
+        monitoringActive = true
+        monitorServerStatusAction(viewModelScope)
+    }
 
-    fun stopServerStatusMonitoring() = stopServerStatusMonitoringAction()
+    fun stopServerStatusMonitoring() {
+        monitoringActive = false
+        stopServerStatusMonitoringAction()
+    }
 
     fun setTimelineGroupSize(size: TimelineGroupSize) {
         if (size == timelineGroupSize.value) return
@@ -88,14 +97,15 @@ class MainScreenViewModel(
             if (!current.acceptsNavigation) return
             if (_screenState.compareAndSet(current, current.copy(isLoggingOut = true, message = null))) break
         }
-        viewModelScope.launch(workerDispatcher) {
-            clearServerConfigAction().fold(
+        viewModelScope.launch {
+            withContext(workerDispatcher) { clearServerConfigAction() }.fold(
                 onSuccess = {
                     // Keep completion until navigation removes this Main owner, including
                     // collector gaps during host recreation or an outgoing transition.
                     _screenState.update { it.copy(isLoggingOut = false, logoutCompleted = true) }
                 },
                 onFailure = {
+                    if (monitoringActive) monitorServerStatusAction(viewModelScope)
                     _screenState.update {
                         it.copy(isLoggingOut = false, message = MainUiMessage.LogoutFailed)
                     }

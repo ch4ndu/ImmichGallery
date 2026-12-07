@@ -43,6 +43,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -58,6 +59,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.IntOffset
+import androidx.navigation.NavGraphBuilder
 import androidx.navigation.NavHostController
 import androidx.navigation.NavDestination.Companion.hasRoute
 import androidx.navigation.NavDestination.Companion.hierarchy
@@ -68,6 +70,7 @@ import androidx.navigation.compose.rememberNavController
 import com.udnahc.immichgallery.LocalAppActive
 import com.udnahc.immichgallery.domain.model.TimelineGroupSize
 import com.udnahc.immichgallery.domain.model.ViewConfig
+import com.udnahc.immichgallery.ui.component.MosaicSettingsDialog
 import com.udnahc.immichgallery.ui.component.MosaicViewConfigMenuItem
 import com.udnahc.immichgallery.ui.component.mosaicColumnOptionsForWindow
 import com.udnahc.immichgallery.ui.screen.album.AlbumListScreen
@@ -136,12 +139,12 @@ fun MainScreen(
     onLogoutFailed: () -> Unit = {}
 ) {
     val isAppActive = LocalAppActive.current
-    DisposableEffect(viewModel, isAppActive) {
-        if (isAppActive) viewModel.startServerStatusMonitoring()
+    val screenState by viewModel.screenState.collectAsState()
+    DisposableEffect(viewModel, isAppActive, screenState.acceptsNavigation) {
+        if (isAppActive && screenState.acceptsNavigation) viewModel.startServerStatusMonitoring()
         onDispose { viewModel.stopServerStatusMonitoring() }
     }
     val isServerOnline by viewModel.isServerOnline.collectAsState()
-    val screenState by viewModel.screenState.collectAsState()
     val snackbarHostState = remember { SnackbarHostState() }
     val logoutMessage = screenState.message.asTextOrNull()
 
@@ -198,32 +201,13 @@ fun MainScreen(
         null
     }
 
-    // Per-tab refresh callbacks and syncing state — set by each screen
-    var tabRefreshCallback by remember { mutableStateOf<(() -> Unit)?>(null) }
-    var timelineMosaicPrepareCallback by remember {
-        mutableStateOf<(suspend (ViewConfig) -> Result<Unit>)?>(null)
-    }
+    val tabCallbacks = remember { mutableStateMapOf<String, TabShellCallbacks>() }
+    val activeTab = navBackStackEntry?.id?.let(tabCallbacks::get)
     var timelineDateNavigationActions by remember {
         mutableStateOf<TimelineDateNavigationActions?>(null)
     }
     val onTimelineDateNavigationActions = remember {
         { actions: TimelineDateNavigationActions? -> timelineDateNavigationActions = actions }
-    }
-    var tabIsSyncing by remember { mutableStateOf(false) }
-    var timelineColdSyncBlocking by remember { mutableStateOf(false) }
-    val onTabRefreshCallback = remember {
-        { callback: (() -> Unit)? -> tabRefreshCallback = callback }
-    }
-    val onTabSyncingState = remember {
-        { syncing: Boolean -> tabIsSyncing = syncing }
-    }
-    val onTimelineColdSyncBlockingState = remember {
-        { blocking: Boolean -> timelineColdSyncBlocking = blocking }
-    }
-    val onTimelineMosaicPrepareCallback = remember {
-        { callback: (suspend (ViewConfig) -> Result<Unit>)? ->
-            timelineMosaicPrepareCallback = callback
-        }
     }
     val onOverlayActiveChange = remember {
         { active: Boolean -> overlayActive = active }
@@ -241,7 +225,7 @@ fun MainScreen(
     )
 
     val barColor = MaterialTheme.colorScheme.background.copy(alpha = BAR_ALPHA)
-    val showShellOverlays = !overlayActive && !(isTimelineTab && timelineColdSyncBlocking)
+    val showShellOverlays = !overlayActive && !(isTimelineTab && activeTab?.coldSyncBlocking == true)
 
     Box(modifier = Modifier.fillMaxSize()) {
         MainTabNavHost(
@@ -258,10 +242,7 @@ fun MainScreen(
             onMemoriesClick = {
                 if (viewModel.screenState.value.acceptsNavigation) onMemoriesClick()
             },
-            onRefreshCallback = onTabRefreshCallback,
-            onSyncingState = onTabSyncingState,
-            onColdSyncBlockingState = onTimelineColdSyncBlockingState,
-            onMosaicPrepareCallback = onTimelineMosaicPrepareCallback,
+            tabCallbacks = tabCallbacks,
             onDateNavigationActions = onTimelineDateNavigationActions,
             onShowInTimeline = onShowInTimeline?.let { showDate ->
                 { date -> if (viewModel.screenState.value.acceptsNavigation) showDate(date) }
@@ -277,9 +258,9 @@ fun MainScreen(
             barColor = barColor,
             visible = showShellOverlays,
             isServerOnline = isServerOnline,
-            isSyncing = tabIsSyncing,
+            isSyncing = activeTab?.syncing == true,
             showRefresh = !isExploreTab,
-            onRefresh = { tabRefreshCallback?.invoke() },
+            onRefresh = { activeTab?.refresh?.invoke() },
             onLogout = {
                 timelineDateNavigationActions?.cancel()
                 onLogoutStarted()
@@ -287,9 +268,13 @@ fun MainScreen(
             },
             logoutEnabled = screenState.acceptsNavigation,
             mosaicViewConfig = timelineViewConfig,
-            onMosaicViewConfigChanged = viewModel::setViewConfig,
+            onMosaicViewConfigChanged = { viewModel.setViewConfig(it) },
             onPrepareMosaicViewConfig = { config ->
-                timelineMosaicPrepareCallback?.invoke(config) ?: Result.success(Unit)
+                if (!config.cacheMosaicResults || !config.mosaicEnabled) {
+                    Result.success(Unit)
+                } else {
+                    activeTab?.prepareMosaic?.invoke(config) ?: Result.failure(IllegalStateException("Timeline is unavailable"))
+                }
             },
             timelineGroupSize = timelineGroupSize,
             timelineGroupEnabled = timelineViewConfig?.mosaicEnabled != true,
@@ -307,6 +292,29 @@ fun MainScreen(
     }
 }
 
+internal class TabShellCallbacks {
+    var refresh by mutableStateOf<(() -> Unit)?>(null)
+    var syncing by mutableStateOf(false)
+    var coldSyncBlocking by mutableStateOf(false)
+    var prepareMosaic by mutableStateOf<(suspend (ViewConfig) -> Result<Unit>)?>(null)
+}
+
+internal inline fun <reified T : Any> NavGraphBuilder.tabWithShellCallbacks(
+    entries: MutableMap<String, TabShellCallbacks>,
+    crossinline content: @Composable (TabShellCallbacks) -> Unit
+) {
+    composable<T> { entry ->
+        val callbacks = remember(entry.id) { TabShellCallbacks() }
+        DisposableEffect(entries, entry.id) {
+            entries[entry.id] = callbacks
+            onDispose {
+                if (entries[entry.id] === callbacks) entries.remove(entry.id)
+            }
+        }
+        content(callbacks)
+    }
+}
+
 @Composable
 private fun MainTabNavHost(
     navController: NavHostController,
@@ -314,10 +322,7 @@ private fun MainTabNavHost(
     onPersonClick: (String, String) -> Unit,
     onFavoritesClick: () -> Unit,
     onMemoriesClick: () -> Unit,
-    onRefreshCallback: (((() -> Unit)?) -> Unit),
-    onSyncingState: (Boolean) -> Unit,
-    onColdSyncBlockingState: (Boolean) -> Unit,
-    onMosaicPrepareCallback: (((suspend (ViewConfig) -> Result<Unit>)?) -> Unit),
+    tabCallbacks: MutableMap<String, TabShellCallbacks>,
     onOverlayActiveChange: (Boolean) -> Unit,
     onDateNavigationActions: (TimelineDateNavigationActions?) -> Unit,
     onShowInTimeline: ((LocalDate) -> Unit)?
@@ -326,30 +331,30 @@ private fun MainTabNavHost(
         navController = navController,
         startDestination = TimelineRoute
     ) {
-        composable<TimelineRoute> {
+        tabWithShellCallbacks<TimelineRoute>(tabCallbacks) { callbacks ->
             TimelineScreen(
                 onPersonClick = onPersonClick,
-                onRefreshCallback = onRefreshCallback,
-                onSyncingState = onSyncingState,
-                onColdSyncBlockingState = onColdSyncBlockingState,
-                onMosaicPrepareCallback = onMosaicPrepareCallback,
+                onRefreshCallback = { callbacks.refresh = it },
+                onSyncingState = { callbacks.syncing = it },
+                onColdSyncBlockingState = { callbacks.coldSyncBlocking = it },
+                onMosaicPrepareCallback = { callbacks.prepareMosaic = it },
                 onDateNavigationActions = onDateNavigationActions,
                 onShowInTimeline = onShowInTimeline,
                 onOverlayActiveChange = onOverlayActiveChange,
             )
         }
-        composable<AlbumsRoute> {
+        tabWithShellCallbacks<AlbumsRoute>(tabCallbacks) { callbacks ->
             AlbumListScreen(
                 onAlbumClick = onAlbumClick,
-                onRefreshCallback = onRefreshCallback,
-                onSyncingState = onSyncingState
+                onRefreshCallback = { callbacks.refresh = it },
+                onSyncingState = { callbacks.syncing = it }
             )
         }
-        composable<PeopleRoute> {
+        tabWithShellCallbacks<PeopleRoute>(tabCallbacks) { callbacks ->
             PeopleScreen(
                 onPersonClick = onPersonClick,
-                onRefreshCallback = onRefreshCallback,
-                onSyncingState = onSyncingState
+                onRefreshCallback = { callbacks.refresh = it },
+                onSyncingState = { callbacks.syncing = it }
             )
         }
         composable<ExploreRoute> {
@@ -379,7 +384,7 @@ private fun BoxScope.MainShellOverlays(
     onLogout: () -> Unit,
     logoutEnabled: Boolean,
     mosaicViewConfig: ViewConfig?,
-    onMosaicViewConfigChanged: (ViewConfig) -> Unit,
+    onMosaicViewConfigChanged: suspend (ViewConfig) -> Unit,
     onPrepareMosaicViewConfig: suspend (ViewConfig) -> Result<Unit>,
     timelineGroupSize: TimelineGroupSize,
     timelineGroupEnabled: Boolean,
@@ -453,15 +458,25 @@ internal fun TopBarOverlay(
     onLogout: () -> Unit,
     logoutEnabled: Boolean,
     mosaicViewConfig: ViewConfig? = null,
-    onMosaicViewConfigChanged: (ViewConfig) -> Unit = {},
+    onMosaicViewConfigChanged: suspend (ViewConfig) -> Unit = {},
     onPrepareMosaicViewConfig: suspend (ViewConfig) -> Result<Unit> = { Result.success(Unit) },
     dateNavigationActions: TimelineDateNavigationActions? = null,
     trailingContent: @Composable (() -> Unit)? = null
 ) {
     var showMenu by remember { mutableStateOf(false) }
+    var showSettings by remember(mosaicViewConfig != null) { mutableStateOf(false) }
     var showRefreshDialog by remember { mutableStateOf(false) }
     val mosaicColumnOptions = mosaicColumnOptionsForWindow()
 
+    if (showSettings && mosaicViewConfig != null) {
+        MosaicSettingsDialog(
+            viewConfig = mosaicViewConfig,
+            mosaicColumnOptions = mosaicColumnOptions,
+            onViewConfigChanged = onMosaicViewConfigChanged,
+            onPrepareViewConfig = onPrepareMosaicViewConfig,
+            onDismiss = { showSettings = false }
+        )
+    }
     if (showRefreshDialog) {
         AlertDialog(
             onDismissRequest = { showRefreshDialog = false },
@@ -591,9 +606,7 @@ internal fun TopBarOverlay(
                     if (mosaicViewConfig != null) {
                         MosaicViewConfigMenuItem(
                             viewConfig = mosaicViewConfig,
-                            mosaicColumnOptions = mosaicColumnOptions,
-                            onViewConfigChanged = onMosaicViewConfigChanged,
-                            onPrepareViewConfig = onPrepareMosaicViewConfig,
+                            onOpenSettings = { showSettings = true },
                             onDismissMenu = { showMenu = false }
                         )
                     }

@@ -26,7 +26,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.ContentScale
@@ -109,8 +108,7 @@ fun AlbumListContent(
                     modifier = Modifier.fillMaxSize()
                 ) {
                     items(state.albums, key = { it.id }) { album ->
-                        val onClick = remember(album.id) { { onAlbumClick(album.id) } }
-                        AlbumCard(album = album, onClick = onClick)
+                        AlbumCard(album = album, onClick = { onAlbumClick(album.id) })
                     }
                 }
             }
@@ -143,7 +141,7 @@ private fun AlbumCard(
             if (LocalAppActive.current) {
                 AdaptiveThumbnail(
                     source = ThumbnailSource(album.thumbnailUrl.orEmpty()),
-                    contentDescription = album.name,
+                    contentDescription = null,
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.fillMaxWidth().aspectRatio(1f)
                 )

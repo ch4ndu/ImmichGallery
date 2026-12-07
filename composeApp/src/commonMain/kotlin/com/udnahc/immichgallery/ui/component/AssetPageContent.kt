@@ -41,6 +41,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -54,6 +55,7 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onGloballyPositioned
@@ -69,6 +71,8 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import coil3.Image
+import coil3.PlatformContext
 import coil3.compose.AsyncImage
 import coil3.compose.LocalPlatformContext
 import coil3.request.ImageRequest
@@ -158,6 +162,19 @@ internal data class StillImageLoadState(
     val requestIdentity: StillImageRequestIdentity
         get() = StillImageRequestIdentity(url = url, retryNonce = retryNonce)
 }
+
+internal fun StillImageLoadState.imageRequest(
+    context: PlatformContext,
+    placeholder: (ImageRequest) -> Image?
+): ImageRequest =
+    ImageRequest.Builder(context)
+        .data(url)
+        .placeholder(placeholder)
+        .apply {
+            if (retryNonce > 0) memoryCacheKeyExtra("detailRetryNonce", retryNonce.toString())
+        }
+        .crossfade(IMAGE_CROSSFADE_MS)
+        .build()
 
 internal data class StillImageRequestIdentity(
     val url: String,
@@ -307,7 +324,7 @@ internal fun AssetPage(
                     animatedVisibilityScope = animatedVisibilityScope,
                     dragTransform = dragTransform,
                     effectiveCoverThumbnail = effectiveCoverThumbnail,
-                    fullImageAlpha = fullImageAlpha.value,
+                    fullImageAlpha = fullImageAlpha.asState(),
                     isTransitionActive = isTransitionActive,
                     onZoomStateChanged = onZoomStateChanged
                 )
@@ -347,7 +364,7 @@ private fun StillAssetPage(
     animatedVisibilityScope: AnimatedVisibilityScope?,
     dragTransform: PhotoDragTransform,
     effectiveCoverThumbnail: Boolean,
-    fullImageAlpha: Float,
+    fullImageAlpha: State<Float>,
     isTransitionActive: Boolean,
     onZoomStateChanged: ((Boolean) -> Unit)?
 ) {
@@ -406,7 +423,7 @@ private fun StillAssetPage(
                     },
                     onTap = onTap,
                     zoomState = zoomState,
-                    modifier = Modifier.alpha(fullImageAlpha)
+                    modifier = Modifier.graphicsLayer { alpha = fullImageAlpha.value }
                 )
             }
         }
@@ -434,7 +451,7 @@ private fun StillAssetPage(
                 },
                 onTap = onTap,
                 zoomState = zoomState,
-                modifier = Modifier.alpha(fullImageAlpha)
+                modifier = Modifier.graphicsLayer { alpha = fullImageAlpha.value }
             )
         }
     }
@@ -537,7 +554,7 @@ internal fun SlideshowAssetPage(
                 val placeholderKey = remember(presentation, asset) {
                     presentation?.presented(asset.thumbnailSource())?.key?.key ?: asset.thumbnailCacheKey
                 }
-                KenBurnsImage(url = imageUrl,
+                KenBurnsImage(request = stillRequest,
                     progress = { if (request != null) progress() else outgoing?.progress ?: 0f },
                     motionEnabled = slideshowConfig?.motion == SlideshowMotion.PAN_AND_ZOOM,
                     thumbnailCacheKey = placeholderKey,
@@ -1009,7 +1026,6 @@ private fun ImageContent(
     modifier: Modifier = Modifier
 ) {
     val requestIdentity = loadState.requestIdentity
-    log.d { "ImageContent: loading <redacted>" }
 
     val context = LocalPlatformContext.current
     val environment = thumbnailEnvironment()
@@ -1017,15 +1033,10 @@ private fun ImageContent(
     val presentation = LocalThumbnailPresentation.current
     val sizes = rememberUpdatedState(environment.sizes)
     val imageRequest = remember(context, url, thumbnailSource, presentation, loader, loadState.retryNonce) {
-        ImageRequest.Builder(context)
-            .data(url)
-            .placeholder {
-                presentation?.presented(thumbnailSource)?.image
-                    ?: thumbnailSource.viewerFallback(sizes.value)?.cachedIn(loader)?.image
-            }
-            .memoryCacheKeyExtra("detailRetryNonce", loadState.retryNonce.toString())
-            .crossfade(IMAGE_CROSSFADE_MS)
-            .build()
+        loadState.imageRequest(context) {
+            presentation?.presented(thumbnailSource)?.image
+                ?: thumbnailSource.viewerFallback(sizes.value)?.cachedIn(loader)?.image
+        }
     }
 
     if (loadState.hasError) {
@@ -1077,8 +1088,6 @@ private fun VideoContent(
     onNormalControlsHoldChange: (ViewerChromeHold, Boolean) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    log.d { "VideoContent: loading video from <redacted>" }
-
     DisposableEffect(Unit) {
         onDispose {
             log.d { "VideoContent: disposing, restoring edge-to-edge" }

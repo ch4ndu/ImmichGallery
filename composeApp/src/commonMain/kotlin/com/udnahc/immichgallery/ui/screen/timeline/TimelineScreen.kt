@@ -95,8 +95,10 @@ import immichgallery.composeapp.generated.resources.date_group_month
 import immichgallery.composeapp.generated.resources.loading_timeline
 import immichgallery.composeapp.generated.resources.timeline_failed_tap_retry
 import immichgallery.composeapp.generated.resources.timeline_unknown_date
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import kotlinx.datetime.LocalDate
@@ -145,14 +147,23 @@ fun TimelineScreen(
     val buildError by viewModel.buildError.collectAsState()
     val listState = rememberLazyListState()
     val dismissScope = rememberCoroutineScope()
+    val refresh = remember(viewModel) { viewModel::refreshAll }
 
-    // Report refresh callback and syncing state to parent
-    LaunchedEffect(Unit) { onRefreshCallback { viewModel.refreshAll() } }
-    LaunchedEffect(state.isSyncing, isBuilding) { onSyncingState(state.isSyncing || isBuilding) }
-    LaunchedEffect(isBuilding) { onColdSyncBlockingState(isBuilding) }
-    LaunchedEffect(Unit) { onMosaicPrepareCallback(viewModel::prepareMosaicViewConfig) }
-    DisposableEffect(Unit) {
+    DisposableEffect(viewModel, onRefreshCallback, onSyncingState, onColdSyncBlockingState, onMosaicPrepareCallback) {
+        onRefreshCallback(refresh)
+        onMosaicPrepareCallback(viewModel::prepareMosaicViewConfig)
+        val reportState = dismissScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            combine(viewModel.state, viewModel.isBuilding) { timeline, blocking ->
+                (timeline.isSyncing || blocking) to blocking
+            }.distinctUntilChanged().collect { (syncing, blocking) ->
+                onSyncingState(syncing)
+                onColdSyncBlockingState(blocking)
+            }
+        }
         onDispose {
+            reportState.cancel()
+            onRefreshCallback(null)
+            onSyncingState(false)
             onColdSyncBlockingState(false)
             onMosaicPrepareCallback(null)
         }
@@ -163,7 +174,7 @@ fun TimelineScreen(
     // rows keep their current position so the shared-element source does not
     // jump when the row is already composed.
     val overlayReturnTarget = viewModel.overlayReturnTarget
-    LaunchedEffect(overlayReturnTarget) {
+    LaunchedEffect(viewModel, overlayReturnTarget) {
         val displayIndex = viewModel.getDisplayItemIndexForReturn(
             overlayReturnTarget?.assetId,
             overlayReturnTarget?.bucketTimeBucket
@@ -184,7 +195,7 @@ fun TimelineScreen(
         LoadingErrorContent(
             isLoading = false,
             error = buildError?.asText(),
-            onRetry = viewModel::refreshAll
+            onRetry = refresh
         ) {}
         return
     }
@@ -226,7 +237,7 @@ fun TimelineScreen(
                 datePickerYearRange = viewModel::datePickerYearRange,
                 onRetryBucket = viewModel::retryBucket,
                 onPhotoClick = onPhotoClick,
-                onRetry = viewModel::refreshAll,
+                onRetry = refresh,
                 onDismissBannerError = viewModel::dismissBannerError,
                 onDismissBannerSuccess = viewModel::dismissBannerSuccess,
                 sharedTransitionScope = this,
@@ -292,7 +303,7 @@ private fun TimelineColdSyncLoading(
 ) {
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val timelineMosaicColumnCount = mosaicColumnCount
-        LaunchedEffect(maxWidth, maxHeight, timelineMosaicColumnCount) {
+        LaunchedEffect(maxWidth, maxHeight, timelineMosaicColumnCount, onTimelineLayoutMetricsChanged) {
             onTimelineLayoutMetricsChanged(
                 maxWidth.value,
                 maxHeight.value,
@@ -357,9 +368,7 @@ fun TimelineContent(
         if (showOverlay) cancelDateNavigation()
     }
     val latestCancelDateNavigation by rememberUpdatedState(cancelDateNavigation)
-    val localizedBucketLabels = state.bucketDisplayLabels.map { label ->
-        timelineSectionLabelText(label, "")
-    }
+    val localizedBucketLabels = rememberLocalizedBucketLabels(state.bucketDisplayLabels)
     val labelProvider = remember(state.pageIndex, localizedBucketLabels) {
         { fraction: Float ->
             bucketIndexForTimelineFraction(state.pageIndex, fraction)
@@ -391,7 +400,7 @@ fun TimelineContent(
                 val fullGridHeight = maxHeight.value.coerceAtLeast(0f)
                 // Report available width to ViewModel for row packing
                 val timelineMosaicColumnCount = state.viewConfig.mosaicColumnCount
-                LaunchedEffect(maxWidth, fullGridHeight, timelineMosaicColumnCount) {
+                LaunchedEffect(maxWidth, fullGridHeight, timelineMosaicColumnCount, onTimelineLayoutMetricsChanged) {
                     onTimelineLayoutMetricsChanged(
                         maxWidth.value,
                         fullGridHeight,
@@ -940,6 +949,28 @@ private fun StickyHeaderOverlay(
                 style = MaterialTheme.typography.titleSmall,
                 color = MaterialTheme.colorScheme.onBackground
             )
+        }
+    }
+}
+
+@Composable
+private fun rememberLocalizedBucketLabels(labels: List<AssetGroupDisplayLabel>): List<String> {
+    val months = List(12) { localizedMonthName(it + 1) }
+    val monthFormat = stringResource(Res.string.date_group_month)
+    val dayFormat = stringResource(Res.string.date_group_day)
+    val unknown = stringResource(Res.string.timeline_unknown_date)
+    return remember(labels, months, monthFormat, dayFormat, unknown) {
+        labels.map { label ->
+            when (label) {
+                is AssetGroupDisplayLabel.Month -> monthFormat
+                    .replace("%1\$s", months.getOrElse(label.monthNumber - 1) { months.last() })
+                    .replace("%2\$d", label.year.toString())
+                is AssetGroupDisplayLabel.Day -> dayFormat
+                    .replace("%1\$d", label.date.day.toString())
+                    .replace("%2\$s", months[label.date.month.ordinal])
+                    .replace("%3\$d", label.date.year.toString())
+                AssetGroupDisplayLabel.UnknownDate -> unknown
+            }
         }
     }
 }

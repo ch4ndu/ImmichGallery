@@ -19,6 +19,7 @@ import com.udnahc.immichgallery.domain.model.TimelineMosaicGeometryRequest
 import com.udnahc.immichgallery.domain.model.TimelineMosaicPrecomputeResult
 import com.udnahc.immichgallery.ui.util.PlatformSyncActivityNotifier
 import com.udnahc.immichgallery.ui.util.SyncActivityTracker
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -27,6 +28,7 @@ import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
@@ -35,10 +37,15 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
+import kotlin.test.assertNotEquals
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class TimelineManualSyncActionTest {
+    private val requestIssuer by lazy {
+        TimelineManualSyncCoordinator(action(assetResults = emptyList()), syncActivityTracker())
+    }
+
     @Test
     fun noOpSyncReportsSuccessWithoutMosaicPrecompute() = runTest {
         var prepareCalls = 0
@@ -52,7 +59,7 @@ class TimelineManualSyncActionTest {
             }
         )
 
-        val result = action(request()).getOrThrow()
+        val result = action(issuedRequest()).getOrThrow()
 
         assertEquals(setOf("2026-05"), result.assetSyncResult.successfulBucketIds)
         assertEquals(emptySet(), result.assetSyncResult.changedBucketIds)
@@ -78,7 +85,7 @@ class TimelineManualSyncActionTest {
             clear = { clearedBuckets += it }
         )
 
-        val result = action(request()).getOrThrow()
+        val result = action(issuedRequest()).getOrThrow()
 
         assertEquals(setOf("2026-04"), result.bucketSyncResult.removedBucketIds)
         assertEquals(setOf("2026-05"), result.assetSyncResult.changedBucketIds)
@@ -109,7 +116,7 @@ class TimelineManualSyncActionTest {
             }
         )
 
-        val result = action(request())
+        val result = action(issuedRequest())
 
         assertEquals(failure, result.exceptionOrNull())
         assertEquals(listOf(setOf("2026-04")), clearedBuckets)
@@ -139,7 +146,7 @@ class TimelineManualSyncActionTest {
             }
         )
 
-        val result = action(request())
+        val result = action(issuedRequest())
 
         assertEquals(failure, result.exceptionOrNull())
         assertEquals(listOf(setOf("removed")), clearedBuckets)
@@ -187,7 +194,7 @@ class TimelineManualSyncActionTest {
         )
 
         val error = assertIs<TimelineAssetSyncCompatibilityException>(
-            action(request()).exceptionOrNull()
+            action(issuedRequest()).exceptionOrNull()
         )
 
         assertEquals(partialResult, error.partialResult)
@@ -241,7 +248,7 @@ class TimelineManualSyncActionTest {
         )
 
         val error = assertIs<TimelineAssetSyncCompatibilityException>(
-            action(request()).exceptionOrNull()
+            action(issuedRequest()).exceptionOrNull()
         )
 
         assertEquals(setOf("first", "retry-changed"), error.partialResult.successfulBucketIds)
@@ -268,7 +275,7 @@ class TimelineManualSyncActionTest {
             )
         )
 
-        val result = action(request()).getOrThrow()
+        val result = action(issuedRequest()).getOrThrow()
 
         assertEquals(setOf("a"), result.assetSyncResult.successfulBucketIds)
         assertEquals(setOf("b"), result.assetSyncResult.failedBucketIds)
@@ -294,8 +301,8 @@ class TimelineManualSyncActionTest {
             }
         )
 
-        val noGeometry = action(request(geometryRequest = null)).getOrThrow()
-        val withGeometry = action(request()).getOrThrow()
+        val noGeometry = action(issuedRequest(geometryRequest = null)).getOrThrow()
+        val withGeometry = action(issuedRequest()).getOrThrow()
 
         assertNull(noGeometry.mosaicPrecomputeResult)
         assertEquals(setOf("2026-05"), withGeometry.mosaicPrecomputeResult?.successfulBucketIds)
@@ -314,7 +321,7 @@ class TimelineManualSyncActionTest {
             ),
             sessionStateRepository = sessionStateRepository
         )
-        val oldSessionRequest = request()
+        val oldSessionRequest = issuedRequest(coordinator)
         val cancellationEvent = async(start = CoroutineStart.UNDISPATCHED) {
             coordinator.events.first { it is TimelineManualSyncEvent.SessionCancelled }
         }
@@ -331,6 +338,153 @@ class TimelineManualSyncActionTest {
     }
 
     @Test
+    fun cancellationAtSessionRegistrationIsRetainedBeforeRunRethrows() = runTest {
+        var actionCalls = 0
+        val session = SessionStateRepository()
+        val coordinator = TimelineManualSyncCoordinator(
+            action(assetResults = emptyList(), onSyncBuckets = { actionCalls++ }), syncActivityTracker(), session
+        )
+        val request = issuedRequest(coordinator)
+        val worker = launch {
+            // Enter with an already cancelled job so registration cannot enter the registered action.
+            coroutineContext.job.cancel(CancellationException("cancel at admission"))
+            assertFailsWith<CancellationException> { coordinator.run(request) }
+            val failure = assertIs<TimelineManualSyncEvent.Failed>(coordinator.terminalEvents.value[request.requestId])
+            assertEquals(request, failure.request)
+            assertIs<CancellationException>(failure.cause)
+        }
+        worker.join()
+        assertEquals(0, actionCalls)
+        assertEquals(0, session.registeredJobCount())
+        assertIs<TimelineManualSyncEvent.Failed>(coordinator.terminalEvents.first()[request.requestId])
+        coordinator.acknowledgeOrRetire(request.requestId)
+        assertTrue(coordinator.terminalEvents.value.isEmpty())
+    }
+
+    @Test
+    fun cancellationOfRegisteredActionIsRetainedBeforeRunRethrows() = runTest {
+        val entered = CompletableDeferred<Unit>()
+        val tracker = syncActivityTracker()
+        val coordinator = TimelineManualSyncCoordinator(
+            action(assetResults = emptyList(), onSyncBuckets = {
+                entered.complete(Unit)
+                awaitCancellation()
+            }), tracker
+        )
+        val request = issuedRequest(coordinator)
+        val worker = launch {
+            assertFailsWith<CancellationException> { coordinator.run(request) }
+            val failure = assertIs<TimelineManualSyncEvent.Failed>(coordinator.terminalEvents.value[request.requestId])
+            assertEquals(request, failure.request)
+            assertIs<CancellationException>(failure.cause)
+        }
+        entered.await()
+        assertEquals(1, tracker.activeCount.value)
+        worker.cancel(CancellationException("cancel registered sync"))
+        worker.join()
+        assertEquals(0, tracker.activeCount.value)
+        assertIs<TimelineManualSyncEvent.Failed>(coordinator.terminalEvents.first()[request.requestId])
+        coordinator.acknowledgeOrRetire(request.requestId)
+        assertTrue(coordinator.terminalEvents.value.isEmpty())
+    }
+
+    @Test
+    fun synchronousStartFailureOnlyWinsForAnUnclaimedLiveRequest() = runTest {
+        val release = CompletableDeferred<Unit>()
+        var actionCalls = 0
+        val coordinator = TimelineManualSyncCoordinator(
+            action(assetResults = listOf(TimelineAssetSyncResult(emptySet(), emptySet())), onSyncBuckets = {
+                if (++actionCalls == 1) release.await()
+            }),
+            syncActivityTracker()
+        )
+        val claimed = issuedRequest(coordinator)
+        val unclaimed = issuedRequest(coordinator)
+        val retired = issuedRequest(coordinator)
+        val running = async(start = CoroutineStart.UNDISPATCHED) { coordinator.run(claimed) }
+        assertTrue(coordinator.run(claimed).isFailure)
+        assertEquals(1, actionCalls)
+        val cause = IllegalStateException("platform start failed")
+        coordinator.reportStartFailureIfUnclaimed(claimed, cause)
+        coordinator.acknowledgeOrRetire(retired.requestId)
+        coordinator.reportStartFailureIfUnclaimed(retired, cause)
+        coordinator.reportStartFailureIfUnclaimed(unclaimed, cause)
+        coordinator.reportStartFailureIfUnclaimed(unclaimed, IllegalStateException("late callback"))
+
+        assertEquals(mapOf(unclaimed.requestId to TimelineManualSyncEvent.Failed(unclaimed, cause)), coordinator.terminalEvents.first())
+        release.complete(Unit)
+        val completed = running.await().getOrThrow()
+        assertEquals(TimelineManualSyncEvent.Completed(completed), coordinator.terminalEvents.value[claimed.requestId])
+        coordinator.acknowledgeOrRetire(unclaimed.requestId)
+        assertEquals(setOf(claimed.requestId), coordinator.terminalEvents.value.keys)
+        coordinator.retireRequests(listOf(claimed.requestId))
+        coordinator.reportStartFailureIfUnclaimed(claimed, cause)
+        assertTrue(coordinator.terminalEvents.value.isEmpty())
+    }
+
+    @Test
+    fun unstampedRunAndStartFailureLeaveTheIssuedRequestAvailableToItsCoordinator() = runTest {
+        var actionCalls = 0
+        val coordinator = TimelineManualSyncCoordinator(
+            action(
+                assetResults = listOf(TimelineAssetSyncResult(emptySet(), emptySet())),
+                onSyncBuckets = { actionCalls++ }
+            ),
+            syncActivityTracker()
+        )
+        val issued = issuedRequest(coordinator)
+        val unstamped = issued.copy(coordinatorInstanceId = "")
+
+        assertTrue(coordinator.run(unstamped).isFailure)
+        assertEquals(0, actionCalls)
+        assertTrue(coordinator.terminalEvents.value.isEmpty())
+
+        coordinator.reportStartFailureIfUnclaimed(unstamped, IllegalStateException("unstamped start failure"))
+        assertEquals(0, actionCalls)
+        assertTrue(coordinator.terminalEvents.value.isEmpty())
+
+        val completed = coordinator.run(issued).getOrThrow()
+        assertEquals(1, actionCalls)
+        assertEquals(issued, completed.request)
+        assertEquals(
+            mapOf(issued.requestId to TimelineManualSyncEvent.Completed(completed)),
+            coordinator.terminalEvents.value
+        )
+        coordinator.acknowledgeOrRetire(issued.requestId)
+    }
+
+    @Test
+    fun delayedRequestFromAnotherCoordinatorCannotClaimItsReusedId() = runTest {
+        val oldCoordinator = TimelineManualSyncCoordinator(action(assetResults = emptyList()), syncActivityTracker())
+        var actionCalls = 0
+        val newCoordinator = TimelineManualSyncCoordinator(
+            action(
+                assetResults = listOf(TimelineAssetSyncResult(emptySet(), emptySet())),
+                onSyncBuckets = { actionCalls++ }
+            ),
+            syncActivityTracker()
+        )
+        val delayed = issuedRequest(oldCoordinator)
+        val current = issuedRequest(newCoordinator)
+        assertEquals(1L, delayed.requestId)
+        assertEquals(delayed.requestId, current.requestId)
+        assertNotEquals(delayed.coordinatorInstanceId, current.coordinatorInstanceId)
+
+        assertTrue(newCoordinator.run(delayed).isFailure)
+        newCoordinator.reportStartFailureIfUnclaimed(delayed, IllegalStateException("delayed start failure"))
+        assertEquals(0, actionCalls)
+        assertTrue(newCoordinator.terminalEvents.value.isEmpty())
+
+        val completed = newCoordinator.run(current).getOrThrow()
+        assertEquals(current, completed.request)
+        assertEquals(TimelineManualSyncEvent.Completed(completed), newCoordinator.terminalEvents.value[current.requestId])
+        newCoordinator.acknowledgeOrRetire(current.requestId)
+        assertTrue(newCoordinator.run(current).isFailure)
+        assertEquals(1, actionCalls)
+        assertTrue(newCoordinator.terminalEvents.value.isEmpty())
+    }
+
+    @Test
     fun closedAdmissionEmitsTerminalEventAndRemainsCancellation() = runTest {
         val sessionStateRepository = SessionStateRepository()
         val coordinator = TimelineManualSyncCoordinator(
@@ -338,7 +492,7 @@ class TimelineManualSyncActionTest {
             syncActivityTracker = syncActivityTracker(),
             sessionStateRepository = sessionStateRepository
         )
-        val request = request()
+        val request = issuedRequest(coordinator)
         val mutationStarted = CompletableDeferred<Unit>()
         val releaseMutation = CompletableDeferred<Unit>()
         val mutation = launch {
@@ -383,7 +537,7 @@ class TimelineManualSyncActionTest {
             syncActivityTracker = syncActivityTracker(),
             sessionStateRepository = sessionStateRepository
         )
-        val request = request()
+        val request = issuedRequest(coordinator)
         val events = mutableListOf<TimelineManualSyncEvent>()
         val eventCollector = launch(start = CoroutineStart.UNDISPATCHED) {
             coordinator.events.take(2).toList(events)
@@ -416,7 +570,7 @@ class TimelineManualSyncActionTest {
     fun bufferedResultEventsRequireCurrentStampButCancellationCanUnwindFailedMutationOwner() = runTest {
         val sessionStateRepository = SessionStateRepository()
         val sessionOperationRunner = RunSessionOperationAction(sessionStateRepository)
-        val oldRequest = request(
+        val oldRequest = issuedRequest(
             sessionStamp = SessionOperationStamp(generation = 0L, ownerEpoch = 0L)
         )
         assertFailsWith<IllegalStateException> {
@@ -456,8 +610,8 @@ class TimelineManualSyncActionTest {
     fun terminalEventsMatchOnlyTheirActiveManualRequest() = runTest {
         val sessionStateRepository = SessionStateRepository()
         val sessionOperationRunner = RunSessionOperationAction(sessionStateRepository)
-        val firstRequest = request(requestId = 1L)
-        val sameSessionReplacement = request(requestId = 2L)
+        val firstRequest = issuedRequest()
+        val sameSessionReplacement = issuedRequest()
 
         assertFalse(
             TimelineManualSyncEvent.SessionCancelled(firstRequest)
@@ -471,8 +625,7 @@ class TimelineManualSyncActionTest {
         assertFailsWith<IllegalStateException> {
             sessionStateRepository.mutate { error("clear failed") }
         }
-        val nextGenerationRequest = request(
-            requestId = 3L,
+        val nextGenerationRequest = issuedRequest(
             sessionStamp = sessionOperationRunner.stampForOwner(ownerEpoch = 0L)
         )
 
@@ -490,7 +643,7 @@ class TimelineManualSyncActionTest {
     fun oldOwnerEventsAreIgnoredAfterSuccessfulSessionReplacement() = runTest {
         val sessionStateRepository = SessionStateRepository()
         val sessionOperationRunner = RunSessionOperationAction(sessionStateRepository)
-        val oldRequest = request(
+        val oldRequest = issuedRequest(
             sessionStamp = SessionOperationStamp(generation = 0L, ownerEpoch = 0L)
         )
         sessionStateRepository.mutate {}
@@ -517,7 +670,7 @@ class TimelineManualSyncActionTest {
     fun cancellationWaitsForMutationOutcomeBeforeResumingOwnerWork() = runTest {
         val sessionStateRepository = SessionStateRepository()
         val sessionOperationRunner = RunSessionOperationAction(sessionStateRepository)
-        val oldRequest = request()
+        val oldRequest = issuedRequest()
         val mutationStarted = CompletableDeferred<Unit>()
         val releaseMutation = CompletableDeferred<Unit>()
         val mutation = launch {
@@ -555,7 +708,7 @@ class TimelineManualSyncActionTest {
     fun olderCancellationWaitsForTheCurrentlyClosedMutation() = runTest {
         val sessionStateRepository = SessionStateRepository()
         val sessionOperationRunner = RunSessionOperationAction(sessionStateRepository)
-        val oldRequest = request(
+        val oldRequest = issuedRequest(
             sessionStamp = SessionOperationStamp(generation = 0L, ownerEpoch = 0L)
         )
         assertFailsWith<IllegalStateException> {
@@ -598,6 +751,7 @@ class TimelineManualSyncActionTest {
             buckets = listOf(bucket("2026-05"))
         ),
         assetResults: List<TimelineAssetSyncResult>,
+        onSyncBuckets: suspend () -> Unit = {},
         clear: suspend (Set<String>) -> Unit = {},
         prepare: suspend (Set<String>) -> TimelineMosaicPrecomputeResult = {
             TimelineMosaicPrecomputeResult(it, emptySet())
@@ -605,7 +759,10 @@ class TimelineManualSyncActionTest {
     ): TimelineManualSyncAction {
         val remainingAssetResults = assetResults.toMutableList()
         return TimelineManualSyncAction(
-            syncBuckets = { Result.success(bucketResult) },
+            syncBuckets = {
+                onSyncBuckets()
+                Result.success(bucketResult)
+            },
             syncAssets = { Result.success(remainingAssetResults.removeAt(0)) },
             clearMosaicBuckets = clear,
             prepareMosaic = { bucketIds, _, _, _, _, _ ->
@@ -614,14 +771,15 @@ class TimelineManualSyncActionTest {
         )
     }
 
-    private fun request(
-        requestId: Long = 1L,
+    private fun issuedRequest(
+        coordinator: TimelineManualSyncCoordinator = requestIssuer,
         sessionStamp: SessionOperationStamp = SessionOperationStamp(generation = 0L, ownerEpoch = 0L),
         geometryRequest: TimelineMosaicGeometryRequest? =
             TimelineMosaicGeometryRequest(availableWidth = 400f, maxRowHeight = 240f, spacing = 2f)
     ): TimelineManualSyncRequest =
         TimelineManualSyncRequest(
-            requestId = requestId,
+            requestId = coordinator.nextRequestId(),
+            coordinatorInstanceId = coordinator.instanceId,
             sessionStamp = sessionStamp,
             groupSize = TimelineGroupSize.MONTH,
             columnCount = 4,

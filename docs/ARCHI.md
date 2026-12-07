@@ -287,7 +287,7 @@ after API responses have been filtered, mapped, and enriched as required.
 
 ## 10. Persistence And Cache Ownership
 
-Room database `immich_gallery.db` is schema version 2. It contains shared asset
+Room database `immich_gallery.db` is schema version 3. It contains shared asset
 rows plus Timeline, Album, and Person relationships; sync metadata; and
 Timeline/detail Mosaic artifacts. Exported schemas live in
 `composeApp/schemas/`.
@@ -296,8 +296,8 @@ Every platform database builder uses:
 
 - `BundledSQLiteDriver`;
 - `setQueryCoroutineContext(Dispatchers.IO)`;
-- the explicit no-op `MIGRATION_1_2`;
-- `fallbackToDestructiveMigration(true)` for unsupported gaps.
+- the explicit no-op `MIGRATION_1_2` for legacy v1-to-v2 upgrades;
+- `fallbackToDestructiveMigration(true)` for unsupported gaps (including v2-to-v3 while Room holds only re-fetchable cache data).
 
 Destructive fallback is acceptable only because Room contains re-fetchable
 server data and derived artifacts. If durable user-authored data is added, its
@@ -599,7 +599,8 @@ remains available. The verification marker records presence only, never a key.
 
 The API key is application configuration stored by `multiplatform-settings`,
 not a Room row and not a server session token managed by a platform secure
-credential vault. JVM and iOS video place it in media URL queries because
+credential vault. Android sets `android:allowBackup="false"` in `androidApp` so
+settings and Room cache files are excluded from Android backup. JVM and iOS video place it in media URL queries because
 custom-header delivery is not a supported cross-platform player contract; logs
 and diagnostics must therefore avoid media URLs containing credentials.
 
@@ -652,9 +653,13 @@ is active; Gradle owns input freshness. Desktop packages include the published
 host-specific mpv runtime described in the README. Gradle daemons must be stopped
 with `./gradlew --stop` after command-line Gradle work.
 
-The current Android release build enables R8 minification but is not
-production-signed: it uses the debug signing configuration. Packaging or store
-release work must treat signing as an explicit unresolved release boundary.
+The current Android release build enables R8 minification and leaves
+`signingConfig` unset (producing an unsigned APK) unless optional release
+keystore inputs (`immichGallery.releaseStoreFile`,
+`immichGallery.releaseStorePassword`, `immichGallery.releaseKeyAlias`,
+`immichGallery.releaseKeyPassword`, or matching `IMMICH_GALLERY_RELEASE_*`
+environment variables) are supplied locally. Packaging or store release work
+must treat signing as an explicit external release step.
 
 ## 18. Testing And Verification Strategy
 

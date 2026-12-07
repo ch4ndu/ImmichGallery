@@ -2,14 +2,19 @@ package com.udnahc.immichgallery.ui.component
 
 import androidx.compose.animation.ExperimentalSharedTransitionApi
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.width
 import androidx.compose.material3.Button
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.unit.dp
+import com.udnahc.immichgallery.LocalAppActive
 import com.udnahc.immichgallery.domain.model.*
 import com.udnahc.immichgallery.ui.util.PhotoOverlayReturnTarget
 import com.udnahc.immichgallery.ui.util.ViewerWindowPlacement
@@ -32,6 +37,48 @@ class ViewerStaticPlaybackUiTest {
     private var visible by mutableStateOf(true)
 
     @After fun cleanup() { if (::fixture.isInitialized) fixture.dispose() }
+
+    @Test fun spaceOnASinglePhotoKeepsTheViewerOpenAndItsWindowActionPreservesChrome() {
+        val singleton = listOf(assets.first())
+        val source: SlideshowWindowSource = SlideshowWindowSource.Snapshot(singleton)
+        val launches = mutableListOf<Pair<SlideshowWindowSource, String>>()
+        fixture = ViewerOverlayUiFixture()
+        compose.setContent { fixture.Content {
+            StaticPhotoOverlay(singleton, 0, "", ::detail, getAssetStack = { Result.success(AssetStackLookup.NoStack) },
+                onPersonClick = null, onDismiss = { returned += it }, slideshowWindowSource = source,
+                windowLaunch = { windowSource, id, _ -> launches += windowSource to id })
+        } }
+        press(Key.Spacebar)
+        compose.onNodeWithText("Start").assertDoesNotExist()
+        compose.onNodeWithContentDescription("More options").performClick()
+        compose.onNodeWithText("Start slideshow in new window").performClick()
+        compose.onNodeWithText("Start").performClick()
+        compose.onNodeWithContentDescription("More options").assertIsDisplayed()
+        compose.runOnIdle {
+            assertEquals(listOf(source to "a"), launches)
+            assertNull(fixture.state.config)
+        }
+    }
+
+    @Test fun escapeDismissesLoadingAndFailedStackStatusBackToTheSameViewer() {
+        val pending = CompletableDeferred<Result<AssetStackLookup>>()
+        fixture = ViewerOverlayUiFixture()
+        compose.setContent { fixture.Content {
+            StaticPhotoOverlay(listOf(viewerFixtureAsset("a", stackCount = 2)), 0, "", ::detail,
+                getAssetStack = { pending.await() }, onPersonClick = null, onDismiss = { returned += it })
+        } }
+        openStack()
+        compose.onNodeWithText("Loading stack…").assertIsDisplayed()
+        press(Key.Escape)
+        compose.onNodeWithContentDescription("More options").assertIsDisplayed()
+
+        openStack()
+        compose.runOnIdle { pending.complete(Result.failure(IllegalStateException("failed"))) }
+        compose.onNodeWithText("Retry").assertIsDisplayed()
+        press(Key.Escape)
+        compose.onNodeWithContentDescription("More options").assertIsDisplayed()
+        compose.runOnIdle { assertTrue(returned.isEmpty()) }
+    }
 
     @Test fun automaticAdvanceStaysHiddenAndMouseInteractionRestartsAutoHide() {
         show()
@@ -487,5 +534,39 @@ class ViewerStaticPlaybackUiTest {
         compose.onNodeWithContentDescription("Back").performClick()
         compose.waitUntil { returned.isNotEmpty() }
         compose.runOnIdle { assertEquals(listOf<String?>(expectedReturn), preparation); assertEquals(preparation, returned) }
+    }
+}
+
+class ViewerGridLayoutUiTest {
+    @get:Rule val compose = createComposeRule()
+
+    @Test fun scrollbarProgressTracksReplacementListEstimateAndProvider() {
+        ScrollbarOverlayTest().checkReplacedInputs(setContent = { compose.setContent(it) }) {
+            compose.waitForIdle()
+            val thumb = SemanticsMatcher.keyIsDefined(SemanticsProperties.ProgressBarRangeInfo)
+            compose.onAllNodes(thumb).fetchSemanticsNodes().singleOrNull()
+                ?.config?.get(SemanticsProperties.ProgressBarRangeInfo)?.current
+        }
+    }
+
+    @Test fun invalidAspectsMeasureAsSquaresInWeightedAndNaturalWidthRows() {
+        val ratios = listOf(0f, -1f, Float.NaN, Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY, 1f)
+        val photos = ratios.mapIndexed { index, ratio ->
+            val asset = viewerFixtureAsset(index.toString()).copy(aspectRatio = ratio)
+            PhotoItem(gridKey = asset.id, bucketIndex = 0, sectionLabel = "", asset = asset)
+        }
+        compose.setContent {
+            CompositionLocalProvider(LocalAppActive provides false) {
+                Column(Modifier.width(180.dp)) {
+                    for (weighted in listOf(false, true)) {
+                        val row = RowItem("row", 0, "", photos, rowHeight = 30f, isComplete = weighted)
+                        JustifiedPhotoRow(row, 0.dp, onPhotoClick = {})
+                    }
+                }
+            }
+        }
+        val cells = compose.onAllNodes(hasClickAction())
+        cells.assertCountEquals(12)
+        repeat(12) { cells[it].assertWidthIsEqualTo(30.dp).assertHeightIsEqualTo(30.dp) }
     }
 }

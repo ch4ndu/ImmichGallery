@@ -41,12 +41,13 @@ fun JustifiedPhotoRow(
             ContentScale.Fit
         }
         for (photo in row.photos) {
+            val aspectRatio = rowCellAspectRatio(photo.asset.aspectRatio)
             // Mosaic fallback rows are completed Mosaic output and should
             // visually fill the row even when row-packing marked them short.
             val cellModifier = if (row.usesWeightedFullWidthLayout()) {
-                Modifier.weight(photo.asset.aspectRatio).fillMaxHeight()
+                Modifier.weight(aspectRatio).fillMaxHeight()
             } else {
-                Modifier.aspectRatio(photo.asset.aspectRatio).fillMaxHeight()
+                Modifier.aspectRatio(aspectRatio).fillMaxHeight()
             }
             val onClick = remember(photo.asset.id, onPhotoClick) {
                 { onPhotoClick(photo.asset.id) }
@@ -111,3 +112,6 @@ private fun JustifiedPhotoRowPreview() {
 
 internal fun RowItem.usesWeightedFullWidthLayout(): Boolean =
     isComplete || kind == RowItemKind.MOSAIC_FALLBACK
+
+internal fun rowCellAspectRatio(ratio: Float): Float =
+    if (ratio.isFinite() && ratio > 0f) ratio else 1f
