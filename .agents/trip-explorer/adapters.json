@@ -1,0 +1,16 @@
+{
+  "adapters": {
+    "codex-cli": {
+      "builtin": "codex",
+      "capabilities": {
+        "fresh_session": true,
+        "read_only": true,
+        "resume": true,
+        "workspace_write": true
+      },
+      "executable": "codex",
+      "kind": "builtin-cli",
+      "provider": "openai"
+    }
+  }
+}

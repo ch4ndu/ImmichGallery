@@ -9,21 +9,73 @@
   "observability": {
     "cmux": "auto"
   },
+  "profiles": {
+    "codex-astra-high-ro-fresh": {
+      "adapter": "codex-cli",
+      "authority": "read-only",
+      "effort": "high",
+      "model": "gpt-6.2-astra",
+      "provider": "openai",
+      "session": "fresh"
+    },
+    "codex-astra-high-ro-retained": {
+      "adapter": "codex-cli",
+      "authority": "read-only",
+      "effort": "high",
+      "model": "gpt-6.2-astra",
+      "provider": "openai",
+      "session": "retained"
+    },
+    "codex-sol-high-ro-retained": {
+      "adapter": "codex-cli",
+      "authority": "read-only",
+      "effort": "high",
+      "model": "gpt-6.2-sol",
+      "provider": "openai",
+      "session": "retained"
+    },
+    "codex-sol-medium-rw-retained": {
+      "adapter": "codex-cli",
+      "authority": "workspace-write",
+      "effort": "medium",
+      "model": "gpt-6.2-sol",
+      "provider": "openai",
+      "session": "retained"
+    }
+  },
   "project_name": "ImmichGallery",
-  "review": {
-    "final_reviewer": "astra-high",
-    "optional_plan_reviewer": "antigravity-gemini-3.8-flash-high",
-    "plan_reviewer": "astra-high"
+  "reports": {
+    "format": "html"
+  },
+  "roles": {
+    "code_reviewer": {
+      "profile": "codex-astra-high-ro-retained"
+    },
+    "explorer": {
+      "profile": "codex-sol-high-ro-retained"
+    },
+    "final_verifier": {
+      "profile": "codex-astra-high-ro-fresh"
+    },
+    "implementer": {
+      "profile": "codex-sol-medium-rw-retained"
+    },
+    "plan_reviewer": {
+      "profile": "codex-astra-high-ro-retained"
+    }
+  },
+  "testing": {
+    "coverage": "moderate"
   },
   "verification": {
-    "focused": [
-      "./gradlew :composeApp:compileKotlinJvm"
-    ],
     "broad": [
       "./gradlew :composeApp:compileKotlinJvm :composeApp:compileAndroidMain :composeApp:compileKotlinIosSimulatorArm64"
     ],
     "cleanup": [
       "./gradlew --stop"
+    ],
+    "focused": [
+      "./gradlew :composeApp:compileKotlinJvm"
     ]
   }
 }

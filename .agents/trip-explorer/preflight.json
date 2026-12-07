@@ -1,0 +1,84 @@
+{
+  "receipts": [
+    {
+      "adapter": "codex-cli",
+      "adapter_sha256": "40e5e2d6917c65cb2c516d857391a311d80ed37db5d543b0fe82c2af85259ea7",
+      "authority": "read-only",
+      "authority_verified": true,
+      "checked_at": "2026-12-07T05:33:20Z",
+      "cli_executable": "/opt/homebrew/Caskroom/codex/0.174.0/bin/codex",
+      "cli_version": "0.174.0",
+      "effort": "high",
+      "model": "gpt-6.2-sol",
+      "model_evidence": "provider-reported-header:gpt-6.2-sol",
+      "nonce_matched": true,
+      "profile_ids": [
+        "codex-sol-high-ro-retained"
+      ],
+      "provider": "openai",
+      "result": "pass",
+      "session": "retained",
+      "session_verified": true
+    },
+    {
+      "adapter": "codex-cli",
+      "adapter_sha256": "40e5e2d6917c65cb2c516d857391a311d80ed37db5d543b0fe82c2af85259ea7",
+      "authority": "read-only",
+      "authority_verified": true,
+      "checked_at": "2026-12-07T05:33:29Z",
+      "cli_executable": "/opt/homebrew/Caskroom/codex/0.174.0/bin/codex",
+      "cli_version": "0.174.0",
+      "effort": "high",
+      "model": "gpt-6.2-astra",
+      "model_evidence": "provider-reported-header:gpt-6.2-astra",
+      "nonce_matched": true,
+      "profile_ids": [
+        "codex-astra-high-ro-retained"
+      ],
+      "provider": "openai",
+      "result": "pass",
+      "session": "retained",
+      "session_verified": true
+    },
+    {
+      "adapter": "codex-cli",
+      "adapter_sha256": "40e5e2d6917c65cb2c516d857391a311d80ed37db5d543b0fe82c2af85259ea7",
+      "authority": "workspace-write",
+      "authority_verified": true,
+      "checked_at": "2026-12-07T05:33:41Z",
+      "cli_executable": "/opt/homebrew/Caskroom/codex/0.174.0/bin/codex",
+      "cli_version": "0.174.0",
+      "effort": "medium",
+      "model": "gpt-6.2-sol",
+      "model_evidence": "provider-reported-header:gpt-6.2-sol",
+      "nonce_matched": true,
+      "profile_ids": [
+        "codex-sol-medium-rw-retained"
+      ],
+      "provider": "openai",
+      "result": "pass",
+      "session": "retained",
+      "session_verified": true
+    },
+    {
+      "adapter": "codex-cli",
+      "adapter_sha256": "40e5e2d6917c65cb2c516d857391a311d80ed37db5d543b0fe82c2af85259ea7",
+      "authority": "read-only",
+      "authority_verified": true,
+      "checked_at": "2026-12-07T05:33:47Z",
+      "cli_executable": "/opt/homebrew/Caskroom/codex/0.174.0/bin/codex",
+      "cli_version": "0.174.0",
+      "effort": "high",
+      "model": "gpt-6.2-astra",
+      "model_evidence": "provider-reported-header:gpt-6.2-astra",
+      "nonce_matched": true,
+      "profile_ids": [
+        "codex-astra-high-ro-fresh"
+      ],
+      "provider": "openai",
+      "result": "pass",
+      "session": "fresh",
+      "session_verified": true
+    }
+  ]
+}
