@@ -8,6 +8,8 @@
 
 **Plan** Standalone audit. The [earlier remediation plan](../1-plans/F_1.3.0_whole-project-audit-remediation.plan.md) and [previous audit](CR_w3_v1.2.0.md) provide historical context.
 
+**Follow-up decision.** The five-round review revised the ratings for findings 6, 7, and 10 and clarified the existing requirement behind finding 5. Use its final dispositions and repair order. [Five-round consensus](CR_w19_v1.2.0_consensus.md)
+
 ## Executive Summary
 
 The audit found six major and four minor defects, plus one desktop dependency risk. Archived photos can appear in the main Timeline, valid People responses can fail, and several refresh paths can leave the local library empty, stale, or populated with a removed album. The configured build and all 1,926 existing host tests passed. **NEEDS REVISION**
