@@ -18,6 +18,32 @@ import kotlinx.coroutines.yield
 
 class MosaicPackingTest {
     @Test
+    fun resumeRejectsCheckpointWithDisabledTemplateFamily() = runTest {
+        val assets = sampleAssets(4)
+        val assignment = manualAssignment(sourceStartIndex = 0, sourceCount = 4)
+        val checkpoint = MosaicAssignmentCheckpoint(
+            assignments = listOf(assignment),
+            sourceIndex = 4,
+            bandIndex = 1,
+            chunkStartIndex = 4,
+            lastEmittedBandCount = 1
+        )
+
+        suspend fun resume(family: MosaicTemplateFamily) = buildMosaicAssignmentsWithProgress(
+            assets = assets,
+            layoutSpec = layoutSpec(4),
+            spacing = GRID_SPACING_DP,
+            enabledFamilies = setOf(family),
+            maxRowHeight = 500f,
+            resumeCheckpoint = checkpoint,
+            onProgressChunk = { }
+        )
+
+        assertEquals(listOf(assignment), resume(MosaicTemplateFamily.FOUR_TILE))
+        assertTrue(resume(MosaicTemplateFamily.SEVEN_TILE).isEmpty())
+    }
+
+    @Test
     fun cancellationCheckInterruptsTheFirstCandidateBeforeAnyProgress() = runTest {
         var checks = 0
         var interrupted: MosaicAssignmentCheckpoint? = null

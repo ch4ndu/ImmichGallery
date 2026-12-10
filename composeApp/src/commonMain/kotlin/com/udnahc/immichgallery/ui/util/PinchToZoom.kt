@@ -2,10 +2,10 @@ package com.udnahc.immichgallery.ui.util
 
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.composed
 import androidx.compose.ui.input.pointer.pointerInput
 import com.udnahc.immichgallery.domain.model.RowHeightBounds
 
@@ -13,15 +13,16 @@ private const val ZOOM_STEP_THRESHOLD = 1.3f
 internal const val ZOOM_IN_FACTOR = 1.25f
 internal const val ZOOM_OUT_FACTOR = 0.8f
 
+@Composable
 fun Modifier.pinchToZoomRowHeight(
     currentHeight: Float,
     bounds: RowHeightBounds,
     onHeightChanged: (Float) -> Unit
-): Modifier = composed {
+): Modifier {
     val latestHeight by rememberUpdatedState(currentHeight)
     val latestBounds by rememberUpdatedState(bounds)
     val latestOnHeightChanged by rememberUpdatedState(onHeightChanged)
-    pointerInput(Unit) {
+    return this.pointerInput(Unit) {
         var zoomAccumulator = 1f
         awaitEachGesture {
             awaitFirstDown(requireUnconsumed = false)

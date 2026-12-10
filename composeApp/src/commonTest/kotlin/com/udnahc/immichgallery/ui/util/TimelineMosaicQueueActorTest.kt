@@ -1,17 +1,80 @@
 package com.udnahc.immichgallery.ui.util
 
+import androidx.lifecycle.ViewModelStore
 import com.udnahc.immichgallery.data.repository.SessionOperationStamp
+import com.udnahc.immichgallery.domain.action.auth.SessionOperationRunner
+import com.udnahc.immichgallery.ui.screen.timeline.TimelineSkeletonStateTest
 import com.udnahc.immichgallery.ui.screen.timeline.TimelineMosaicWorkSource
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNotEquals
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class TimelineMosaicQueueActorTest {
+    @Test
+    fun clearingTimelineOwnerCompletesAnOutstandingResetWaiter() = runTest {
+        lateinit var owner: ViewModelStore
+        lateinit var coordinator: MosaicConfigPreparationCoordinator
+        val enteredReset = CompletableDeferred<Unit>()
+        with(TimelineSkeletonStateTest()) {
+            withColdSyncViewModel(
+                beforeOwnerCreation = { store, preparation ->
+                    owner = store
+                    coordinator = preparation
+                },
+                wrapSessionRunner = { runner ->
+                    object : SessionOperationRunner by runner {
+                        override suspend fun <T> runForOwner(ownerEpoch: Long, block: suspend () -> T): T {
+                            enteredReset.complete(Unit)
+                            awaitCancellation()
+                        }
+                    }
+                }
+            ) { _, _, _, _, _ ->
+                val waiting = async(start = CoroutineStart.UNDISPATCHED) { coordinator.cancelObsoleteWork() }
+                enteredReset.await()
+                assertFalse(waiting.isCompleted)
+                owner.clear()
+                waiting.await()
+            }
+        }
+    }
+
+    @Test
+    fun coordinatorCallbackCapturedBeforeClearingTimelineOwnerCanReturnAfterClear() = runTest {
+        lateinit var owner: ViewModelStore
+        lateinit var coordinator: MosaicConfigPreparationCoordinator
+        val snapshotCaptured = CompletableDeferred<Unit>()
+        val releaseCallback = CompletableDeferred<Unit>()
+        with(TimelineSkeletonStateTest()) {
+            withColdSyncViewModel(
+                beforeOwnerCreation = { store, preparation ->
+                    owner = store
+                    coordinator = preparation
+                    preparation.register("block-before-timeline") {
+                        snapshotCaptured.complete(Unit)
+                        releaseCallback.await()
+                    }
+                }
+            ) { _, _, _, _, _ ->
+                val preparing = async(start = CoroutineStart.UNDISPATCHED) { coordinator.cancelObsoleteWork() }
+                snapshotCaptured.await()
+                owner.clear()
+                releaseCallback.complete(Unit)
+                preparing.await()
+            }
+        }
+    }
+
     @Test
     fun renderDemandSupersedesSyncPrecomputeForSameBucket() = runTest {
         val actor = TimelineMosaicQueueActor(this)

@@ -124,18 +124,6 @@ fun TimelinePhotoOverlay(
     windowLaunch: SlideshowWindowLaunch? = null,
     autoStart: SlideshowConfig? = null
 ) {
-    // Forward the STL's actual animation-active state to the screen so the
-    // screen can flip `overlayAnimActive` false only when the bounds animation
-    // has truly completed — instead of after a fixed delay that can truncate
-    // really-tall-image animations. distinctUntilChanged prevents duplicate
-    // callback fires when snapshot observers emit the same value.
-    val latestStlCallback by rememberUpdatedState(onStlTransitionActiveChanged)
-    LaunchedEffect(sharedTransitionScope) {
-        snapshotFlow { sharedTransitionScope?.isTransitionActive ?: false }
-            .distinctUntilChanged()
-            .collect { latestStlCallback(it) }
-    }
-
     val state by timelineState.collectAsState()
     val latestState by rememberUpdatedState(state)
     val latestAssetProvider by rememberUpdatedState(assetProvider)

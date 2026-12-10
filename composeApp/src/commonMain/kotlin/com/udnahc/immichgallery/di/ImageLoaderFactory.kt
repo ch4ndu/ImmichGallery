@@ -92,12 +92,22 @@ internal fun isExactConfiguredOrigin(
     requestUrl: Url,
     configuredServerUrl: String
 ): Boolean {
+    if (configuredServerUrl.isBlank() ||
+        !(configuredServerUrl.startsWith("http://", ignoreCase = true) ||
+            configuredServerUrl.startsWith("https://", ignoreCase = true))
+    ) return false
+
+    // Ktor supplies a default host when the configured authority has none.
+    val authority = configuredServerUrl.substringAfter("://").takeWhile { it !in "/?#" }
+    if (authority.substringAfterLast('@').substringBefore(':').isBlank()) return false
+
     val configured = try {
-        Url(configuredServerUrl.trimEnd('/'))
+        Url(configuredServerUrl)
     } catch (_: Throwable) {
         return false
     }
-    return requestUrl.protocol == configured.protocol &&
+    return configured.host.isNotBlank() &&
+            requestUrl.protocol == configured.protocol &&
             requestUrl.host.equals(configured.host, ignoreCase = true) &&
             requestUrl.port == configured.port
 }

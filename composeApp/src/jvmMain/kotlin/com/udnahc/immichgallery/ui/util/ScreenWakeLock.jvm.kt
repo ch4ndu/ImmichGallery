@@ -83,8 +83,13 @@ internal class DesktopWakeInhibitionManager(
     fun shutdown() {
         val drained = synchronized(this) {
             closing ?: CompletableFuture.runAsync({
-                backend?.close()
-                backend = null
+                try {
+                    backend?.close()
+                } catch (_: Throwable) {
+                    // Backend cleanup is best-effort during application exit.
+                } finally {
+                    backend = null
+                }
             }, worker).also {
                 closing = it
                 activeOwners = 0

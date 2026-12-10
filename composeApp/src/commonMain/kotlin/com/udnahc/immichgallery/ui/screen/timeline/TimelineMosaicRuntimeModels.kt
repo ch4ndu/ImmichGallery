@@ -25,6 +25,7 @@ import com.udnahc.immichgallery.domain.model.MosaicSectionGeometryRange
 import com.udnahc.immichgallery.domain.model.MosaicTemplateFamily
 import com.udnahc.immichgallery.domain.model.ProgressChunk
 import com.udnahc.immichgallery.domain.model.TimelineGroupSize
+import com.udnahc.immichgallery.domain.model.TIMELINE_MOSAIC_PRECOMPUTE_GROUP_SIZES
 import com.udnahc.immichgallery.domain.model.TIMELINE_MOSAIC_WIDTH_QUANTUM
 import com.udnahc.immichgallery.domain.model.TimelineMosaicGeometryRequest
 import com.udnahc.immichgallery.domain.model.TimelineMosaicRepairSectionInput
@@ -35,6 +36,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -193,7 +195,7 @@ internal class TimelinePreparedGeometryCoordinator(
     private val groupingZoneIdResolver: (TimelineGroupSize) -> String = ::timelineMosaicGroupingZoneId
 ) {
     private val preparedSkeletonsByIdentity =
-        mutableMapOf<TimelineSkeletonIdentity, Map<String, PreparedTimelineBucketGeometry>>()
+        linkedMapOf<TimelineSkeletonIdentity, Map<String, PreparedTimelineBucketGeometry>>()
 
     fun currentPreparedSkeletonsForIdentity(
         identity: TimelineSkeletonIdentity,
@@ -438,7 +440,7 @@ internal class TimelinePreparedGeometryCoordinator(
                 assetRevision = origin.assetRevisions[bucket] ?: 0
             )
         }
-        preparedSkeletonsByIdentity[targetIdentity] = updatedPrepared
+        retainPreparedSkeletons(targetIdentity, updatedPrepared, origin.identity)
 
         if (rejectedBuckets.isNotEmpty()) {
             fun matchesBucketGeometryKey(key: MosaicCacheKey): Boolean =
@@ -688,7 +690,12 @@ internal class TimelinePreparedGeometryCoordinator(
         val groupSizes = (summariesByGroup.keys + sectionSummariesByGroup.keys + skeletonsByGroup.keys)
         var missingSkeletonBucketsForActive: Set<String> = emptySet()
 
-        for (group in groupSizes) {
+        val groupsToPublish = if (requiredBuckets.isEmpty() && isSourceReady) {
+            groupSizes.ifEmpty { TIMELINE_MOSAIC_PRECOMPUTE_GROUP_SIZES }
+        } else {
+            groupSizes
+        }
+        for (group in groupsToPublish) {
             val groupIdentity = TimelineSkeletonIdentity(
                 groupSize = group,
                 columnCount = columnCount,
@@ -701,7 +708,8 @@ internal class TimelinePreparedGeometryCoordinator(
                 storePreparedSkeletons(
                     identity = groupIdentity,
                     skeletons = groupSkeletons,
-                    assetRevisions = assetRevisions
+                    assetRevisions = assetRevisions,
+                    activeIdentity = activeIdentity
                 )
             }
             val matchesActive = activeIdentity != null &&
@@ -821,7 +829,8 @@ internal class TimelinePreparedGeometryCoordinator(
     private fun storePreparedSkeletons(
         identity: TimelineSkeletonIdentity,
         skeletons: Map<String, TimelineMosaicBucketSkeleton>,
-        assetRevisions: Map<String, Int>
+        assetRevisions: Map<String, Int>,
+        activeIdentity: TimelineSkeletonIdentity?
     ) {
         val updated = LinkedHashMap<String, PreparedTimelineBucketGeometry>()
         preparedSkeletonsByIdentity[identity]?.forEach { (bucket, entry) ->
@@ -835,7 +844,25 @@ internal class TimelinePreparedGeometryCoordinator(
                 assetRevision = assetRevisions[bucket] ?: 0
             )
         }
-        preparedSkeletonsByIdentity[identity] = updated
+        retainPreparedSkeletons(identity, updated, activeIdentity)
+    }
+
+    private fun retainPreparedSkeletons(
+        identity: TimelineSkeletonIdentity,
+        skeletons: Map<String, PreparedTimelineBucketGeometry>,
+        activeIdentity: TimelineSkeletonIdentity?
+    ) {
+        // Keep both groupings of the active and the most recently prepared alternate config.
+        preparedSkeletonsByIdentity.remove(identity)
+        preparedSkeletonsByIdentity[identity] = skeletons
+        val activePair = activeIdentity?.let {
+            setOf(it, siblingTimelineSkeletonIdentity(it, groupingZoneIdResolver))
+        }.orEmpty()
+        val recentIdentity = preparedSkeletonsByIdentity.keys.lastOrNull { it !in activePair }
+        val retained = if (recentIdentity == null) activePair else {
+            activePair + recentIdentity + siblingTimelineSkeletonIdentity(recentIdentity, groupingZoneIdResolver)
+        }
+        preparedSkeletonsByIdentity.keys.retainAll(retained)
     }
 
     private fun hydrateRuntimeGeometryFromSkeletons(
@@ -975,8 +1002,50 @@ internal data class PendingMosaicPublish(
     val originConfig: ActiveMosaicConfig? = null,
     val originGeometryRequest: TimelineMosaicGeometryRequest? = null,
     val originAssetRevisions: Map<String, Int> = emptyMap(),
-    val repairRequests: List<TimelineMosaicRepairRequest> = emptyList()
-)
+    val repairRequests: List<TimelineMosaicRepairRequest> = emptyList(),
+    val recomputedRepairKeys: Set<MosaicCacheKey> = emptySet()
+) {
+    fun withUpdates(
+        stateUpdates: Map<MosaicCacheKey, RuntimeMosaicState> = emptyMap(),
+        geometryUpdates: Map<MosaicCacheKey, TimelineMosaicSectionGeometry> = emptyMap(),
+        repairRequests: List<TimelineMosaicRepairRequest> = emptyList()
+    ): PendingMosaicPublish = copy(
+        stateUpdates = stateUpdates,
+        geometryUpdates = geometryUpdates,
+        repairRequests = repairRequests,
+        recomputedRepairKeys = if (stateUpdates.isEmpty() || recomputedRepairKeys.isEmpty()) {
+            emptySet()
+        } else {
+            recomputedRepairKeys.filterTo(mutableSetOf()) { stateUpdates[it] is RuntimeMosaicState.Ready }
+        }
+    )
+
+    fun completeRecomputedRepairs(
+        repairRequired: MutableStateFlow<Set<MosaicCacheKey>>,
+        recomputed: MutableStateFlow<Set<MosaicCacheKey>>
+    ) {
+        val committedKeys = recomputedRepairKeys intersect repairRequired.value
+        if (committedKeys.isEmpty()) return
+        repairRequired.update { it - committedKeys }
+        recomputed.update { it + committedKeys }
+    }
+}
+
+internal sealed interface TimelineMosaicRepairCommitOutcome {
+    data class Committed(val succeeded: Boolean) : TimelineMosaicRepairCommitOutcome
+    data object PausedForScroll : TimelineMosaicRepairCommitOutcome
+    data object Stale : TimelineMosaicRepairCommitOutcome
+}
+
+internal suspend fun commitCurrentTimelineMosaicRepair(
+    isCurrent: () -> Boolean,
+    isScrollActive: () -> Boolean,
+    commit: suspend () -> Boolean
+): TimelineMosaicRepairCommitOutcome = when {
+    !isCurrent() -> TimelineMosaicRepairCommitOutcome.Stale
+    isScrollActive() -> TimelineMosaicRepairCommitOutcome.PausedForScroll
+    else -> TimelineMosaicRepairCommitOutcome.Committed(commit())
+}
 
 internal data class TimelineMosaicRepairRequest(
     val sessionStamp: SessionOperationStamp,
@@ -1017,6 +1086,7 @@ internal class TimelineMosaicPublishBuffer {
             "Timeline Mosaic publishes must be coalesced within one session stamp"
         }
         val accumulatedStates = LinkedHashMap<MosaicCacheKey, RuntimeMosaicState>()
+        val recomputedRepairKeys = mutableSetOf<MosaicCacheKey>()
         val accumulatedGeometry = LinkedHashMap<MosaicCacheKey, TimelineMosaicSectionGeometry>()
         val accumulatedRepairs = LinkedHashMap<String, TimelineMosaicRepairRequest>()
         val originAssetRevisions = LinkedHashMap<String, Int>()
@@ -1030,6 +1100,11 @@ internal class TimelineMosaicPublishBuffer {
                         ?: 0L)
                 ) {
                     accumulatedStates[key] = state
+                    if (state is RuntimeMosaicState.Ready && key in item.recomputedRepairKeys) {
+                        recomputedRepairKeys.add(key)
+                    } else {
+                        recomputedRepairKeys.remove(key)
+                    }
                 }
             }
             item.geometryUpdates.forEach { (key, geometry) ->
@@ -1066,7 +1141,8 @@ internal class TimelineMosaicPublishBuffer {
             originConfig = originConfigs.singleOrNull(),
             originGeometryRequest = originGeometryRequests.singleOrNull(),
             originAssetRevisions = originAssetRevisions,
-            repairRequests = accumulatedRepairs.values.toList()
+            repairRequests = accumulatedRepairs.values.toList(),
+            recomputedRepairKeys = recomputedRepairKeys
         )
     }
 }
@@ -1259,29 +1335,17 @@ internal class TimelineMosaicPublishSignalBuffer {
         val fragments = mutableListOf<Pair<TimelineMosaicPublishSignalKey, PendingMosaicPublish>>()
         stateUpdates.forEach { (key, state) ->
             fragments.add(
-                TimelineMosaicPublishSignalKey.State(key) to copy(
-                    stateUpdates = mapOf(key to state),
-                    geometryUpdates = emptyMap(),
-                    repairRequests = emptyList()
-                )
+                TimelineMosaicPublishSignalKey.State(key) to withUpdates(stateUpdates = mapOf(key to state))
             )
         }
         geometryUpdates.forEach { (key, geometry) ->
             fragments.add(
-                TimelineMosaicPublishSignalKey.Geometry(key) to copy(
-                    stateUpdates = emptyMap(),
-                    geometryUpdates = mapOf(key to geometry),
-                    repairRequests = emptyList()
-                )
+                TimelineMosaicPublishSignalKey.Geometry(key) to withUpdates(geometryUpdates = mapOf(key to geometry))
             )
         }
         repairRequests.forEach { request ->
             fragments.add(
-                TimelineMosaicPublishSignalKey.Repair(request.timeBucket) to copy(
-                    stateUpdates = emptyMap(),
-                    geometryUpdates = emptyMap(),
-                    repairRequests = listOf(request)
-                )
+                TimelineMosaicPublishSignalKey.Repair(request.timeBucket) to withUpdates(repairRequests = listOf(request))
             )
         }
         return fragments
@@ -1317,6 +1381,13 @@ internal class TimelineMosaicRepairSignalBuffer {
         buffer.offerAll(requests.map { request -> request.timeBucket to request }) { _, current, candidate ->
             candidate.timelineRepairVersion() > current.timelineRepairVersion()
         }
+    }
+
+    fun requeueCurrent(
+        requests: List<TimelineMosaicRepairRequest>,
+        isCurrent: (TimelineMosaicRepairRequest) -> Boolean
+    ) {
+        requeueAll(requests.filter(isCurrent))
     }
 
     suspend fun receiveBatch(): List<TimelineMosaicRepairRequest>? =
@@ -1371,7 +1442,8 @@ internal data class TimelineRuntimeMosaicResumeState(
 
 internal data class DayGroupsCacheKey(
     val timeBucket: String,
-    val assetRevision: Int
+    val assetRevision: Int,
+    val groupingZoneId: String = timelineMosaicGroupingZoneId(TimelineGroupSize.DAY)
 )
 
 internal typealias RuntimeMosaicProgressChunk = ProgressChunk

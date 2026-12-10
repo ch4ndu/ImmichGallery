@@ -31,6 +31,7 @@ import com.udnahc.immichgallery.ui.util.resolvePhotoGridReturnAssetId
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
@@ -318,6 +319,16 @@ fun PhotoOverlayHost(
         ) {
             androidx.compose.runtime.key(selectionEpoch) {
                 SharedTransitionLayout(modifier = Modifier.fillMaxSize()) {
+                    LaunchedEffect(this@SharedTransitionLayout, selectionEpoch) {
+                        try {
+                            snapshotFlow { this@SharedTransitionLayout.isTransitionActive }
+                                .distinctUntilChanged()
+                                .collect { stlTransitionActive = it }
+                        } finally {
+                            stlTransitionActive = false
+                        }
+                    }
+
                     content(
                         overlayVisible,
                         transitionAssetIdForGrid,
@@ -355,7 +366,7 @@ fun PhotoOverlayHost(
                                     }
                                 }
                             },
-                            { active -> stlTransitionActive = active },
+                            {},
                             this@SharedTransitionLayout
                         )
                     }

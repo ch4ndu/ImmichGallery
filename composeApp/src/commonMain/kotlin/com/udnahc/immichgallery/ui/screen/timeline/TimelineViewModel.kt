@@ -13,7 +13,6 @@ import com.udnahc.immichgallery.domain.action.auth.SessionOperationRunner
 import com.udnahc.immichgallery.domain.action.settings.SetTargetRowHeightAction
 import com.udnahc.immichgallery.domain.action.settings.SetTimelineGroupSizeAction
 import com.udnahc.immichgallery.domain.action.settings.SetViewConfigAction
-import com.udnahc.immichgallery.domain.action.timeline.ClearTimelineMosaicCacheAction
 import com.udnahc.immichgallery.domain.action.timeline.LoadBucketAssetsAction
 import com.udnahc.immichgallery.domain.action.timeline.PrepareTimelineMosaicCacheAction
 import com.udnahc.immichgallery.domain.action.timeline.RepairTimelineMosaicCacheAction
@@ -142,6 +141,7 @@ import kotlinx.coroutines.flow.getAndUpdate
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.flow.updateAndGet
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -150,6 +150,8 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.yield
 import kotlinx.datetime.LocalDate
+import org.koin.mp.KoinPlatformTools
+import org.koin.mp.Lockable
 import org.lighthousegames.logging.logging
 import kotlin.time.TimeSource
 import com.udnahc.immichgallery.domain.model.MosaicSectionState as RuntimeMosaicState
@@ -233,7 +235,100 @@ private fun Throwable.timelineMessageOr(
 // refreshed only by explicit manual sync. Cached launch, visible/target loads,
 // retry, and Mosaic settings preparation use Room cache only.
 private const val DISABLE_TIMELINE_NON_MANUAL_SERVER_SYNC = true
-private const val TIMELINE_MOSAIC_CONFIG_PREP_OWNER_KEY = "timeline"
+private val timelineMosaicConfigPrepOwnerId = MutableStateFlow(0L)
+
+internal data class TimelineDisplayCacheLayout(
+    val groupSize: TimelineGroupSize,
+    val dayGroupingZoneId: String,
+    val availableWidth: Float,
+    val targetRowHeight: Float,
+    val maxRowHeight: Float,
+    val mosaicColumnCount: Int,
+    val viewConfig: ViewConfig,
+    val bucketOrder: List<String>
+)
+
+internal class TimelineDisplayItemsCache {
+    private var layout: TimelineDisplayCacheLayout? = null
+    var bucketItems: Map<String, List<TimelineDisplayItem>> = emptyMap()
+        private set
+    private var flatItems: List<TimelineDisplayItem> = emptyList()
+
+    fun updateLayout(next: TimelineDisplayCacheLayout): Boolean {
+        if (layout == next) return false
+        layout = next
+        store(emptyMap(), emptyList())
+        return true
+    }
+
+    fun reuseFlatItems(
+        newBucketItems: Map<String, List<TimelineDisplayItem>>,
+        anyChanged: Boolean
+    ): List<TimelineDisplayItem>? {
+        if (anyChanged || flatItems.isEmpty() || newBucketItems.size != bucketItems.size) return null
+        bucketItems = newBucketItems
+        return flatItems
+    }
+
+    fun store(bucketItems: Map<String, List<TimelineDisplayItem>>, flatItems: List<TimelineDisplayItem>) {
+        this.bucketItems = bucketItems
+        this.flatItems = flatItems
+    }
+}
+
+internal fun timelineDayHeader(timeBucket: String, bucketIndex: Int, group: DayGroup): HeaderItem =
+    HeaderItem(
+        gridKey = "dh_${timeBucket}_${group.sectionKey}",
+        bucketIndex = bucketIndex,
+        sectionLabel = group.sectionKey,
+        label = group.sectionKey,
+        assetGroupDisplayLabel = group.label
+    )
+
+internal class TimelineMosaicPublication {
+    internal val buffer = TimelineMosaicPublishBuffer()
+    val repairRequired = MutableStateFlow<Set<MosaicCacheKey>>(emptySet())
+    // A recompute derives geometry from its own items, so a repeat would loop.
+    val recomputedRepair = MutableStateFlow<Set<MosaicCacheKey>>(emptySet())
+
+    fun markRepairRequired(keys: Set<MosaicCacheKey>, assetRevisions: Map<String, Int>): Set<MosaicCacheKey> {
+        val recomputed = recomputedRepair.value
+        val current = keys.filterTo(mutableSetOf()) {
+            it.assetRevision == (assetRevisions[it.timeBucket] ?: 0) && it !in recomputed
+        }
+        if (current.isNotEmpty()) repairRequired.update { it + current }
+        return current
+    }
+
+    fun trackRecomputedReady(key: MosaicCacheKey, recomputedRepairKeys: MutableSet<MosaicCacheKey>) {
+        if (key in repairRequired.value) recomputedRepairKeys.add(key)
+    }
+
+    inline fun applyMosaicPublishBatch(
+        pending: List<PendingMosaicPublish>,
+        generation: TimelineRuntimeGenerationSnapshot,
+        apply: (PendingMosaicPublish) -> Boolean
+    ): PendingMosaicPublish? {
+        val publish = buffer.coalesceCurrent(
+            pending = pending,
+            currentGlobalGeneration = generation.globalGeneration,
+            currentBucketGenerations = generation.bucketGenerations
+        ) ?: return null
+        if (!apply(publish)) return null
+        publish.completeRecomputedRepairs(repairRequired, recomputedRepair)
+        return publish
+    }
+}
+
+private data class TimelineSectionLabelsKey(
+    val buckets: List<TimelineBucket>,
+    val groupSize: TimelineGroupSize,
+    val groupingZoneId: String,
+    val assetRevisions: Map<String, Int>,
+    val materializationRevisions: Map<String, Int>,
+    val loadedBuckets: Set<String>,
+    val skeletonSectionKeys: Map<String, List<String>>
+)
 
 internal enum class TimelineStartupMode {
     Cold,
@@ -720,6 +815,11 @@ internal fun MutableMap<MosaicCacheKey, TimelineMosaicReadyMemo>.pruneObsoleteRe
 private fun BucketData.assetRevisionFor(timeBucket: String): Int =
     assetRevisions[timeBucket] ?: 0
 
+internal fun BucketData.matchesAssetRevisions(
+    timeBuckets: Set<String>,
+    expectedRevisions: Map<String, Int>
+): Boolean = timeBuckets.all { assetRevisionFor(it) == (expectedRevisions[it] ?: 0) }
+
 private fun timelineBucketHeaderKey(timeBucket: String): String = "h_$timeBucket"
 
 private fun BucketData.materializationRevisionFor(timeBucket: String): Int =
@@ -736,6 +836,22 @@ private fun Map<String, Int>.incrementRevisions(timeBuckets: Set<String>): Map<S
             put(timeBucket, (this@incrementRevisions[timeBucket] ?: 0) + 1)
         }
     }
+}
+
+internal fun BucketData.publishAssetSyncBuckets(
+    successfulBucketIds: Set<String>,
+    failedBucketIds: Set<String>,
+    changedSuccessfulBucketIds: Set<String>
+): BucketData {
+    val updated = copy(
+        cachedBuckets = cachedBuckets + successfulBucketIds - failedBucketIds,
+        loadedBuckets = loadedBuckets - changedSuccessfulBucketIds - failedBucketIds,
+        loadingBuckets = loadingBuckets - successfulBucketIds - failedBucketIds,
+        failedBuckets = failedBuckets + failedBucketIds - successfulBucketIds,
+        materializationPublishOwners = materializationPublishOwners - changedSuccessfulBucketIds,
+        assetRevisions = assetRevisions.incrementRevisions(changedSuccessfulBucketIds)
+    )
+    return if (updated == this) this else updated
 }
 
 internal fun BucketData.publishMaterializedBucketsWithStamps(
@@ -849,7 +965,6 @@ class TimelineViewModel(
     private val repairTimelineMosaicCacheAction: RepairTimelineMosaicCacheAction,
     private val getTimelineMosaicCacheStatusUseCase: GetTimelineMosaicCacheStatusUseCase,
     private val getTimelineMosaicSkeletonUseCase: GetTimelineMosaicSkeletonUseCase,
-    private val clearTimelineMosaicCacheAction: ClearTimelineMosaicCacheAction,
     private val overlayCoordinator: TimelineOverlayCoordinator,
     private val getTimelineGroupSizeUseCase: GetTimelineGroupSizeUseCase,
     private val getTargetRowHeightUseCase: GetTargetRowHeightUseCase,
@@ -893,8 +1008,14 @@ class TimelineViewModel(
         super.onCleared()
         val requestId = ownedManualSyncRequestId.getAndUpdate { null }
         if (requestId != null) timelineManualSyncCoordinator.retireRequests(listOf(requestId))
-        mosaicConfigPreparationCoordinator.unregister(TIMELINE_MOSAIC_CONFIG_PREP_OWNER_KEY)
-        timelineMosaicQueue.close()
+        KoinPlatformTools.synchronized(timelineMosaicResetLock) {
+            isTimelineMosaicResetClosed = true
+            timelineMosaicQueue.close()
+            val requests = timelineMosaicResetRequests.values.toList()
+            timelineMosaicResetRequests.clear()
+            requests.forEach { it.completion.complete(Unit) }
+        }
+        mosaicConfigPreparationCoordinator.unregister(timelineMosaicConfigPrepOwnerKey)
         timelineMosaicDispatcherProvider.close()
         mosaicPublishSignalBuffer.close()
         mosaicRepairSignalBuffer.close()
@@ -922,9 +1043,8 @@ class TimelineViewModel(
         MutableStateFlow<Map<MosaicCacheKey, TimelineMosaicSectionGeometry>>(emptyMap())
     private val _bucketGeometryStates = MutableStateFlow<Map<MosaicCacheKey, Float>>(emptyMap())
     private val _timelineSkeleton = MutableStateFlow(TimelineSkeletonState())
-    private val repairRequiredMosaicKeys = MutableStateFlow<Set<MosaicCacheKey>>(emptySet())
-    // Sections already recomputed once; a recompute derives geometry from its own items, so a repeat would loop.
-    private val recomputedRepairMosaicKeys = MutableStateFlow<Set<MosaicCacheKey>>(emptySet())
+    internal val timelineSkeleton = _timelineSkeleton.asStateFlow()
+    private val mosaicPublication = TimelineMosaicPublication()
     private val progressiveMosaicBuffer = TimelineProgressiveMosaicBuffer()
     private val progressiveMosaicFlushRequests = MutableStateFlow(ProgressiveMosaicFlushRequest())
 
@@ -934,7 +1054,7 @@ class TimelineViewModel(
     private val _buildError = MutableStateFlow<ConnectionUiMessage?>(null)
     val buildError: StateFlow<ConnectionUiMessage?> = combine(coldSync.failure, _buildError) { cold, warm ->
         cold ?: warm
-    }.stateIn(viewModelScope, SharingStarted.Eagerly, null)
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
 
     // Single owner for `timeBucket -> assets`, shared between the grid's
     // buildDisplayItems pipeline and the overlay's pager. Runtime producers
@@ -943,21 +1063,16 @@ class TimelineViewModel(
     private val bucketAssetsCache = TimelineBucketAssetsRuntimeCache()
 
     // Derived-item caches are layout-dependent, still single-threaded on Default.
-    private var cachedBucketItems: Map<String, List<TimelineDisplayItem>> = emptyMap()
-    private var cachedFlatItems: List<TimelineDisplayItem> = emptyList()
-    private var cachedGroupSize: TimelineGroupSize? = null
-    private var cachedAvailableWidth: Float? = null
-    private var cachedTargetRowHeight: Float? = null
-    private var cachedMaxRowHeight: Float? = null
-    private var cachedMosaicColumnCount: Int? = null
-    private var cachedViewConfig: ViewConfig? = null
-    private var cachedBucketOrder: List<String> = emptyList()
+    private val displayItemsCache = TimelineDisplayItemsCache()
     private var cachedPageIndexKey: TimelinePageIndexCacheKey? = null
     private var cachedPageIndex: TimelinePageIndex = TimelinePageIndex()
     private var cachedScrollbarDataKey: TimelineScrollbarDataCacheKey? = null
     private var cachedScrollbarData: ScrollbarData = ScrollbarData()
     private var cachedDisplayIndexItems: List<TimelineDisplayItem>? = null
     private var cachedDisplayIndex: TimelineDisplayIndex = TimelineDisplayIndex()
+    private var cachedSectionLabelsKey: TimelineSectionLabelsKey? = null
+    private var cachedSectionLabelsSkeletons: Map<String, TimelineMosaicBucketSkeleton>? = null
+    private var cachedSectionLabelsByKey: Map<String, AssetGroupDisplayLabel> = emptyMap()
     private val refreshQueueMutex = Mutex()
     private val pendingVisibleRefreshBuckets = mutableListOf<String>()
     private val pendingScrollbarDragRefreshBuckets = mutableSetOf<String>()
@@ -969,7 +1084,9 @@ class TimelineViewModel(
     private val timelineMosaicQueue = TimelineMosaicQueueActor(viewModelScope)
     private val timelineMosaicWorkerMutex = Mutex()
     private val timelineRuntimePublicationMutex = Mutex()
-    private val timelineMosaicResetMutex = Mutex()
+    private val timelineMosaicConfigPrepOwnerKey = "timeline_${timelineMosaicConfigPrepOwnerId.updateAndGet { it + 1 }}"
+    private val timelineMosaicResetLock = Lockable()
+    private var isTimelineMosaicResetClosed = false
     private val activeTimelineMosaicJobs = mutableMapOf<Long, Job>()
     private var nextTimelineMosaicResetId = 0L
     private val timelineMosaicResetRequests = mutableMapOf<Long, TimelineMosaicRuntimeResetRequest>()
@@ -982,7 +1099,6 @@ class TimelineViewModel(
     // buffer keeps the newest value per section/repair key and one conflated
     // wakeup instead of one channel entry per publish.
     private val mosaicPublishSignalBuffer = TimelineMosaicPublishSignalBuffer()
-    private val mosaicPublishBuffer = TimelineMosaicPublishBuffer()
     private val mosaicRepairSignalBuffer = TimelineMosaicRepairSignalBuffer()
     private val deferredTimelineDrainSignal = Channel<Unit>(Channel.CONFLATED)
 
@@ -1034,7 +1150,7 @@ class TimelineViewModel(
             )
         )
 
-        mosaicConfigPreparationCoordinator.register(TIMELINE_MOSAIC_CONFIG_PREP_OWNER_KEY) {
+        mosaicConfigPreparationCoordinator.register(timelineMosaicConfigPrepOwnerKey) {
             cancelObsoleteTimelineMosaicWorkForConfigPrepare()
         }
 
@@ -1145,31 +1261,31 @@ class TimelineViewModel(
                         sessionStamp = sessionPending.first().sessionStamp
                     ) publication@{
                         mutateTimelineRuntime {
-                            val generationSnapshot = runtimeStateStore.generationSnapshot()
                             val currentSessionPending = sessionPending.filter(::isCurrentMosaicPublishOrigin)
-                            val publish = mosaicPublishBuffer.coalesceCurrent(
+                            val published = mosaicPublication.applyMosaicPublishBatch(
                                 pending = currentSessionPending,
-                                currentGlobalGeneration = generationSnapshot.globalGeneration,
-                                currentBucketGenerations = generationSnapshot.bucketGenerations
-                            ) ?: return@mutateTimelineRuntime
-                            if (isTimelineScrollActive.value) {
-                                runtimeStateStore.requeueMosaicPublishes(currentSessionPending)
-                                requestDeferredTimelineDrainIfSettled()
-                                return@mutateTimelineRuntime
-                            }
-                            if (publish.geometryUpdates.isNotEmpty()) {
-                                _mosaicGeometryStates.update { states -> states + publish.geometryUpdates }
-                            }
-                            if (publish.stateUpdates.isNotEmpty()) {
-                                _mosaicStates.update { states ->
-                                    timelineMergeMosaicStateUpdatesPreservingReady(states, publish.stateUpdates)
+                                generation = runtimeStateStore.generationSnapshot()
+                            ) { publish ->
+                                if (isTimelineScrollActive.value) {
+                                    runtimeStateStore.requeueMosaicPublishes(currentSessionPending)
+                                    requestDeferredTimelineDrainIfSettled()
+                                    return@applyMosaicPublishBatch false
                                 }
-                                progressiveMosaicBuffer.clearKeys(publish.stateUpdates.keys)
-                            }
-                            if (publish.geometryUpdates.isNotEmpty()) {
+                                if (publish.geometryUpdates.isNotEmpty()) {
+                                    _mosaicGeometryStates.update { states -> states + publish.geometryUpdates }
+                                }
+                                if (publish.stateUpdates.isNotEmpty()) {
+                                    _mosaicStates.update { states ->
+                                        timelineMergeMosaicStateUpdatesPreservingReady(states, publish.stateUpdates)
+                                    }
+                                    progressiveMosaicBuffer.clearKeys(publish.stateUpdates.keys)
+                                }
+                                true
+                            } ?: return@mutateTimelineRuntime
+                            if (published.geometryUpdates.isNotEmpty()) {
                                 scheduleProgressiveMosaicFlush(immediate = true)
                             }
-                            publish.repairRequests.forEach(mosaicRepairSignalBuffer::offer)
+                            published.repairRequests.forEach(mosaicRepairSignalBuffer::offer)
                         }
                     }
                 }
@@ -1674,7 +1790,7 @@ class TimelineViewModel(
     private fun isCurrentRuntimeMosaicSection(key: MosaicCacheKey): Boolean =
         _mosaicStates.value[key] is RuntimeMosaicState.Ready &&
                 _mosaicGeometryStates.value[key] != null &&
-                key !in repairRequiredMosaicKeys.value
+                key !in mosaicPublication.repairRequired.value
 
     private fun settledTimelineBucketIndexes(): List<Int> =
         orderedSettledTimelineBucketIndexes(
@@ -1786,8 +1902,8 @@ class TimelineViewModel(
             skeletonLoadJob?.cancel()
             skeletonLoadJob = null
             skeletonLoadGeneration++
-            repairRequiredMosaicKeys.value = emptySet()
-            recomputedRepairMosaicKeys.value = emptySet()
+            mosaicPublication.repairRequired.value = emptySet()
+            mosaicPublication.recomputedRepair.value = emptySet()
             advanceTimelineMosaicRuntimeGeneration("applied-config")
             progressiveMosaicBuffer.clearAll()
             _mosaicStates.value = emptyMap()
@@ -1826,7 +1942,8 @@ class TimelineViewModel(
 
     private suspend fun beginTimelineMosaicRuntimeReset(mode: TimelineMosaicRuntimeResetMode) {
         val completion = CompletableDeferred<Unit>()
-        timelineMosaicResetMutex.withLock {
+        val enqueued = KoinPlatformTools.synchronized(timelineMosaicResetLock) {
+            if (isTimelineMosaicResetClosed) return@synchronized false
             val next = nextTimelineMosaicResetId + 1L
             nextTimelineMosaicResetId = next
             timelineMosaicResetRequests[next] = TimelineMosaicRuntimeResetRequest(
@@ -1834,12 +1951,13 @@ class TimelineViewModel(
                 mode = mode
             )
             timelineMosaicQueue.send(TimelineMosaicQueueCommand.BeginReset(next))
+            true
         }
-        completion.await()
+        if (enqueued) completion.await()
     }
 
     private suspend fun completeTimelineMosaicRuntimeReset(resetId: Long) {
-        val resetMode = timelineMosaicResetMutex.withLock {
+        val resetMode = KoinPlatformTools.synchronized(timelineMosaicResetLock) {
             timelineMosaicResetRequests[resetId]?.mode
         } ?: TimelineMosaicRuntimeResetMode.PreservePublished
         val resetResult = runIsolatedTimelineRuntimeReset {
@@ -1867,7 +1985,7 @@ class TimelineViewModel(
             }
         }
         timelineMosaicQueue.send(TimelineMosaicQueueCommand.EndReset(resetId))
-        val (resetRequest, staleRequests) = timelineMosaicResetMutex.withLock {
+        val (resetRequest, staleRequests) = KoinPlatformTools.synchronized(timelineMosaicResetLock) {
             val request = timelineMosaicResetRequests.remove(resetId)
             val stale = timelineMosaicResetRequests.keys
                 .filter { it < resetId }
@@ -2407,7 +2525,6 @@ class TimelineViewModel(
                                 syncResult.removedBucketIds,
                                 sessionStamp
                             )
-                            clearTimelineMosaicCacheAction.buckets(syncResult.removedBucketIds)
 
                             if (isColdSync) {
                                 _bucketData.update { it.copy(buckets = buckets) }
@@ -3604,7 +3721,7 @@ class TimelineViewModel(
         if (pendingRepairRequiredMosaicKeys.isEmpty()) return
         val keys = pendingRepairRequiredMosaicKeys.toSet()
         pendingRepairRequiredMosaicKeys.clear()
-        val newKeys = keys - repairRequiredMosaicKeys.value
+        val newKeys = keys - mosaicPublication.repairRequired.value
         if (newKeys.isEmpty()) return
         viewModelScope.launch(Dispatchers.Default) {
             markTimelineMosaicRepairRequired(newKeys)
@@ -3689,24 +3806,48 @@ class TimelineViewModel(
         data: BucketData,
         groupSize: TimelineGroupSize,
         skeletonBuckets: Map<String, TimelineMosaicBucketSkeleton>
-    ): Map<String, AssetGroupDisplayLabel> = buildMap {
-        data.buckets.forEach { bucket ->
-            put(
-                monthMosaicSectionKey(bucket.timeBucket),
-                bucket.displayLabel
-            )
-            if (groupSize == TimelineGroupSize.DAY) {
-                skeletonBuckets[bucket.timeBucket]?.sections?.forEach { section ->
-                    timelineDaySectionDisplayLabel(section.sectionKey)?.let { put(section.sectionKey, it) }
+    ): Map<String, AssetGroupDisplayLabel> {
+        val groupByDay = groupSize == TimelineGroupSize.DAY
+        val sectionKeys = when {
+            !groupByDay -> emptyMap()
+            cachedSectionLabelsSkeletons === skeletonBuckets ->
+                cachedSectionLabelsKey?.skeletonSectionKeys.orEmpty()
+            else -> skeletonBuckets.mapValues { (_, skeleton) -> skeleton.sections.map { it.sectionKey } }
+        }
+        cachedSectionLabelsSkeletons = skeletonBuckets.takeIf { groupByDay }
+        val key = TimelineSectionLabelsKey(
+            buckets = data.buckets,
+            groupSize = groupSize,
+            groupingZoneId = timelineMosaicGroupingZoneId(groupSize),
+            assetRevisions = if (groupByDay) data.assetRevisions else emptyMap(),
+            materializationRevisions = if (groupByDay) data.materializationRevisions else emptyMap(),
+            loadedBuckets = if (groupByDay) data.loadedBuckets else emptySet(),
+            skeletonSectionKeys = sectionKeys
+        )
+        if (cachedSectionLabelsKey == key) return cachedSectionLabelsByKey
+
+        val labels = buildMap {
+            data.buckets.forEach { bucket ->
+                put(
+                    monthMosaicSectionKey(bucket.timeBucket),
+                    bucket.displayLabel
+                )
+                if (groupSize == TimelineGroupSize.DAY) {
+                    skeletonBuckets[bucket.timeBucket]?.sections?.forEach { section ->
+                        timelineDaySectionDisplayLabel(section.sectionKey)?.let { put(section.sectionKey, it) }
+                    }
+                    val assets = assetsForRender(bucket.timeBucket) ?: return@forEach
+                    dayGroupsForBucket(
+                        timeBucket = bucket.timeBucket,
+                        assetRevision = data.assetRevisionFor(bucket.timeBucket),
+                        assets = assets
+                    ).forEach { group -> put(group.sectionKey, group.label) }
                 }
-                val assets = assetsForRender(bucket.timeBucket) ?: return@forEach
-                dayGroupsForBucket(
-                    timeBucket = bucket.timeBucket,
-                    assetRevision = data.assetRevisionFor(bucket.timeBucket),
-                    assets = assets
-                ).forEach { group -> put(group.sectionKey, group.label) }
             }
         }
+        cachedSectionLabelsKey = key
+        cachedSectionLabelsByKey = labels
+        return labels
     }
 
     /**
@@ -3738,25 +3879,17 @@ class TimelineViewModel(
         // display item stores bucketIndex. Reusing old items after insert/remove
         // or reorder would leave click, scroll, and return targeting pointing at
         // the wrong bucket even when the bucket's own assets did not change.
-        if (groupSize != cachedGroupSize ||
-            availableWidth != cachedAvailableWidth ||
-            targetRowHeight != cachedTargetRowHeight ||
-            maxRowHeight != cachedMaxRowHeight ||
-            mosaicColumnCount != cachedMosaicColumnCount ||
-            viewConfig != cachedViewConfig ||
-            bucketOrder != cachedBucketOrder
-        ) {
-            cachedBucketItems = emptyMap()
-            cachedFlatItems = emptyList()
-            readyMosaicMemoByKey.clear()
-            cachedGroupSize = groupSize
-            cachedAvailableWidth = availableWidth
-            cachedTargetRowHeight = targetRowHeight
-            cachedMaxRowHeight = maxRowHeight
-            cachedMosaicColumnCount = mosaicColumnCount
-            cachedViewConfig = viewConfig
-            cachedBucketOrder = bucketOrder
-        }
+        val layout = TimelineDisplayCacheLayout(
+            groupSize = groupSize,
+            dayGroupingZoneId = timelineMosaicGroupingZoneId(groupSize),
+            availableWidth = availableWidth,
+            targetRowHeight = targetRowHeight,
+            maxRowHeight = maxRowHeight,
+            mosaicColumnCount = mosaicColumnCount,
+            viewConfig = viewConfig,
+            bucketOrder = bucketOrder
+        )
+        if (displayItemsCache.updateLayout(layout)) readyMosaicMemoByKey.clear()
 
         val bucketGeometryRequest = timelineMosaicGeometryRequest(
             availableWidth = mosaicLayoutSpec?.availableWidth ?: availableWidth,
@@ -3816,7 +3949,7 @@ class TimelineViewModel(
             val cacheKey =
                 "${timeBucket}_${stateKey}_${assetRevision}_${materializationRevision}_${layoutKey}_${geometryKey}_$skeletonKey"
 
-            val cached = cachedBucketItems[cacheKey]
+            val cached = displayItemsCache.bucketItems[cacheKey]
             if (cached != null) {
                 newCache[cacheKey] = cached
             } else {
@@ -3842,12 +3975,7 @@ class TimelineViewModel(
             }
         }
 
-        if (!anyChanged && cachedFlatItems.isNotEmpty() &&
-            newCache.size == cachedBucketItems.size
-        ) {
-            cachedBucketItems = newCache
-            return cachedFlatItems
-        }
+        displayItemsCache.reuseFlatItems(newCache, anyChanged)?.let { return it }
 
         val totalSize = newCache.values.sumOf { it.size }
         val items = ArrayList<TimelineDisplayItem>(totalSize)
@@ -3903,8 +4031,7 @@ class TimelineViewModel(
             newCache[cacheKey]?.let { items.addAll(it) }
         }
 
-        cachedBucketItems = newCache
-        cachedFlatItems = items
+        displayItemsCache.store(newCache, items)
         return items
     }
 
@@ -4184,15 +4311,7 @@ class TimelineViewModel(
                             val dayOrdinalBase = nextDayOrdinalBase
                             nextDayOrdinalBase += dayGroup.assets.size
                             val daySectionKey = dayGroup.sectionKey
-                            items.add(
-                                HeaderItem(
-                                    gridKey = "dh_${timeBucket}_$daySectionKey",
-                                    bucketIndex = index,
-                                    sectionLabel = daySectionKey,
-                                    label = daySectionKey,
-                                    assetGroupDisplayLabel = dayGroup.label
-                                )
-                            )
+                            items.add(timelineDayHeader(timeBucket, index, dayGroup))
                             val dayMosaicKey = mosaicCacheKey(
                                 timeBucket = timeBucket,
                                 sectionKey = daySectionKey,
@@ -5059,23 +5178,11 @@ class TimelineViewModel(
             currentGenerationSnapshot = runtimeStateStore.generationSnapshot(),
             currentAssetRevisions = _bucketData.value.assetRevisions
         ) == true
-        // Successful sync means loaded/failed state changed; changed sync means
-        // the persisted ordered assets changed and derived layout must be
-        // recalculated for that bucket. Keep these separate so no-op launch
-        // syncs do not repack the whole timeline.
         changedSuccessfulBucketIds.forEach { timeBucket ->
             invalidateRuntimeMosaicAssignmentsLocked(timeBucket)
         }
         _bucketData.update { data ->
-            data.copy(
-                cachedBuckets = data.cachedBuckets + successfulBucketIds - failedBucketIds,
-                loadedBuckets = data.loadedBuckets + successfulBucketIds - failedBucketIds,
-                loadingBuckets = data.loadingBuckets - successfulBucketIds - failedBucketIds,
-                failedBuckets = data.failedBuckets + failedBucketIds - successfulBucketIds,
-                materializationPublishOwners = data.materializationPublishOwners -
-                        changedSuccessfulBucketIds,
-                assetRevisions = data.assetRevisions.incrementRevisions(changedSuccessfulBucketIds)
-            )
+            data.publishAssetSyncBuckets(successfulBucketIds, failedBucketIds, changedSuccessfulBucketIds)
         }
         if (acceptsManualMosaicResult) {
             TimelineManualMosaicPublicationOrigin(
@@ -5131,17 +5238,13 @@ class TimelineViewModel(
                     .toSet()
             )
         }
-        repairRequiredMosaicKeys.update { keys -> keys.filterNot { it.timeBucket == timeBucket }.toSet() }
-        recomputedRepairMosaicKeys.update { keys -> keys.filterNot { it.timeBucket == timeBucket }.toSet() }
+        mosaicPublication.repairRequired.update { keys -> keys.filterNot { it.timeBucket == timeBucket }.toSet() }
+        mosaicPublication.recomputedRepair.update { keys -> keys.filterNot { it.timeBucket == timeBucket }.toSet() }
     }
 
     private suspend fun markTimelineMosaicRepairRequired(keys: Set<MosaicCacheKey>) {
         val currentKeys = mutateTimelineRuntime {
-            val revisions = _bucketData.value.assetRevisions
-            val recomputed = recomputedRepairMosaicKeys.value
-            keys.filter { it.assetRevision == (revisions[it.timeBucket] ?: 0) && it !in recomputed }.toSet().also { current ->
-                if (current.isNotEmpty()) repairRequiredMosaicKeys.update { it + current }
-            }
+            mosaicPublication.markRepairRequired(keys, _bucketData.value.assetRevisions)
         }
         if (currentKeys.isEmpty()) return
         log.w { "Timeline Mosaic sections disagree with persisted geometry; recomputing sections=<redacted>" }
@@ -5209,7 +5312,7 @@ class TimelineViewModel(
         return restored
     }
 
-    private suspend fun requestPersistedBucketGeometryForCachedBuckets(
+    internal suspend fun requestPersistedBucketGeometryForCachedBuckets(
         sessionStamp: SessionOperationStamp =
             sessionOperationRunner.stampForOwner(ownerSessionEpoch),
         onlyIfIdle: Boolean = false
@@ -5287,10 +5390,13 @@ class TimelineViewModel(
                     }
                     val primaryReadSkeletons = primaryResult.getOrNull()?.buckets
                     val siblingReadSkeletons = siblingResult.getOrNull()?.buckets
+                    val persistedReadsEmpty =
+                        primaryReadSkeletons?.isEmpty() == true && siblingReadSkeletons?.isEmpty() == true
 
                     val repairOrigin = mutateTimelineRuntime {
                         if (generation != skeletonLoadGeneration) return@mutateTimelineRuntime null
                         val data = _bucketData.value
+                        if (!data.isSourceReady && persistedReadsEmpty) return@mutateTimelineRuntime null
                         val expectedBuckets = expectedSkeletonBuckets(data)
                         val missingBuckets = expectedBuckets.filterTo(linkedSetOf()) { bucket ->
                             primaryReadSkeletons?.containsKey(bucket) != true ||
@@ -5371,6 +5477,10 @@ class TimelineViewModel(
                         val data = _bucketData.value
                         val currentGenerationSnapshot = runtimeStateStore.generationSnapshot()
                         val activeIdentity = timelineSkeletonIdentity(_uiConfig.value)
+                        if (!data.isSourceReady && persistedReadsEmpty) {
+                            handledCompletionLocked = true
+                            return@mutateTimelineRuntime
+                        }
                         val completed = preparedGeometryCoordinator.completeFullLoad(
                             readOrigin = origin,
                             primaryReadSkeletons = primaryReadSkeletons,
@@ -5411,6 +5521,7 @@ class TimelineViewModel(
                                 if (!handledCompletionLocked &&
                                     generation == skeletonLoadGeneration &&
                                     !timelineGeometryReady.value &&
+                                    _bucketData.value.isSourceReady &&
                                     timelineSkeletonIdentity(_uiConfig.value) == failedIdentity
                                 ) {
                                     failTimelineSkeletonLoadLocked(
@@ -5551,7 +5662,7 @@ class TimelineViewModel(
         )
     }
 
-    private suspend fun publishPrecomputedMosaicResult(
+    internal suspend fun publishPrecomputedMosaicResult(
         result: TimelineMosaicPrecomputeResult,
         primaryGroupSize: TimelineGroupSize,
         columnCount: Int,
@@ -5566,7 +5677,10 @@ class TimelineViewModel(
         val summariesByGroup = result.resolvedBucketGeometrySummariesByGroup(primaryGroupSize)
         val sectionSummariesByGroup = result.resolvedSectionGeometrySummariesByGroup(primaryGroupSize)
         val skeletonsByGroup = result.resolvedBucketSkeletonsByGroup(primaryGroupSize)
-        if (summariesByGroup.isEmpty() && sectionSummariesByGroup.isEmpty() && skeletonsByGroup.isEmpty()) return
+        val emptyResult = summariesByGroup.values.all { it.isEmpty() } &&
+                sectionSummariesByGroup.values.all { it.isEmpty() } &&
+                skeletonsByGroup.values.all { it.isEmpty() }
+        if (emptyResult && result.failedBucketIds.isNotEmpty()) return
         val publishBlock: suspend () -> Unit = {
             val missingSkeletonBuckets = mutateTimelineRuntime {
                 if (originStamp != null) {
@@ -5588,7 +5702,10 @@ class TimelineViewModel(
                     }
                 }
                 val data = _bucketData.value
-                val currentRevisions = data.assetRevisions + assetRevisions
+                val requiredBuckets = expectedSkeletonBuckets(data)
+                if (emptyResult && !(data.isSourceReady && data.buckets.isEmpty() && requiredBuckets.isEmpty())) {
+                    return@mutateTimelineRuntime emptySet()
+                }
                 val activeIdentity = timelineSkeletonIdentity(_uiConfig.value)
                 val missing = preparedGeometryCoordinator.publishPrecomputedResult(
                     summariesByGroup = summariesByGroup,
@@ -5597,9 +5714,9 @@ class TimelineViewModel(
                     columnCount = columnCount,
                     families = families,
                     geometryRequest = geometryRequest,
-                    assetRevisions = currentRevisions,
+                    assetRevisions = data.assetRevisions,
                     activeIdentity = activeIdentity,
-                    requiredBuckets = expectedSkeletonBuckets(data),
+                    requiredBuckets = requiredBuckets,
                     isSourceReady = data.isSourceReady
                 )
                 if (timelineGeometryReady.value) {
@@ -6193,6 +6310,7 @@ class TimelineViewModel(
                 .toMap()
         if (!runtimeStateStore.isCurrent(capturedOriginPublishStamp)) return emptySet()
         val stateUpdates = seedStateUpdates.toMutableMap()
+        val recomputedRepairKeys = mutableSetOf<MosaicCacheKey>()
         val geometryUpdates = seedGeometryUpdates.toMutableMap()
         val failedBuckets = mutableSetOf<String>()
         for (timeBucket in timeBuckets) {
@@ -6302,10 +6420,7 @@ class TimelineViewModel(
                                 expectedStamp = generationStamp,
                                 sessionStamp = sessionStamp
                             )
-                            if (key in repairRequiredMosaicKeys.value) {
-                                repairRequiredMosaicKeys.update { it - key }
-                                recomputedRepairMosaicKeys.update { it + key }
-                            }
+                            mosaicPublication.trackRecomputedReady(key, recomputedRepairKeys)
                             stateUpdates[key] = RuntimeMosaicState.Ready(
                                 assignments = result.value.assignments,
                                 displayRecords = resolvedSectionDisplayRecordsOrEmpty(
@@ -6372,6 +6487,7 @@ class TimelineViewModel(
         } else {
             emptyList()
         }
+        currentCoroutineContext().ensureActive()
         publishMosaicUpdates(
             sessionStamp = sessionStamp,
             stateUpdates = stateUpdates,
@@ -6380,7 +6496,8 @@ class TimelineViewModel(
             originConfig = activeMosaicConfigFor(config),
             originGeometryRequest = timelineMosaicGeometryRequest(config, columnCount),
             originAssetRevisions = revisions.filterKeys { it in timeBuckets },
-            repairRequests = repairRequests
+            repairRequests = repairRequests,
+            recomputedRepairKeys = recomputedRepairKeys
         )
         return failedBuckets
     }
@@ -6457,7 +6574,7 @@ class TimelineViewModel(
         val requests = coalesceTimelineMosaicRepairRequests(pending)
         requests.forEachIndexed { index, request ->
             if (isTimelineScrollActive.value) {
-                mosaicRepairSignalBuffer.requeueAll(requests.drop(index))
+                mosaicRepairSignalBuffer.requeueCurrent(requests.drop(index), ::isCurrentTimelineMosaicRepair)
                 return
             }
             try {
@@ -6495,31 +6612,34 @@ class TimelineViewModel(
                                 }
                                 return@repairOperation
                             }
-                            val commitOutcome = commitTimelineRuntime(
-                                requireSettled = true,
-                                isCurrent = { isCurrentTimelineMosaicRepair(request) }
-                            ) {
-                                val commitResult = repairTimelineMosaicCacheAction.commit(prepared)
-                                commitResult.onFailure { error ->
-                                    if (error is CancellationException) throw error
-                                    log.e {
-                                        "Timeline runtime Mosaic repair persistence failed bucket=<redacted>"
-                                    }
-                                }.onSuccess {
+                            val commitOutcome = commitTimelineRuntime(requireSettled = false) {
+                                commitCurrentTimelineMosaicRepair(
+                                    isCurrent = { isCurrentTimelineMosaicRepair(request) },
+                                    isScrollActive = { isTimelineScrollActive.value }
+                                ) {
+                                    repairTimelineMosaicCacheAction.commit(prepared).onFailure { error ->
+                                        if (error is CancellationException) throw error
+                                        log.e {
+                                            "Timeline runtime Mosaic repair persistence failed bucket=<redacted>"
+                                        }
+                                    }.isSuccess
+                                }
+                            } ?: TimelineMosaicRepairCommitOutcome.Stale
+                            when (commitOutcome) {
+                                TimelineMosaicRepairCommitOutcome.PausedForScroll ->
+                                    mosaicRepairSignalBuffer.requeueCurrent(
+                                        listOf(request), ::isCurrentTimelineMosaicRepair
+                                    )
+                                TimelineMosaicRepairCommitOutcome.Stale -> Unit
+                                is TimelineMosaicRepairCommitOutcome.Committed -> if (commitOutcome.succeeded) {
                                     log.d {
                                         "Timeline runtime Mosaic repair persisted bucket=<redacted> " +
                                                 "elapsed=<redacted>"
                                     }
-                                    requestTimelineSkeletonBucketReload(
-                                        setOf(request.timeBucket),
-                                        request.sessionStamp
-                                    )
+                                    requestTimelineSkeletonBucketReload(setOf(request.timeBucket), request.sessionStamp)
                                 }
-                                commitResult.isSuccess
                             }
-                            if (commitOutcome == null) {
-                                mosaicRepairSignalBuffer.requeueAll(listOf(request))
-                            }
+                            Unit
                         }
                     }.await()
                 }
@@ -6563,7 +6683,8 @@ class TimelineViewModel(
         originGeometryRequest: TimelineMosaicGeometryRequest? =
             timelineMosaicGeometryRequest(_uiConfig.value, _uiConfig.value.mosaicColumnCount),
         originAssetRevisions: Map<String, Int> = _bucketData.value.assetRevisions,
-        repairRequests: List<TimelineMosaicRepairRequest> = emptyList()
+        repairRequests: List<TimelineMosaicRepairRequest> = emptyList(),
+        recomputedRepairKeys: Set<MosaicCacheKey> = emptySet()
     ) {
         if (stateUpdates.isEmpty() && geometryUpdates.isEmpty() && repairRequests.isEmpty()) return
         val publishBuckets = stateUpdates.keys.map { it.timeBucket }.toSet() +
@@ -6580,7 +6701,8 @@ class TimelineViewModel(
             originConfig = originConfig,
             originGeometryRequest = originGeometryRequest,
             originAssetRevisions = resolvedOriginAssetRevisions,
-            repairRequests = repairRequests
+            repairRequests = repairRequests,
+            recomputedRepairKeys = recomputedRepairKeys
         )
         if (isTimelineScrollActive.value) {
             if (runtimeStateStore.deferMosaicPublish(publish)) {
@@ -6747,7 +6869,7 @@ class TimelineViewModel(
                         .orEmpty()
                 )
             }
-            val repairRequiredKeys = repairRequiredMosaicKeys.value.filter { it in cachedUpdates.keys }.toSet()
+            val repairRequiredKeys = mosaicPublication.repairRequired.value.filter { it in cachedUpdates.keys }.toSet()
             val updates = cachedUpdates - repairRequiredKeys
             val missingBucketIds = status.missingBucketIds + repairRequiredKeys.map { it.timeBucket }
             val missingSectionKeysByBucket = missingBucketIds.associateWith { bucket ->
@@ -6861,8 +6983,7 @@ class TimelineViewModel(
                         return@mutateTimelineRuntime
                     }
                     if (!runtimeStateStore.isCurrent(failure.stamp)) return@mutateTimelineRuntime
-                    val currentRevisions = _bucketData.value.assetRevisions
-                    if (failure.timeBuckets.any { currentRevisions[it] != failure.assetRevisions[it] }) {
+                    if (!_bucketData.value.matchesAssetRevisions(failure.timeBuckets, failure.assetRevisions)) {
                         return@mutateTimelineRuntime
                     }
                     _mosaicStates.update { states ->
@@ -6954,7 +7075,9 @@ class TimelineViewModel(
         assetRevision: Int,
         assets: List<Asset>
     ): List<DayGroup> {
-        val key = DayGroupsCacheKey(timeBucket, assetRevision)
+        val key = DayGroupsCacheKey(
+            timeBucket, assetRevision, timelineMosaicGroupingZoneId(TimelineGroupSize.DAY)
+        )
         return runtimeStateStore.dayGroupsFor(key) {
             computeDayGroups(timeBucket, assets)
         }

@@ -62,7 +62,9 @@ import com.udnahc.immichgallery.domain.model.PhotoItem
 import com.udnahc.immichgallery.domain.model.PlaceholderItem
 import com.udnahc.immichgallery.domain.model.RowItem
 import com.udnahc.immichgallery.domain.model.TimelineDateTarget
+import com.udnahc.immichgallery.domain.model.TimelineBucket
 import com.udnahc.immichgallery.domain.model.TimelineDisplayIndex
+import com.udnahc.immichgallery.domain.model.TimelinePageIndex
 import com.udnahc.immichgallery.domain.model.TimelineDisplayItem
 import com.udnahc.immichgallery.domain.model.TimelineScrollTarget
 import com.udnahc.immichgallery.domain.model.TimelineScrollbarTargetTracker
@@ -246,12 +248,9 @@ fun TimelineScreen(
         overlay = { initialIndex, onDismissHost, onCurrentAssetChanged, onStlTransitionActiveChanged, sharedTransitionScope ->
             TimelinePhotoOverlay(
                 windowLaunch = windowLaunch,
-                slideshowWindowSource = viewModel.overlayState.value.let { overlay ->
-                    overlay.pageIndex.pageToBucketIndex(initialIndex)?.let { bucketIndex ->
-                        SlideshowWindowSource.Timeline(
-                            overlay.buckets.toList(), overlay.buckets[bucketIndex].timeBucket)
-                    }
-                },
+                slideshowWindowSource = timelineSlideshowWindowSource(
+                    state.pageIndex, state.buckets, initialIndex
+                ),
                 timelineState = viewModel.overlayState,
                 initialIndex = initialIndex,
                 apiKey = viewModel.apiKey,
@@ -744,6 +743,16 @@ private fun LazyListLayoutInfo.isCoherentWith(projection: TimelineDisplayIndex):
             (item.key as? String)?.let(projection.displayIndexByGridKey::get) == item.index
         }
 
+internal fun timelineSlideshowWindowSource(
+    pageIndex: TimelinePageIndex,
+    buckets: List<TimelineBucket>,
+    initialIndex: Int
+): SlideshowWindowSource.Timeline? {
+    val bucketIndex = pageIndex.pageToBucketIndex(initialIndex) ?: return null
+    val bucket = buckets.getOrNull(bucketIndex) ?: return null
+    return SlideshowWindowSource.Timeline(buckets.toList(), bucket.timeBucket)
+}
+
 @OptIn(ExperimentalSharedTransitionApi::class)
 @Composable
 internal fun TimelineLazyList(
@@ -776,7 +785,7 @@ internal fun TimelineLazyList(
         ) { item ->
             TimelineDisplayItemRenderer(
                 item = item,
-                sectionLabelsByKey = sectionLabelsByKey,
+                headerLabel = if (item is HeaderItem) sectionLabelsByKey[item.sectionLabel] else null,
                 transitionAssetId = transitionAssetId,
                 hiddenAssetId = hiddenAssetId,
                 onPhotoClick = onPhotoClick,
@@ -855,7 +864,7 @@ private fun nativeListScrollFraction(info: LazyListLayoutInfo): Float {
 @Composable
 private fun TimelineDisplayItemRenderer(
     item: TimelineDisplayItem,
-    sectionLabelsByKey: Map<String, AssetGroupDisplayLabel>,
+    headerLabel: AssetGroupDisplayLabel?,
     transitionAssetId: String?,
     hiddenAssetId: String?,
     onPhotoClick: (String) -> Unit,
@@ -864,10 +873,7 @@ private fun TimelineDisplayItemRenderer(
 ) {
     when (item) {
         is HeaderItem -> SectionHeader(
-            label = timelineSectionLabelText(
-                sectionLabelsByKey[item.sectionLabel] ?: item.assetGroupDisplayLabel,
-                item.label
-            )
+            label = timelineSectionLabelText(headerLabel ?: item.assetGroupDisplayLabel, item.label)
         )
         is RowItem -> JustifiedPhotoRow(
             row = item,

@@ -42,8 +42,11 @@ import immichgallery.composeapp.generated.resources.back
 import immichgallery.composeapp.generated.resources.loading_stack
 import immichgallery.composeapp.generated.resources.retry
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.IO
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.datetime.LocalDate
 import org.jetbrains.compose.resources.stringResource
 
@@ -276,7 +279,8 @@ internal class StackSessionController(
         if (request == null || request == previousRequest) return
         requestJob?.cancel()
         requestJob = scope.launch {
-            val result = loadAssetStack(request.assetId)
+            val loader = loadAssetStack
+            val result = withContext(Dispatchers.IO) { loader(request.assetId) }
             state = state.complete(request, result)
         }
     }

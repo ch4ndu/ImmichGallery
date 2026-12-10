@@ -6,6 +6,7 @@ import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import com.russhwolf.settings.Settings
+import com.udnahc.immichgallery.data.local.AppDatabase
 import com.udnahc.immichgallery.data.local.AppDatabaseConstructor
 import com.udnahc.immichgallery.data.local.dao.AssetDao
 import com.udnahc.immichgallery.data.local.dao.SyncMetadataDao
@@ -43,10 +44,12 @@ import com.udnahc.immichgallery.domain.model.TimelineGroupSize
 import com.udnahc.immichgallery.domain.model.TimelineMosaicBucketSkeleton
 import com.udnahc.immichgallery.domain.model.TimelineMosaicGeometryRequest
 import com.udnahc.immichgallery.domain.model.TimelineMosaicGeometrySummary
+import com.udnahc.immichgallery.domain.model.TimelineMosaicPrecomputeResult
 import com.udnahc.immichgallery.domain.model.ViewConfig
 import com.udnahc.immichgallery.domain.model.buildMosaicAssignments
 import com.udnahc.immichgallery.test.TestSettings
 import com.udnahc.immichgallery.ui.model.ConnectionUiMessage
+import com.udnahc.immichgallery.ui.util.MosaicConfigPreparationCoordinator
 import com.udnahc.immichgallery.ui.util.PlatformSyncActivityNotifier
 import com.udnahc.immichgallery.ui.util.TimelineManualSyncStarter
 import io.ktor.client.HttpClient
@@ -61,10 +64,13 @@ import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -314,10 +320,123 @@ class TimelineSkeletonStateTest {
         }
     }
 
+    @Test
+    fun successfulColdEmptyBuildOpensBothSkeletonGroups() = runTest {
+        withColdSyncViewModel(viewConfig = ViewConfig()) { viewModel, metadataResults, marker, _, _ ->
+            viewModel.requestPersistedBucketGeometryForCachedBuckets().join()
+            viewModel.refreshAll()
+            viewModel.isBuilding.first { it }
+            metadataResults.send(Result.success(TimelineBucketSyncResult(emptyList())))
+            viewModel.isBuilding.first { !it }
+            assertNotNull(marker.value)
+            val built = viewModel.timelineSkeleton.value
+            assertEquals(TimelineSkeletonLoadStatus.Loaded, built.status)
+            assertTrue(built.buckets.isEmpty())
+
+            viewModel.setGroupSize(TimelineGroupSize.DAY)
+            val day = viewModel.timelineSkeleton.first {
+                it.identity?.groupSize == TimelineGroupSize.DAY && it.status == TimelineSkeletonLoadStatus.Loaded
+            }
+            assertTrue(day.buckets.isEmpty())
+        }
+    }
+
+    @Test
+    fun siblingPrecomputeUsesLiveAssetRevisionsWhenCallerSnapshotCompetes() = runTest {
+        val families = setOf(MosaicTemplateFamily.FOUR_TILE)
+        val holdReloads = MutableStateFlow(false)
+        withColdSyncViewModel(
+            viewConfig = ViewConfig(mosaicFamilies = families),
+            wrapSessionRunner = { runner ->
+                object : SessionOperationRunner by runner {
+                    override suspend fun <T> runForStamp(stamp: SessionOperationStamp, block: suspend () -> T): T {
+                        if (holdReloads.value) awaitCancellation()
+                        return runner.runForStamp(stamp, block)
+                    }
+                }
+            }
+        ) { viewModel, _, _, _, _ ->
+            viewModel.requestPersistedBucketGeometryForCachedBuckets().join()
+            holdReloads.value = true
+            val active = assertNotNull(viewModel.timelineSkeleton.value.identity)
+            val bucket = "2026-01"
+            val month = skeleton(bucket, 120f)
+            val day = daySkeleton(bucket, 120f, 120f)
+            viewModel.publishPrecomputedMosaicResult(
+                result = TimelineMosaicPrecomputeResult(
+                    successfulBucketIds = setOf(bucket),
+                    failedBucketIds = emptySet(),
+                    bucketSkeletonsByGroup = mapOf(TimelineGroupSize.MONTH to mapOf(bucket to month))
+                ),
+                primaryGroupSize = TimelineGroupSize.MONTH,
+                columnCount = active.columnCount,
+                families = families,
+                geometryRequest = active.geometryRequest
+            )
+            viewModel.publishPrecomputedMosaicResult(
+                result = TimelineMosaicPrecomputeResult(
+                    successfulBucketIds = setOf(bucket),
+                    failedBucketIds = emptySet(),
+                    bucketSkeletonsByGroup = mapOf(TimelineGroupSize.DAY to mapOf(bucket to day))
+                ),
+                primaryGroupSize = TimelineGroupSize.DAY,
+                columnCount = active.columnCount,
+                families = families,
+                geometryRequest = active.geometryRequest,
+                assetRevisions = mapOf(bucket to 1)
+            )
+            assertEquals(TimelineSkeletonLoadStatus.Loaded, viewModel.timelineSkeleton.value.status)
+            assertEquals(mapOf(bucket to month), viewModel.timelineSkeleton.value.buckets)
+        }
+    }
+
+    @Test
+    fun preparedSkeletonsRetainTheActiveAndLatestAlternatePairsAcrossWidthChurn() {
+        val harness = coordinatorHarness()
+        val coordinator = harness.coordinator
+        val families = setOf(MosaicTemplateFamily.FOUR_TILE)
+        val bucket = "2026-01"
+        val groups = mapOf(
+            TimelineGroupSize.MONTH to mapOf(bucket to skeleton(bucket, 120f)),
+            TimelineGroupSize.DAY to mapOf(bucket to daySkeleton(bucket, 120f, 120f))
+        )
+        val identities = listOf(identity) + (1..8).map { index ->
+            identity.copy(geometryRequest = identity.geometryRequest.copy(availableWidth = 400f + 32 * index))
+        }
+        for (prepared in identities) {
+            coordinator.publishPrecomputedResult(
+                summariesByGroup = emptyMap(),
+                sectionSummariesByGroup = emptyMap(),
+                skeletonsByGroup = groups,
+                columnCount = prepared.columnCount,
+                families = families,
+                geometryRequest = prepared.geometryRequest,
+                assetRevisions = emptyMap(),
+                activeIdentity = identity,
+                requiredBuckets = setOf(bucket),
+                isSourceReady = true
+            )
+        }
+        fun sibling(prepared: TimelineSkeletonIdentity) = dayIdentity.copy(geometryRequest = prepared.geometryRequest)
+        for (prepared in listOf(identity, identities.last())) {
+            assertTrue(coordinator.hasDualGroupPreparedCoverage(prepared, setOf(bucket), true, emptyMap()))
+        }
+        for (evicted in identities.drop(1).dropLast(1)) {
+            assertNull(coordinator.currentPreparedSkeletonsForIdentity(evicted, emptyMap()))
+            assertNull(coordinator.currentPreparedSkeletonsForIdentity(sibling(evicted), emptyMap()))
+        }
+        assertTrue(coordinator.restorePreparedForIdentity(dayIdentity, setOf(bucket), true, emptyMap()))
+        assertEquals(dayIdentity, harness.skeletonState.value.identity)
+    }
+
     @OptIn(ExperimentalCoroutinesApi::class)
-    private suspend fun TestScope.withColdSyncViewModel(
+    internal suspend fun TestScope.withColdSyncViewModel(
         beforeColdMarkerRead: suspend () -> Unit = {},
         wrapSessionRunner: (SessionOperationRunner) -> SessionOperationRunner = { it },
+        viewConfig: ViewConfig = ViewConfig(mosaicEnabled = false),
+        bucketObservations: Flow<List<TimelineBucketEntity>> = emptyFlow(),
+        beforeOwnerCreation: (ViewModelStore, MosaicConfigPreparationCoordinator) -> Unit = { _, _ -> },
+        database: AppDatabase = AppDatabaseConstructor.initialize(),
         verify: suspend (
             viewModel: TimelineViewModel,
             metadataResults: Channel<Result<TimelineBucketSyncResult>>,
@@ -329,7 +448,6 @@ class TimelineSkeletonStateTest {
         val metadataResults = Channel<Result<TimelineBucketSyncResult>>()
         val marker = MutableStateFlow<SyncMetadataEntity?>(null)
         val manualStart = CompletableDeferred<Unit>()
-        val database = AppDatabaseConstructor.initialize()
         val client = HttpClient(MockEngine) { engine { addHandler { error("Unexpected HTTP request") } } }
         val graph = koinApplication {
             modules(sharedModule, module {
@@ -338,7 +456,7 @@ class TimelineSkeletonStateTest {
                 single<Settings> { TestSettings() }
                 single<TimelineDao> {
                     object : TimelineDao by database.timelineDao() {
-                        override fun observeBuckets() = emptyFlow<List<TimelineBucketEntity>>()
+                        override fun observeBuckets() = bucketObservations
                         override suspend fun getBucketCount() = 0
                     }
                 }
@@ -378,7 +496,8 @@ class TimelineSkeletonStateTest {
         var ownerJob: Job? = null
         Dispatchers.setMain(StandardTestDispatcher(testScheduler))
         try {
-            graph.koin.get<ServerConfigRepository>().setViewConfig(ViewConfig(mosaicEnabled = false))
+            graph.koin.get<ServerConfigRepository>().setViewConfig(viewConfig)
+            beforeOwnerCreation(store, graph.koin.get<MosaicConfigPreparationCoordinator>())
             val factory = viewModelFactory {
                 initializer<TimelineViewModel> {
                     with(graph.koin) {
@@ -391,7 +510,6 @@ class TimelineSkeletonStateTest {
                             repairTimelineMosaicCacheAction = get(),
                             getTimelineMosaicCacheStatusUseCase = get(),
                             getTimelineMosaicSkeletonUseCase = get(),
-                            clearTimelineMosaicCacheAction = get(),
                             overlayCoordinator = get(),
                             getTimelineGroupSizeUseCase = get(),
                             getTargetRowHeightUseCase = get(),
@@ -413,13 +531,25 @@ class TimelineSkeletonStateTest {
             val viewModel = ViewModelProvider.create(store, factory)[TimelineViewModel::class]
             ownerJob = viewModel.viewModelScope.coroutineContext.job
             viewModel.setTimelineLayoutMetrics(400f, 600f, 4)
-            verify(viewModel, metadataResults, marker, manualStart, graph.koin.get<SessionStateRepository>())
+            val errorCollector = backgroundScope.launch(start = CoroutineStart.UNDISPATCHED) {
+                viewModel.buildError.collect { }
+            }
+            try {
+                verify(viewModel, metadataResults, marker, manualStart, graph.koin.get<SessionStateRepository>())
+            } finally {
+                errorCollector.cancelAndJoin()
+            }
         } finally {
-            store.clear()
-            ownerJob?.join()
-            graph.close()
-            client.close()
-            Dispatchers.resetMain()
+            try {
+                store.clear()
+                kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                    ownerJob?.join()
+                }
+            } finally {
+                graph.close()
+                client.close()
+                Dispatchers.resetMain()
+            }
         }
     }
 

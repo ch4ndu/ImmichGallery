@@ -45,10 +45,11 @@ class SessionStateRepository {
 
     suspend fun <T> withOperation(
         block: suspend (SessionOperationToken) -> T
-    ): T = withOperationForOwner(expectedOwnerEpoch = null, block)
+    ): T = withOperationForOwner(expectedOwnerEpoch = null, block = block)
 
     internal suspend fun <T> withOperationForOwner(
         expectedOwnerEpoch: Long?,
+        expectedGeneration: Long? = null,
         block: suspend (SessionOperationToken) -> T
     ): T {
         val coroutineContext = currentCoroutineContext()
@@ -56,7 +57,7 @@ class SessionStateRepository {
             "A session operation requires an owning coroutine Job"
         }
         val inherited = coroutineContext[SessionOperationContext]?.token
-        val token = register(job, inherited, expectedOwnerEpoch)
+        val token = register(job, inherited, expectedOwnerEpoch, expectedGeneration)
         return try {
             if (inherited == null) {
                 withContext(SessionOperationContext(token)) { block(token) }
@@ -73,12 +74,11 @@ class SessionStateRepository {
     internal suspend fun <T> withOperationForStamp(
         expectedStamp: SessionOperationStamp,
         block: suspend (SessionOperationToken) -> T
-    ): T = withOperationForOwner(expectedStamp.ownerEpoch) { token ->
-        if (token.generation != expectedStamp.generation) {
-            throw StaleSessionOperationException()
-        }
-        block(token)
-    }
+    ): T = withOperationForOwner(
+        expectedOwnerEpoch = expectedStamp.ownerEpoch,
+        expectedGeneration = expectedStamp.generation,
+        block = block
+    )
 
     suspend fun <T> withCommit(
         token: SessionOperationToken,
@@ -176,10 +176,14 @@ class SessionStateRepository {
     private suspend fun register(
         job: Job,
         inherited: SessionOperationToken?,
-        expectedOwnerEpoch: Long?
+        expectedOwnerEpoch: Long?,
+        expectedGeneration: Long?
     ): SessionOperationToken = stateMutex.withLock {
         if (!admissionOpen) throw SessionOperationRejectedException()
         if (expectedOwnerEpoch != null && expectedOwnerEpoch != ownerEpoch) {
+            throw StaleSessionOperationException()
+        }
+        if (expectedGeneration != null && expectedGeneration != generation) {
             throw StaleSessionOperationException()
         }
         val token = inherited ?: SessionOperationToken(generation, ownerEpoch)

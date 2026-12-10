@@ -599,8 +599,7 @@ remains available. The verification marker records presence only, never a key.
 
 The API key is application configuration stored by `multiplatform-settings`,
 not a Room row and not a server session token managed by a platform secure
-credential vault. Android sets `android:allowBackup="false"` in `androidApp` so
-settings and Room cache files are excluded from Android backup. JVM and iOS video place it in media URL queries because
+credential vault. Android sets `android:allowBackup="false"` and `android:dataExtractionRules="@xml/data_extraction_rules"` (excluding `sharedpref`, `database`, and `file` under both `<cloud-backup>` and `<device-transfer>`) in `androidApp` so settings and Room cache files are excluded from Android cloud backup and Android 12+ Device-to-Device transfers. JVM and iOS video place it in media URL queries because
 custom-header delivery is not a supported cross-platform player contract; logs
 and diagnostics must therefore avoid media URLs containing credentials.
 

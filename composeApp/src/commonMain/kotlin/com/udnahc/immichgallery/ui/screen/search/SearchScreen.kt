@@ -35,6 +35,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
@@ -55,6 +56,8 @@ import androidx.compose.ui.unit.dp
 import com.udnahc.immichgallery.domain.model.Asset
 import com.udnahc.immichgallery.domain.model.AssetType
 import com.udnahc.immichgallery.domain.model.Person
+import com.udnahc.immichgallery.domain.model.RowHeightBounds
+import com.udnahc.immichgallery.domain.model.RowItem
 import com.udnahc.immichgallery.domain.model.SearchCapabilities
 import com.udnahc.immichgallery.domain.model.SearchCriteria
 import com.udnahc.immichgallery.domain.model.SearchLoadState
@@ -68,7 +71,9 @@ import com.udnahc.immichgallery.ui.component.PhotoOverlayHost
 import com.udnahc.immichgallery.ui.component.ScrollbarOverlay
 import com.udnahc.immichgallery.ui.component.StaticPhotoOverlay
 import com.udnahc.immichgallery.ui.component.StaticPhotoOverlaySourceIdentity
+import com.udnahc.immichgallery.ui.component.photoGridDisplayItemContentType
 import com.udnahc.immichgallery.ui.component.resolveStaticPhotoOverlayInitialIndex
+import com.udnahc.immichgallery.ui.model.SearchUiMessage
 import com.udnahc.immichgallery.ui.model.asTextOrNull
 import com.udnahc.immichgallery.ui.theme.Dimens
 import com.udnahc.immichgallery.ui.util.desktopGridZoom
@@ -235,7 +240,15 @@ fun SearchContent(
             SearchControls(
                 modifier = Modifier.heightIn(max = controlsMaxHeight),
                 visible = !showOverlay,
-                state = state,
+                state = SearchControlsState(
+                    query = state.query,
+                    textMode = state.textMode,
+                    appliedCriteria = state.appliedCriteria,
+                    serverCapabilities = state.serverCapabilities,
+                    peopleOptions = state.peopleOptions,
+                    albumOptions = state.albumOptions,
+                    tagOptions = state.tagOptions
+                ),
                 onQueryChange = onQueryChange,
                 onTextModeChange = onTextModeChange,
                 onSearch = onSearch,
@@ -309,7 +322,16 @@ private fun SearchResultContent(
             text = stringResource(Res.string.search_no_results)
         )
         state.results.isNotEmpty() || state.nextPage != null -> SearchResultsGrid(
-            state = state,
+            state = SearchResultsGridState(
+                rows = state.rows,
+                resultsEmpty = state.results.isEmpty(),
+                isLoadingMore = state.isLoadingMore,
+                nextPage = state.nextPage,
+                loadMoreError = state.loadMoreError,
+                activeRequestGeneration = state.activeRequestGeneration,
+                targetRowHeight = state.targetRowHeight,
+                rowHeightBounds = state.rowHeightBounds
+            ),
             listState = listState,
             transitionAssetId = transitionAssetId,
             hiddenAssetId = hiddenAssetId,
@@ -479,10 +501,22 @@ private fun SearchMessageState(
     }
 }
 
+@Immutable
+private data class SearchResultsGridState(
+    val rows: List<RowItem>,
+    val resultsEmpty: Boolean,
+    val isLoadingMore: Boolean,
+    val nextPage: Int?,
+    val loadMoreError: SearchUiMessage?,
+    val activeRequestGeneration: Long,
+    val targetRowHeight: Float,
+    val rowHeightBounds: RowHeightBounds
+)
+
 @OptIn(ExperimentalSharedTransitionApi::class)
 @Composable
 private fun SearchResultsGrid(
-    state: SearchState,
+    state: SearchResultsGridState,
     listState: LazyListState,
     transitionAssetId: String?,
     hiddenAssetId: String?,
@@ -519,10 +553,13 @@ private fun SearchResultsGrid(
     val automaticLoadKey = state.nextPage?.let { page ->
         SearchAutoLoadKey(state.activeRequestGeneration, page)
     }
-    LaunchedEffect(shouldLoadMore, automaticLoadKey, state.isLoadingMore) {
+    val canAutoLoadMore = (state.rows.isNotEmpty() || state.resultsEmpty) &&
+            state.loadMoreError == null &&
+            shouldLoadMore
+    LaunchedEffect(canAutoLoadMore, automaticLoadKey, state.isLoadingMore) {
         if (
             shouldAutomaticallyLoadSearchPage(
-                shouldLoadMore = shouldLoadMore,
+                shouldLoadMore = canAutoLoadMore,
                 isLoadingMore = state.isLoadingMore,
                 candidate = automaticLoadKey,
                 lastAttempt = lastAutomaticLoadKey
@@ -565,7 +602,10 @@ private fun SearchResultsGrid(
                 bottomPadding = Dimens.bottomBarHeight + navBarPadding
             ) {
                 SearchResultsList(
-                    state = state,
+                    rows = state.rows,
+                    isLoadingMore = state.isLoadingMore,
+                    nextPage = state.nextPage,
+                    loadMoreError = state.loadMoreError,
                     listState = listState,
                     navBarPadding = navBarPadding,
                     transitionAssetId = transitionAssetId,
@@ -597,7 +637,10 @@ internal fun shouldAutomaticallyLoadSearchPage(
 @OptIn(ExperimentalSharedTransitionApi::class)
 @Composable
 private fun SearchResultsList(
-    state: SearchState,
+    rows: List<RowItem>,
+    isLoadingMore: Boolean,
+    nextPage: Int?,
+    loadMoreError: SearchUiMessage?,
     listState: LazyListState,
     navBarPadding: Dp,
     transitionAssetId: String?,
@@ -615,9 +658,9 @@ private fun SearchResultsList(
         verticalArrangement = Arrangement.spacedBy(Dimens.gridSpacing)
     ) {
         itemsIndexed(
-            items = state.rows,
+            items = rows,
             key = { _, row -> row.gridKey },
-            contentType = { _, _ -> "search_photo_row" }
+            contentType = { _, row -> photoGridDisplayItemContentType(row) }
         ) { _, row ->
             JustifiedPhotoRow(
                 row = row,
@@ -628,7 +671,7 @@ private fun SearchResultsList(
                 hiddenAssetId = hiddenAssetId,
             )
         }
-        if (state.isLoadingMore) {
+        if (isLoadingMore) {
             item(key = "loading_more") {
                 Box(
                     modifier = Modifier
@@ -641,7 +684,7 @@ private fun SearchResultsList(
                     )
                 }
             }
-        } else if (state.nextPage != null && state.loadMoreError != null) {
+        } else if (nextPage != null && loadMoreError != null) {
             item(key = "load_more_retry") {
                 Column(
                     modifier = Modifier
@@ -659,7 +702,7 @@ private fun SearchResultsList(
                     }
                 }
             }
-        } else if (state.nextPage != null) {
+        } else if (nextPage != null) {
             item(key = "automatic_load_more_marker") {
                 Spacer(modifier = Modifier.fillMaxWidth().height(1.dp))
             }

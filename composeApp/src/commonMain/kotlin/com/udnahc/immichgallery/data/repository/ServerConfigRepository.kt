@@ -190,12 +190,44 @@ class ServerConfigRepository(private val settings: Settings) {
         settings.putFloat(targetRowHeightKey(scope), height)
     }
 
-    fun clear() = KoinPlatformTools.synchronized(configLock) {
-        // These device preferences contain no asset, server, or session identity.
-        settings.keys.toList().filterNot { it in slideshowKeys }.forEach(settings::remove)
-        _session.value = ServerSessionConfiguration()
+    fun clear(): (Throwable) -> Unit = KoinPlatformTools.synchronized(configLock) {
+        val previous = _session.value
+        val groupSize = _timelineGroupSize.value
+        val viewConfig = _viewConfig.value
+        val previousValues = (settings.keys - slideshowKeys).associateWith(::readSetting)
+        fun restore(failure: Throwable, newerPreferences: Set<String> = emptySet()) {
+            for ((key, value) in previousValues) {
+                if (key in newerPreferences) continue
+                runCatching { writeSetting(key, value) }.onFailure(failure::addSuppressed)
+            }
+            _session.value = previous
+            if (TIMELINE_GROUP_SIZE_KEY !in newerPreferences) _timelineGroupSize.value = groupSize
+            if (VIEW_CONFIG_MOSAIC_ENABLED_KEY !in newerPreferences) _viewConfig.value = viewConfig
+        }
+        try {
+            previousValues.keys.forEach(settings::remove)
+        } catch (failure: Throwable) {
+            restore(failure)
+            throw failure
+        }
+        val cleared = ServerSessionConfiguration()
+        _session.value = cleared
         _timelineGroupSize.value = "MONTH"
-        _viewConfig.value = readViewConfig()
+        _viewConfig.value = ViewConfig()
+        return@synchronized { failure ->
+            KoinPlatformTools.synchronized(configLock) {
+                if (_session.value == cleared) {
+                    // Any server preference now present was written after clear.
+                    val newerPreferences = try {
+                        settings.keys
+                    } catch (readFailure: Throwable) {
+                        failure.addSuppressed(readFailure)
+                        emptySet()
+                    }
+                    restore(failure, newerPreferences)
+                }
+            }
+        }
     }
 
     private fun readSlideshowConfig(): SlideshowConfig {

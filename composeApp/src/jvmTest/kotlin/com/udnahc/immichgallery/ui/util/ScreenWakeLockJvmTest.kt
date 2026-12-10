@@ -8,6 +8,7 @@ import kotlin.concurrent.thread
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class ScreenWakeLockJvmTest {
@@ -83,6 +84,30 @@ class ScreenWakeLockJvmTest {
             manager.shutdown()
         }
         assertEquals(listOf("start", "stop", "start", "close"), events.toList())
+    }
+
+    @Test
+    fun shutdownClearsBackendWhenCloseThrows() {
+        var closeCalls = 0
+        val backend = object : DesktopWakeInhibitor {
+            override fun start(): Boolean = true
+            override fun stop() = Unit
+            override fun close() {
+                closeCalls++
+                error("Backend close failed")
+            }
+        }
+        val manager = DesktopWakeInhibitionManager { backend }
+
+        manager.acquire()
+        manager.shutdown()
+        manager.shutdown()
+
+        assertEquals(1, closeCalls)
+        // Check the retained reference without exposing the worker's private state in production.
+        val backendField = DesktopWakeInhibitionManager::class.java.getDeclaredField("backend")
+        backendField.isAccessible = true
+        assertNull(backendField.get(manager))
     }
 
     @Test

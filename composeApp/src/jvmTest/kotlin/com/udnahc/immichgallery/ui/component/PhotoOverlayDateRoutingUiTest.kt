@@ -1,6 +1,7 @@
 package com.udnahc.immichgallery.ui.component
 
 import androidx.compose.animation.ExperimentalSharedTransitionApi
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
@@ -9,6 +10,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -28,6 +30,7 @@ import kotlinx.datetime.LocalDate
 import org.junit.Rule
 import org.junit.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 @OptIn(ExperimentalSharedTransitionApi::class)
@@ -38,6 +41,8 @@ class PhotoOverlayDateRoutingUiTest {
     private var assetIds by mutableStateOf(listOf("cover", "non-cover", "replacement"))
     private var sourcePending by mutableStateOf(false)
     private var mounted by mutableStateOf(true)
+    private var viewerMounted by mutableStateOf(true)
+    private var isSharedTransitionActive: () -> Boolean = { false }
     private var currentAssetId by mutableStateOf("cover")
     private val clickedDate = LocalDate(2020, 4, 17)
     private val preparedIds = mutableListOf<String?>()
@@ -83,12 +88,45 @@ class PhotoOverlayDateRoutingUiTest {
     }
 
     @Test
+    fun disposingViewerDuringSharedExitStillRoutesExactlyOnceAfterItSettles() {
+        show(withSharedTransition = true)
+        openCover()
+        compose.mainClock.autoAdvance = false
+
+        compose.onNodeWithText("Show date in Timeline").performClick()
+        compose.mainClock.advanceTimeBy(PHOTO_TRANSITION_DURATION_MS / 2L)
+        compose.runOnIdle {
+            assertTrue(isSharedTransitionActive())
+            viewerMounted = false
+        }
+        compose.mainClock.advanceTimeByFrame()
+        compose.onNodeWithTag(VIEWER_TAG).assertDoesNotExist()
+
+        // The bounds animation is still running after the host's fade delay.
+        compose.mainClock.advanceTimeBy(PHOTO_TRANSITION_DURATION_MS.toLong())
+        compose.runOnIdle {
+            assertTrue(isSharedTransitionActive())
+            assertTrue(routedDates.isEmpty())
+        }
+
+        finishExit()
+        compose.runOnIdle {
+            assertFalse(isSharedTransitionActive())
+            assertEquals(listOf("prepare:cover", "dismiss:cover", "route"), events)
+            assertEquals(listOf(clickedDate), routedDates)
+        }
+        finishExit()
+        compose.runOnIdle { assertEquals(1, routedDates.size) }
+    }
+
+    @Test
     fun reopeningBeforeExitSettlesSuppressesPreviousDateRoute() {
-        show()
+        show(withSharedTransition = true)
         openCover()
         compose.mainClock.autoAdvance = false
         compose.onNodeWithText("Show date in Timeline").performClick()
-        compose.mainClock.advanceTimeByFrame()
+        compose.mainClock.advanceTimeBy(PHOTO_TRANSITION_DURATION_MS / 2L)
+        compose.runOnIdle { assertTrue(isSharedTransitionActive()) }
 
         compose.onNodeWithText("Open replacement").performClick()
         finishExit()
@@ -220,7 +258,10 @@ class PhotoOverlayDateRoutingUiTest {
         compose.waitForIdle()
     }
 
-    private fun show(returnTarget: PhotoOverlayReturnTarget = PhotoOverlayReturnTarget.CURRENT_ASSET) {
+    private fun show(
+        returnTarget: PhotoOverlayReturnTarget = PhotoOverlayReturnTarget.CURRENT_ASSET,
+        withSharedTransition: Boolean = false
+    ) {
         compose.setContent {
             MaterialTheme {
                 Box(Modifier.size(480.dp)) {
@@ -244,8 +285,29 @@ class PhotoOverlayDateRoutingUiTest {
                             },
                             resolveInitialIndex = { id -> assetIds.indexOf(id).takeIf { it >= 0 } },
                             resolveInitialIndexState = { id -> resolveStaticPhotoOverlayInitialIndex(source, id) },
-                            content = { _, _, hiddenAssetId, onPhotoClick ->
+                            content = { showOverlay, _, hiddenAssetId, onPhotoClick ->
+                                val sharedScope = this
+                                SideEffect { isSharedTransitionActive = { sharedScope.isTransitionActive } }
                                 Box(Modifier.fillMaxSize()) {
+                                    if (withSharedTransition) {
+                                        // Keep the matched elements mounted when the viewer child is removed.
+                                        Box(
+                                            Modifier.align(Alignment.TopStart).size(32.dp)
+                                                .sharedElementWithCallerManagedVisibility(
+                                                    sharedContentState = rememberSharedContentState("date-route-bounds"),
+                                                    visible = !showOverlay,
+                                                    boundsTransform = { _, _ -> tween(SHARED_BOUNDS_DURATION_MS) }
+                                                )
+                                        )
+                                        Box(
+                                            Modifier.align(Alignment.TopEnd).size(120.dp)
+                                                .sharedElementWithCallerManagedVisibility(
+                                                    sharedContentState = rememberSharedContentState("date-route-bounds"),
+                                                    visible = showOverlay,
+                                                    boundsTransform = { _, _ -> tween(SHARED_BOUNDS_DURATION_MS) }
+                                                )
+                                        )
+                                    }
                                     Text("Hidden $hiddenAssetId", Modifier.align(Alignment.Center))
                                     Column(Modifier.align(Alignment.BottomCenter)) {
                                         Button(onClick = {
@@ -259,7 +321,8 @@ class PhotoOverlayDateRoutingUiTest {
                                     }
                                 }
                             },
-                            overlay = { _, dismiss, onCurrentAssetChanged, _, _ ->
+                            overlay = overlay@{ _, dismiss, onCurrentAssetChanged, _, _ ->
+                                if (!viewerMounted) return@overlay
                                 LaunchedEffect(currentAssetId) { onCurrentAssetChanged(currentAssetId) }
                                 Column(Modifier.testTag(VIEWER_TAG)) {
                                     Text("Viewing $currentAssetId")
@@ -283,5 +346,6 @@ class PhotoOverlayDateRoutingUiTest {
 
     private companion object {
         const val VIEWER_TAG = "synthetic-date-viewer"
+        const val SHARED_BOUNDS_DURATION_MS = 1_000
     }
 }

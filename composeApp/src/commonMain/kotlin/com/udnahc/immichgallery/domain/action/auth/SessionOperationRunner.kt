@@ -55,18 +55,15 @@ class RunSessionOperationAction(
     override suspend fun <T> runForGeneration(
         generation: Long,
         block: suspend () -> T
-    ): T = sessionStateRepository.withOperation { token ->
-        if (token.generation != generation) throw StaleSessionOperationException()
-        block()
-    }
+    ): T = sessionStateRepository.withOperationForOwner(
+        expectedOwnerEpoch = null,
+        expectedGeneration = generation
+    ) { block() }
 
     override suspend fun <T> runForStamp(
         stamp: SessionOperationStamp,
         block: suspend () -> T
-    ): T = sessionStateRepository.withOperationForOwner(stamp.ownerEpoch) { token ->
-        if (token.generation != stamp.generation) throw StaleSessionOperationException()
-        block()
-    }
+    ): T = sessionStateRepository.withOperationForStamp(stamp) { block() }
 
     override fun generationSnapshot(): Long = sessionStateRepository.generationSnapshot()
     override fun ownerEpochSnapshot(): Long = sessionStateRepository.ownerEpochSnapshot()
@@ -93,6 +90,16 @@ internal data object DirectSessionOperationRunner : SessionOperationRunner {
         block: suspend () -> T
     ): T {
         if (generation != 0L) throw StaleSessionOperationException()
+        return block()
+    }
+
+    override suspend fun <T> runForStamp(
+        stamp: SessionOperationStamp,
+        block: suspend () -> T
+    ): T {
+        if (stamp.generation != 0L || stamp.ownerEpoch != 0L) {
+            throw StaleSessionOperationException()
+        }
         return block()
     }
 

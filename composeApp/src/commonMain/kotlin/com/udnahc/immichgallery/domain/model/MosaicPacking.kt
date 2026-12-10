@@ -311,7 +311,7 @@ suspend fun buildMosaicAssignmentsWithProgress(
         !bandHeightLimit.isFinite() || bandHeightLimit <= 0f || !maxRowHeight.isFinite() || maxRowHeight <= 0f ||
         enabledFamilies.isEmpty()
     ) return emptyList()
-    val checkpoint = resumeCheckpoint?.takeIf { it.isValidFor(assets) }
+    val checkpoint = resumeCheckpoint?.takeIf { it.isValidFor(assets, enabledFamilies) }
     val assignments = checkpoint?.assignments?.toMutableList() ?: mutableListOf()
     var sourceIndex = checkpoint?.sourceIndex ?: 0
     var bandIndex = checkpoint?.bandIndex ?: 0
@@ -400,7 +400,10 @@ suspend fun buildMosaicAssignmentsWithProgress(
     }
 }
 
-private fun MosaicAssignmentCheckpoint.isValidFor(assets: List<Asset>): Boolean {
+private fun MosaicAssignmentCheckpoint.isValidFor(
+    assets: List<Asset>,
+    enabledFamilies: Set<MosaicTemplateFamily>
+): Boolean {
     if (sourceIndex < 0 ||
         bandIndex < 0 ||
         chunkStartIndex < 0 ||
@@ -416,7 +419,7 @@ private fun MosaicAssignmentCheckpoint.isValidFor(assets: List<Asset>): Boolean 
     if (assignments != sortedAssignments || !validateMosaicAssignments(
             assignments = assignments,
             assets = assets,
-            enabledFamilies = MosaicTemplateFamily.entries.toSet()
+            enabledFamilies = enabledFamilies
         )
     ) return false
     var previousEnd = 0

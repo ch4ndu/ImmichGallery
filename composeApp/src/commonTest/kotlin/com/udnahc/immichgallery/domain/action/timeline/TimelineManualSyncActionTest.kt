@@ -68,8 +68,7 @@ class TimelineManualSyncActionTest {
     }
 
     @Test
-    fun changedAndRemovedBucketsAreSurfacedAndRemovedBucketsAreCleared() = runTest {
-        val clearedBuckets = mutableListOf<Set<String>>()
+    fun changedAndRemovedBucketsAreSurfaced() = runTest {
         val action = action(
             bucketResult = TimelineBucketSyncResult(
                 buckets = listOf(bucket("2026-05")),
@@ -81,20 +80,18 @@ class TimelineManualSyncActionTest {
                     failedBucketIds = emptySet(),
                     changedBucketIds = setOf("2026-05")
                 )
-            ),
-            clear = { clearedBuckets += it }
+            )
         )
 
         val result = action(issuedRequest()).getOrThrow()
 
         assertEquals(setOf("2026-04"), result.bucketSyncResult.removedBucketIds)
         assertEquals(setOf("2026-05"), result.assetSyncResult.changedBucketIds)
-        assertEquals(listOf(setOf("2026-04")), clearedBuckets)
     }
 
     @Test
-    fun removedBucketsAreClearedBeforeAssetFailure() = runTest {
-        val clearedBuckets = mutableListOf<Set<String>>()
+    fun assetSyncFailureIsPropagatedAfterMetadataSync() = runTest {
+        val events = mutableListOf<String>()
         val failure = TimelineApiCompatibilityException(
             serverVersion = "1.142.0",
             endpoint = "/api/timeline/bucket",
@@ -102,6 +99,7 @@ class TimelineManualSyncActionTest {
         )
         val action = TimelineManualSyncAction(
             syncBuckets = {
+                events += "metadata"
                 Result.success(
                     TimelineBucketSyncResult(
                         buckets = listOf(bucket("2026-05")),
@@ -109,47 +107,20 @@ class TimelineManualSyncActionTest {
                     )
                 )
             },
-            syncAssets = { Result.failure(failure) },
-            clearMosaicBuckets = { clearedBuckets += it },
-            prepareMosaic = { _, _, _, _, _, _ ->
-                Result.success(TimelineMosaicPrecomputeResult(emptySet(), emptySet()))
-            }
-        )
-
-        val result = action(issuedRequest())
-
-        assertEquals(failure, result.exceptionOrNull())
-        assertEquals(listOf(setOf("2026-04")), clearedBuckets)
-    }
-
-    @Test
-    fun removedBucketsAreClearedBeforeChangedSiblingAssetCompatibilityFailureReturns() = runTest {
-        val clearedBuckets = mutableListOf<Set<String>>()
-        val failure = TimelineApiCompatibilityException(
-            serverVersion = "1.142.0",
-            endpoint = "/api/timeline/bucket",
-            category = TimelineCompatibilityCategory.DECODING
-        )
-        val action = TimelineManualSyncAction(
-            syncBuckets = {
-                Result.success(
-                    TimelineBucketSyncResult(
-                        buckets = listOf(bucket("changed"), bucket("failed")),
-                        removedBucketIds = setOf("removed")
-                    )
-                )
+            syncAssets = { buckets ->
+                events += "assets"
+                assertEquals(listOf("2026-05"), buckets.map { it.timeBucket })
+                Result.failure(failure)
             },
-            syncAssets = { Result.failure(failure) },
-            clearMosaicBuckets = { clearedBuckets += it },
             prepareMosaic = { _, _, _, _, _, _ ->
-                Result.success(TimelineMosaicPrecomputeResult(emptySet(), emptySet()))
+                error("Asset failure should skip Mosaic preparation")
             }
         )
 
         val result = action(issuedRequest())
 
         assertEquals(failure, result.exceptionOrNull())
-        assertEquals(listOf(setOf("removed")), clearedBuckets)
+        assertEquals(listOf("metadata", "assets"), events)
     }
 
     @Test
@@ -187,7 +158,6 @@ class TimelineManualSyncActionTest {
                     )
                 }
             },
-            clearMosaicBuckets = {},
             prepareMosaic = { _, _, _, _, _, _ ->
                 Result.success(TimelineMosaicPrecomputeResult(emptySet(), emptySet()))
             }
@@ -241,7 +211,6 @@ class TimelineManualSyncActionTest {
                     )
                 }
             },
-            clearMosaicBuckets = {},
             prepareMosaic = { _, _, _, _, _, _ ->
                 Result.success(TimelineMosaicPrecomputeResult(emptySet(), emptySet()))
             }
@@ -529,7 +498,6 @@ class TimelineManualSyncActionTest {
                     awaitCancellation()
                 },
                 syncAssets = { Result.success(TimelineAssetSyncResult(emptySet(), emptySet())) },
-                clearMosaicBuckets = {},
                 prepareMosaic = { _, _, _, _, _, _ ->
                     Result.success(TimelineMosaicPrecomputeResult(emptySet(), emptySet()))
                 }
@@ -752,7 +720,6 @@ class TimelineManualSyncActionTest {
         ),
         assetResults: List<TimelineAssetSyncResult>,
         onSyncBuckets: suspend () -> Unit = {},
-        clear: suspend (Set<String>) -> Unit = {},
         prepare: suspend (Set<String>) -> TimelineMosaicPrecomputeResult = {
             TimelineMosaicPrecomputeResult(it, emptySet())
         }
@@ -764,7 +731,6 @@ class TimelineManualSyncActionTest {
                 Result.success(bucketResult)
             },
             syncAssets = { Result.success(remainingAssetResults.removeAt(0)) },
-            clearMosaicBuckets = clear,
             prepareMosaic = { bucketIds, _, _, _, _, _ ->
                 Result.success(prepare(bucketIds))
             }

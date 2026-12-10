@@ -32,8 +32,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.udnahc.immichgallery.ui.component.DetailTopBar
 import com.udnahc.immichgallery.ui.component.DetailAutoLoadKey
-import com.udnahc.immichgallery.ui.component.GroupSizeDropdown
-import com.udnahc.immichgallery.ui.component.MosaicViewConfigIconMenu
+import com.udnahc.immichgallery.ui.component.PhotoGridDetailActions
 import com.udnahc.immichgallery.ui.component.PhotoGridDetailContent
 import com.udnahc.immichgallery.ui.component.PhotoOverlayHost
 import com.udnahc.immichgallery.ui.component.StaticPhotoOverlaySourceIdentity
@@ -176,8 +175,9 @@ fun PersonDetailScreen(
                         title = personName.ifBlank { unknownLabel },
                         onBack = onBack,
                         trailingContent = {
-                            GroupSizeDropdown(selected = state.groupSize, onSelected = viewModel::setGroupSize)
-                            MosaicViewConfigIconMenu(
+                            PhotoGridDetailActions(
+                                groupSize = state.groupSize,
+                                onGroupSizeSelected = viewModel::setGroupSize,
                                 viewConfig = state.viewConfig,
                                 onViewConfigChanged = viewModel::setViewConfig,
                                 onPrepareViewConfig = viewModel::prepareMosaicViewConfig

@@ -2,6 +2,7 @@ package com.udnahc.immichgallery.data.remote
 
 import com.udnahc.immichgallery.data.repository.ServerConfigRepository
 import com.udnahc.immichgallery.di.createAuthenticatedImageHttpClient
+import com.udnahc.immichgallery.di.isExactConfiguredOrigin
 import com.udnahc.immichgallery.test.TestSettings
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.mock.MockEngine
@@ -11,12 +12,15 @@ import io.ktor.client.request.get
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
+import io.ktor.http.Url
 import io.ktor.http.headersOf
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 
 class ImmichApiServiceSecurityTest {
     @Test
@@ -117,6 +121,20 @@ class ImmichApiServiceSecurityTest {
             imageClient.close()
             base.close()
         }
+    }
+
+    @Test
+    fun configuredImageOriginRequiresAnExplicitSchemeHostAndMatchingPort() {
+        val request = Url("http://localhost:80/api/assets/1/thumbnail")
+        val invalidOrigins = listOf(
+            "", "   ", "immich.example", "localhost", "http://", "http:///base",
+            "https://localhost:80", "http://localhost:8080", "http://immich.example:80"
+        )
+
+        for (origin in invalidOrigins) {
+            assertFalse(isExactConfiguredOrigin(request, origin), "Configured origin: '$origin'")
+        }
+        assertTrue(isExactConfiguredOrigin(request, "HTTP://LOCALHOST:80/base"))
     }
 
     private companion object {

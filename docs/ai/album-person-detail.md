@@ -269,7 +269,7 @@ flowchart LR
 
 Layout invalidation rules:
 
-- Width, viewport height, row-height, group size, or view config changes enter the coordinator's runtime-state transaction, clear old layout/runtime/deferred caches, advance the Mosaic layout generation, and schedule the replacement layout in that order. Cache reads and Mosaic assignment compute happen later, outside that short transaction.
+- Width, viewport height, row-height (when Mosaic is disabled), group size, or view config changes enter the coordinator's runtime-state transaction, clear old layout/runtime/deferred caches, advance the Mosaic layout generation, and schedule the replacement layout in that order. When `mosaicEnabled` is true, `setTargetRowHeight` updates and debounce-persists the row-height preference without clearing Mosaic caches or rebuilding (and `DetailDisplayCacheKey` ignores `targetRowHeight`), because Mosaic derives cell sizing from `availableWidth / mosaicColumnCount`. If `mosaicEnabled` is true and no valid `MosaicLayoutSpec` exists, publish `emptyList()` rather than falling back to `RowItemKind.STANDARD`. Final Mosaic groups accept `MosaicBandItem(kind = REAL)` and completed `RowItem(kind = MOSAIC_FALLBACK)` only, rejecting fallback Mosaic bands. Cache reads and Mosaic assignment compute happen later, outside that short transaction.
 - Asset emissions bump `assetRevision` only when the current grouped fingerprint differs from the last rendered fingerprint.
 - Content-change signals set `pendingSyncedContentRevision` when Room has not emitted the changed assets yet.
 - If group order changes, all per-group display/runtime caches are cleared inside the same transaction because `bucketIndex` is part of item identity.

@@ -178,8 +178,11 @@ Album/Person detail is documented separately in
   owned by `SearchViewModel`. Pinch zoom and Ctrl/Cmd-wheel desktop zoom update
   that preference and schedule guarded RowPacking work.
 - Near-end detection can automatically attempt one request per
-  request-generation/page pair. It will not repeatedly auto-retry a failed
-  page.
+  request-generation/page pair once rows are packed (`rows.isNotEmpty() || results.isEmpty()`),
+  preventing premature page-2 requests while non-empty page-1 results are still
+  packing while preserving sparse empty-result continuation. It will not
+  repeatedly auto-retry a failed page. The result list uses
+  `photoGridDisplayItemContentType(...)` for row slots.
 - `loadMore()` atomically claims the submitted session and exact next-page
   token. An unrelated state publication retries that claim without a fixed
   attempt limit; every retry rechecks the same session/page eligibility,
@@ -235,7 +238,9 @@ Album/Person detail is documented separately in
   through the explicit **Load more** retry.
 - `FavoritesViewModel` generation-guards owner/page reads and row projection,
   atomically claims load-more work, and owns a separate Favorites row-density
-  setting. Favorites uses justified rows only, plus the shared return-source,
+  setting. Favorites uses justified rows only (with `photoGridDisplayItemContentType(...)`
+  and automatic near-end pagination gated on `rows.isNotEmpty()` so page-2 does
+  not fire before page-1 rows pack), plus the shared return-source,
   static viewer, Info, slideshow, person navigation, and stack session.
   Opening uses explicit `Found`/`Pending`/`Absent` source resolution and never
   substitutes page zero for a missing favorite. Owner/request identity,

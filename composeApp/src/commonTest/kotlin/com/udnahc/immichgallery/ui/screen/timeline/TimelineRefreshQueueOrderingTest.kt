@@ -11,10 +11,44 @@ import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertSame
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class TimelineRefreshQueueOrderingTest {
+    @Test
+    fun diskSyncLeavesBucketsForVisibleMaterializationAndPreservesNoOpIdentity() {
+        val initial = BucketData(
+            cachedBuckets = setOf("changed", "unchanged", "failed"),
+            loadedBuckets = setOf("changed", "unchanged", "failed")
+        )
+        val diskSynced = initial.publishAssetSyncBuckets(
+            successfulBucketIds = setOf("changed", "unchanged", "disk-only"),
+            failedBucketIds = setOf("failed"),
+            changedSuccessfulBucketIds = setOf("changed")
+        )
+        assertEquals(setOf("changed", "unchanged", "disk-only"), diskSynced.cachedBuckets)
+        assertEquals(setOf("unchanged"), diskSynced.loadedBuckets)
+        assertEquals(mapOf("changed" to 1), diskSynced.assetRevisions)
+        assertSame(diskSynced, diskSynced.publishAssetSyncBuckets(
+            successfulBucketIds = setOf("changed", "unchanged", "disk-only"),
+            failedBucketIds = setOf("failed"),
+            changedSuccessfulBucketIds = emptySet()
+        ))
+
+        val visible = timelineCachedMaterializationClaims(
+            requestedBuckets = listOf("disk-only", "changed", "unchanged"),
+            cachedBuckets = diskSynced.cachedBuckets,
+            loadedBuckets = diskSynced.loadedBuckets,
+            materializingBuckets = emptySet(),
+            inMemoryBuckets = setOf("unchanged")
+        )
+        assertEquals(listOf("disk-only", "changed"), visible)
+        val stamp = TimelineRuntimeBucketGenerationStamp(bucketGeneration = 0L)
+        val (materialized) = diskSynced.publishMaterializedBucketsWithStamps(visible.associateWith { stamp })
+        assertEquals(setOf("disk-only", "changed", "unchanged"), materialized.loadedBuckets)
+    }
+
     @Test
     @OptIn(ExperimentalCoroutinesApi::class)
     fun cancellingAnOlderJoinDoesNotReleaseTheNewerAnonymousClaim() = runTest {

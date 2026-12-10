@@ -31,6 +31,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -76,7 +77,8 @@ fun PeopleScreen(
 ) {
     val state by viewModel.state.collectAsState()
 
-    LaunchedEffect(Unit) { onRefreshCallback { viewModel.refreshAll() } }
+    val latestOnRefreshCallback by rememberUpdatedState(onRefreshCallback)
+    LaunchedEffect(viewModel) { latestOnRefreshCallback { viewModel.refreshAll() } }
     LaunchedEffect(
         state.isSyncing,
         state.isBuilding

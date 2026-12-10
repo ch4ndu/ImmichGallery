@@ -30,12 +30,10 @@ import com.udnahc.immichgallery.domain.action.auth.SessionOperationRunner
 import com.udnahc.immichgallery.domain.action.auth.StopServerStatusMonitoringAction
 import com.udnahc.immichgallery.domain.action.detail.ClearDetailMosaicCacheAction
 import com.udnahc.immichgallery.domain.action.detail.UpsertDetailMosaicArtifactsAction
-import com.udnahc.immichgallery.domain.action.detail.UpsertDetailMosaicCacheAction
 import com.udnahc.immichgallery.domain.action.settings.SetTargetRowHeightAction
 import com.udnahc.immichgallery.domain.action.settings.SetTimelineGroupSizeAction
 import com.udnahc.immichgallery.domain.action.settings.SetViewConfigAction
 import com.udnahc.immichgallery.domain.action.settings.SetSlideshowConfigAction
-import com.udnahc.immichgallery.domain.action.timeline.ClearTimelineMosaicCacheAction
 import com.udnahc.immichgallery.domain.action.timeline.LoadBucketAssetsAction
 import com.udnahc.immichgallery.domain.action.timeline.PrepareTimelineMosaicCacheAction
 import com.udnahc.immichgallery.domain.action.timeline.RepairTimelineMosaicCacheAction
@@ -56,7 +54,6 @@ import com.udnahc.immichgallery.domain.usecase.auth.GetServerStatusUseCase
 import com.udnahc.immichgallery.domain.usecase.auth.GetThumbnailSizesUseCase
 import com.udnahc.immichgallery.domain.usecase.auth.ValidateServerUseCase
 import com.udnahc.immichgallery.domain.usecase.detail.GetDetailMosaicArtifactsUseCase
-import com.udnahc.immichgallery.domain.usecase.detail.GetDetailMosaicCacheUseCase
 import com.udnahc.immichgallery.domain.usecase.memory.GetMemoriesForDateUseCase
 import com.udnahc.immichgallery.domain.usecase.people.GetPeopleUseCase
 import com.udnahc.immichgallery.domain.usecase.people.GetPersonAssetsPageUseCase
@@ -125,7 +122,7 @@ val sharedModule = module {
     single { AuthRepository(get()) }
     single { ThumbnailSizesRepository(get()) }
     factory { GetThumbnailSizesUseCase(get(), get()) }
-    single { AssetEditsEnricher(get(), get(), get()) }
+    single { AssetEditsEnricher(get()) }
     single { TimelineRepository(get<AppDatabase>(), get(), get(), get(), get(), get(), get(), get()) }
     single { TimelineMosaicCacheRepository(get<AppDatabase>(), get(), get(), get(), get()) }
     single { AlbumRepository(get<AppDatabase>(), get(), get(), get(), get(), get(), get(), get(), get()) }
@@ -192,7 +189,6 @@ val sharedModule = module {
     factory { GetViewConfigUseCase(get()) }
     factory { GetSlideshowConfigUseCase(get()) }
     factory { GetDetailMosaicArtifactsUseCase(get()) }
-    factory { GetDetailMosaicCacheUseCase(get()) }
 
     // Actions
     factory { ReplaceServerSessionAction(get(), get(), get(), get()) }
@@ -210,7 +206,6 @@ val sharedModule = module {
     factory { StopServerStatusMonitoringAction(get()) }
     factory { LoadBucketAssetsAction(get(), get()) }
     factory { SyncAllTimelineAssetsAction(get(), get()) }
-    factory { ClearTimelineMosaicCacheAction(get()) }
     factory {
         PrepareTimelineMosaicCacheAction(
             repository = get(),
@@ -231,7 +226,6 @@ val sharedModule = module {
         TimelineManualSyncAction(
             getTimelineBucketsUseCase = get(),
             syncAllTimelineAssetsAction = get(),
-            clearTimelineMosaicCacheAction = get(),
             prepareTimelineMosaicCacheAction = get(),
             sessionStateRepository = get()
         )
@@ -242,7 +236,6 @@ val sharedModule = module {
     factory { SetViewConfigAction(get()) }
     factory { SetSlideshowConfigAction(get()) }
     factory { UpsertDetailMosaicArtifactsAction(get(), get()) }
-    factory { UpsertDetailMosaicCacheAction(get(), get()) }
     factory { ClearDetailMosaicCacheAction(get()) }
 
     viewModel { com.udnahc.immichgallery.ui.screen.slideshow.SlideshowWindowViewModel(get(), get(), get(), get(), get(), get(), get()) }
@@ -255,7 +248,6 @@ val sharedModule = module {
     viewModel { MainScreenViewModel(get(), get(), get(), get(), get(), get(), get(), get()) }
     viewModel {
         TimelineViewModel(
-            get(),
             get(),
             get(),
             get(),

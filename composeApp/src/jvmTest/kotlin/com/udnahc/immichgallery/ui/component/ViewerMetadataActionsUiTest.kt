@@ -10,15 +10,22 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsNotDisplayed
+import androidx.compose.ui.test.assertIsOff
+import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.v2.runDesktopComposeUiTest
 import androidx.compose.ui.unit.dp
 import com.udnahc.immichgallery.domain.model.AssetDetail
+import com.udnahc.immichgallery.domain.model.NORMAL_SCREEN_MOSAIC_COLUMN_COUNTS
+import com.udnahc.immichgallery.domain.model.ViewConfig
 import kotlinx.datetime.LocalDate
 import org.junit.Rule
 import org.junit.Test
@@ -136,6 +143,26 @@ class ViewerMetadataActionsUiTest {
         compose.runOnIdle { assertEquals(listOf("37.7749, -122.4194"), copiedValues) }
     }
 
+    @Test
+    fun locationSkipsBlankPartsAndHidesTheRowWhenAllPartsAreBlank() {
+        detail = metadata(latitude = null, longitude = null).copy(
+            city = "",
+            state = "  ",
+            country = "Canada"
+        )
+        show()
+        compose.onNodeWithText("Location").assertIsDisplayed()
+        compose.onNodeWithText("Canada").assertIsDisplayed()
+
+        compose.runOnIdle {
+            detail = detail.copy(city = "Toronto")
+        }
+        compose.onNodeWithText("Toronto, Canada").assertIsDisplayed()
+
+        compose.runOnIdle { detail = detail.copy(city = " ", country = "\t") }
+        compose.onNodeWithText("Location").assertDoesNotExist()
+    }
+
     private fun show(withTimelineAction: Boolean = true) {
         compose.mainClock.autoAdvance = true
         val timelineCallback: ((LocalDate) -> Unit)? = if (withTimelineAction) {
@@ -203,4 +230,30 @@ class ViewerMetadataActionsUiTest {
         description = null,
         people = emptyList()
     )
+}
+
+@OptIn(ExperimentalTestApi::class)
+class MosaicSettingsCompactViewportUiTest {
+    @Test
+    fun disableZoomCanBeScrolledIntoViewAndToggled() = runDesktopComposeUiTest(
+        width = 420,
+        height = 320
+    ) {
+        setContent {
+            MaterialTheme {
+                MosaicSettingsDialog(
+                    viewConfig = ViewConfig(),
+                    mosaicColumnOptions = NORMAL_SCREEN_MOSAIC_COLUMN_COUNTS,
+                    onViewConfigChanged = {},
+                    onPrepareViewConfig = { Result.success(Unit) },
+                    onDismiss = {}
+                )
+            }
+        }
+
+        val disableZoom = onNodeWithText("Disable zoom")
+        disableZoom.assertIsNotDisplayed()
+        disableZoom.performScrollTo().assertIsDisplayed().assertIsOn()
+        disableZoom.performClick().assertIsOff()
+    }
 }

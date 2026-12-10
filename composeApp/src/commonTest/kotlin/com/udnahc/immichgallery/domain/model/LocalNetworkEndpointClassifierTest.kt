@@ -25,6 +25,51 @@ class LocalNetworkEndpointClassifierTest {
     }
 
     @Test
+    fun ipv6LiteralsAreClassifiedByTheirAddressBytes() = runTest {
+        val classifier = LocalNetworkEndpointClassifier { error("Unexpected DNS lookup") }
+        val localAddresses = listOf(
+            "0:0:0:0:0:0:0:1",
+            "0:0:0:0:0:ffff:192.168.1.1",
+            "::ffff:c0a8:0101",
+            "fc00::1",
+            "fdff::1",
+            "fe80::1",
+            "febf::1",
+            "fe80::1%en0"
+        )
+        val publicAddresses = listOf(
+            "::ffff:0808:0808",
+            "fbff::1",
+            "fec0::1",
+            "1::ffff:c0a8:0101",
+            "::192.168.1.1"
+        )
+        for (address in localAddresses) {
+            assertEquals(EndpointNetworkScope.Local, classifier.classify("http://[$address]"), address)
+        }
+        for (address in publicAddresses) {
+            assertEquals(EndpointNetworkScope.Public, classifier.classify("http://[$address]"), address)
+        }
+    }
+
+    @Test
+    fun malformedIpv6LiteralsHaveUnknownScope() = runTest {
+        val classifier = LocalNetworkEndpointClassifier { error("Unexpected DNS lookup") }
+        val malformedAddresses = listOf(
+            "::1::2",
+            "gggg::1",
+            "1:2:3",
+            "1:2:3:4:5:6:7::8",
+            "::ffff:192.168.1.256",
+            "::ffff:192.168.1.1:0",
+            "::ffff:192.168.1.1."
+        )
+        for (address in malformedAddresses) {
+            assertEquals(EndpointNetworkScope.Unknown, classifier.classify("http://[$address]"), address)
+        }
+    }
+
+    @Test
     fun resolvedPrivateHostnameRequiresLocalNetworkAccess() = runTest {
         val classifier = LocalNetworkEndpointClassifier { host ->
             if (host == "photos.example.com") listOf("10.0.0.8") else emptyList()

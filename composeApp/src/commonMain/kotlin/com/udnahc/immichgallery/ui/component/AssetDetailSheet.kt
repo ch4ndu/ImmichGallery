@@ -451,10 +451,11 @@ private fun buildSizeInfo(detail: AssetDetail): String {
     return parts.joinToString(stringResource(Res.string.detail_metadata_separator))
 }
 
-private fun buildLocationText(detail: AssetDetail): String? {
-    val parts = listOfNotNull(detail.city, detail.state, detail.country)
-    return parts.joinToString(", ").ifEmpty { null }
-}
+private fun buildLocationText(detail: AssetDetail): String? =
+    listOfNotNull(detail.city, detail.state, detail.country)
+        .filter { it.isNotBlank() }
+        .joinToString(", ")
+        .ifBlank { null }
 
 @Preview
 @Composable

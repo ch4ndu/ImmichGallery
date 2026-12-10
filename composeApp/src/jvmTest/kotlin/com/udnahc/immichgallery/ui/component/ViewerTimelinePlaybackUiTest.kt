@@ -4,6 +4,9 @@ import androidx.compose.animation.ExperimentalSharedTransitionApi
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.width
+import androidx.compose.material3.Button
+import androidx.compose.material3.Text
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
@@ -35,11 +38,14 @@ import com.udnahc.immichgallery.domain.model.SlideshowMotion
 import com.udnahc.immichgallery.domain.model.SlideshowOrder
 import com.udnahc.immichgallery.domain.model.SlideshowSlot
 import com.udnahc.immichgallery.domain.model.SlideshowTransition
+import com.udnahc.immichgallery.domain.model.SlideshowWindowSource
 import com.udnahc.immichgallery.domain.model.TimelineBucket
 import com.udnahc.immichgallery.domain.model.TimelinePageIndex
 import com.udnahc.immichgallery.domain.model.timelineBucketDisplayLabel
 import com.udnahc.immichgallery.ui.screen.timeline.TimelineOverlayState
 import com.udnahc.immichgallery.ui.screen.timeline.TimelinePhotoOverlay
+import com.udnahc.immichgallery.ui.screen.timeline.TimelineState
+import com.udnahc.immichgallery.ui.screen.timeline.timelineSlideshowWindowSource
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlinx.coroutines.flow.MutableStateFlow
 import org.junit.After
@@ -71,6 +77,71 @@ class ViewerTimelinePlaybackUiTest {
     @After
     fun cleanup() {
         if (::fixture.isInitialized) fixture.dispose()
+    }
+
+    @Test
+    fun firstOpenCanLaunchDetachedSlideshowAfterOverlayFlowFirstEmits() {
+        configureBuckets(count = 3)
+        repeat(3) { materializeBucket(it) }
+        val populatedOverlay = timeline.value
+        val screen = TimelineState(pageIndex = populatedOverlay.pageIndex, buckets = populatedOverlay.buckets)
+        timeline.value = TimelineOverlayState()
+        val launches = mutableListOf<Pair<SlideshowWindowSource, String>>()
+        var mounts = 0
+        fixture = ViewerOverlayUiFixture(fullscreenSupported = false)
+        compose.setContent {
+            fixture.Content {
+                PhotoOverlayHost(
+                    resolveInitialIndex = { screen.pageIndex.loadedAssetPageIndexes[it] },
+                    content = { _, _, _, open ->
+                        Button(onClick = { open(assetId(1)) }) { Text("Open timeline photo") }
+                    },
+                    overlay = { initialIndex, dismiss, assetChanged, _, transitionScope ->
+                        DisposableEffect(Unit) {
+                            mounts++
+                            onDispose { }
+                        }
+                        TimelinePhotoOverlay(
+                            timelineState = timeline,
+                            initialIndex = initialIndex,
+                            apiKey = "fixture-key",
+                            getAssetFileName = { _, fallback -> Result.success(fallback) },
+                            getAssetDetail = { Result.success(viewerFixtureDetail(it)) },
+                            getAssetStack = { Result.success(AssetStackLookup.NoStack) },
+                            assetProvider = { assetsByBucket[it] },
+                            onBucketNeeded = { },
+                            onRetryBucket = { },
+                            onPersonClick = null,
+                            onDismiss = { id, _ -> dismiss(id) },
+                            onCurrentAssetChanged = assetChanged,
+                            sharedTransitionScope = transitionScope,
+                            animatedVisibilityScope = this,
+                            slideshowWindowSource = timelineSlideshowWindowSource(
+                                screen.pageIndex, screen.buckets, initialIndex
+                            ),
+                            windowLaunch = { source, id, _ -> launches += source to id }
+                        )
+                    }
+                )
+            }
+        }
+
+        compose.onNodeWithText("Open timeline photo").performClick()
+        compose.waitUntil { fixture.bindings.isNotEmpty() }
+        compose.runOnIdle {
+            assertEquals(1, mounts)
+            assertEquals(0, timeline.value.pageIndex.totalPages)
+            timeline.value = populatedOverlay
+        }
+
+        compose.onNodeWithContentDescription("More options").performClick()
+        compose.onNodeWithText("Start slideshow in new window").performClick()
+        compose.onNodeWithText("Start").performClick()
+        compose.runOnIdle {
+            assertEquals(1, mounts)
+            val expected: SlideshowWindowSource = SlideshowWindowSource.Timeline(screen.buckets, bucketKey(1))
+            assertEquals(listOf(expected to assetId(1)), launches)
+        }
     }
 
     @Test

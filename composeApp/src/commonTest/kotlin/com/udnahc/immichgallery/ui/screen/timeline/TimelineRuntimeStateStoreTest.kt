@@ -1,7 +1,10 @@
 package com.udnahc.immichgallery.ui.screen.timeline
 
 import com.udnahc.immichgallery.data.repository.SessionOperationStamp
+import com.udnahc.immichgallery.domain.model.Asset
 import com.udnahc.immichgallery.domain.model.AssetGroupDisplayLabel
+import com.udnahc.immichgallery.domain.model.AssetType
+import com.udnahc.immichgallery.domain.model.HeaderItem
 import com.udnahc.immichgallery.domain.model.MosaicAssignmentCheckpoint
 import com.udnahc.immichgallery.domain.model.MosaicBandAssignment
 import com.udnahc.immichgallery.domain.model.MosaicKeyScope
@@ -12,17 +15,118 @@ import com.udnahc.immichgallery.domain.model.MosaicSectionState
 import com.udnahc.immichgallery.domain.model.MosaicTemplateFamily
 import com.udnahc.immichgallery.domain.model.TimelineGroupSize
 import com.udnahc.immichgallery.domain.model.TimelineMosaicGeometryRequest
+import com.udnahc.immichgallery.domain.model.ViewConfig
+import com.udnahc.immichgallery.domain.model.timelineDayMosaicSectionKey
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.runTest
+import kotlinx.datetime.LocalDate
+import kotlinx.datetime.TimeZone
+import kotlinx.datetime.toLocalDateTime
+import kotlin.time.Instant
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
 import kotlin.test.assertNull
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 class TimelineRuntimeStateStoreTest {
+    @Test
+    fun changingDayGroupingZoneRebuildsNonMosaicDisplayHeadersAtTheSameRevision() {
+        val store = TimelineRuntimeStateStore()
+        val cache = TimelineDisplayItemsCache()
+        val bucket = "2026-01"
+        val assetRevision = 1
+        val asset = Asset("near-midnight", AssetType.IMAGE, "photo.jpg", "2026-01-02T00:30:00Z", "", "")
+        val layout = TimelineDisplayCacheLayout(
+            groupSize = TimelineGroupSize.DAY,
+            dayGroupingZoneId = "UTC",
+            availableWidth = 400f,
+            targetRowHeight = 100f,
+            maxRowHeight = 300f,
+            mosaicColumnCount = 4,
+            viewConfig = ViewConfig(mosaicEnabled = false),
+            bucketOrder = listOf(bucket)
+        )
+        val bucketKey = "$bucket-$assetRevision-rows"
+        var projections = 0
+        fun render(zone: TimeZone): HeaderItem {
+            cache.updateLayout(layout.copy(dayGroupingZoneId = zone.id))
+            val cached = cache.bucketItems[bucketKey]
+            val items = cached ?: store.dayGroupsFor(DayGroupsCacheKey(bucket, assetRevision, zone.id)) {
+                val day = Instant.parse(asset.createdAt).toLocalDateTime(zone).date
+                val section = timelineDayMosaicSectionKey(bucket, day.toString())
+                listOf(DayGroup(section, AssetGroupDisplayLabel.Day(day), listOf(asset)))
+            }.map { group ->
+                projections++
+                timelineDayHeader(bucket, 0, group)
+            }
+            val bucketItems = mapOf(bucketKey to items)
+            val flat = cache.reuseFlatItems(bucketItems, anyChanged = cached == null)
+                ?: items.also { cache.store(bucketItems, it) }
+            return flat.single() as HeaderItem
+        }
+
+        val utc = render(TimeZone.UTC)
+        assertEquals(AssetGroupDisplayLabel.Day(LocalDate(2026, 1, 2)), utc.assetGroupDisplayLabel)
+        assertSame(utc, render(TimeZone.UTC))
+        val pacific = render(TimeZone.of("America/Los_Angeles"))
+        assertEquals(AssetGroupDisplayLabel.Day(LocalDate(2026, 1, 1)), pacific.assetGroupDisplayLabel)
+        assertEquals(timelineDayMosaicSectionKey(bucket, "2026-01-01"), pacific.sectionLabel)
+        assertEquals(2, projections)
+    }
+
+    @Test
+    fun repairCompletionRequiresCurrentReadyStateToSurviveDeferredPublication() = runTest {
+        val store = TimelineRuntimeStateStore()
+        val signal = TimelineMosaicPublishSignalBuffer()
+        val ready = MosaicSectionState.Ready(emptyList())
+        val committed = key("visible")
+        val invalidated = key("invalidated")
+        val offscreen = key("offscreen")
+        val replaced = key("replaced")
+        val pendingKeys = setOf(committed, invalidated, offscreen, replaced)
+        val required = MutableStateFlow(pendingKeys)
+        val recomputed = MutableStateFlow<Set<MosaicCacheKey>>(emptySet())
+        try {
+            for (key in pendingKeys) {
+                assertTrue(store.deferMosaicPublish(
+                    pendingPublish(key, ready, globalGeneration = 0L, bucketGeneration = 0L).copy(
+                        repairRequests = listOf(repairRequest(key.timeBucket, assetRevision = 0)),
+                        recomputedRepairKeys = setOf(key)
+                    )
+                ))
+            }
+            assertTrue(store.deferMosaicPublish(pendingStatePublish(replaced, ready)))
+            store.invalidateBucket(invalidated.timeBucket)
+            val fragments = store.drainDeferredMosaicPublishes(
+                setOf(committed.timeBucket, invalidated.timeBucket, replaced.timeBucket)
+            )
+            assertEquals(setOf(committed), fragments.flatMap { it.recomputedRepairKeys }.toSet())
+            assertTrue(fragments.filter { it.stateUpdates.isEmpty() }.all { it.recomputedRepairKeys.isEmpty() })
+            assertTrue(recomputed.value.isEmpty())
+            assertEquals(pendingKeys, required.value)
+
+            signal.offerAll(fragments)
+            val generations = store.generationSnapshot()
+            val publish = assertNotNull(TimelineMosaicPublishBuffer().coalesceCurrent(
+                pending = assertNotNull(signal.receiveBatch()),
+                currentGlobalGeneration = generations.globalGeneration,
+                currentBucketGenerations = generations.bucketGenerations
+            ))
+            assertEquals(setOf(committed, replaced), publish.stateUpdates.keys)
+            publish.completeRecomputedRepairs(required, recomputed)
+            assertEquals(setOf(committed), recomputed.value)
+            assertEquals(pendingKeys - committed, required.value)
+        } finally {
+            signal.close()
+        }
+    }
+
     @Test
     fun staleDayGroupsDoNotReinsertAfterBucketInvalidation() {
         val store = TimelineRuntimeStateStore()

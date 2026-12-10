@@ -34,6 +34,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -47,6 +48,8 @@ import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
+import com.udnahc.immichgallery.domain.model.Album
+import com.udnahc.immichgallery.domain.model.Person
 import com.udnahc.immichgallery.domain.model.RatingConstraint
 import com.udnahc.immichgallery.domain.model.SearchCapabilities
 import com.udnahc.immichgallery.domain.model.SearchCriteria
@@ -54,6 +57,7 @@ import com.udnahc.immichgallery.domain.model.SearchLoadState
 import com.udnahc.immichgallery.domain.model.SearchMediaType
 import com.udnahc.immichgallery.domain.model.SearchOptionalValue
 import com.udnahc.immichgallery.domain.model.SearchPreferenceCapabilities
+import com.udnahc.immichgallery.domain.model.SearchTag
 import com.udnahc.immichgallery.domain.model.SearchTextMode
 import com.udnahc.immichgallery.domain.model.SearchVisibility
 import com.udnahc.immichgallery.domain.model.TagConstraint
@@ -176,11 +180,22 @@ internal fun visibleSearchFilterTargets(
     add(SearchFilterTarget.DISPLAY)
 }
 
+@Immutable
+internal data class SearchControlsState(
+    val query: String,
+    val textMode: SearchTextMode,
+    val appliedCriteria: SearchCriteria,
+    val serverCapabilities: SearchLoadState<SearchCapabilities>,
+    val peopleOptions: SearchLoadState<List<Person>>,
+    val albumOptions: SearchLoadState<List<Album>>,
+    val tagOptions: SearchLoadState<List<SearchTag>>
+)
+
 @Composable
 internal fun SearchControls(
     modifier: Modifier = Modifier,
     visible: Boolean,
-    state: SearchState,
+    state: SearchControlsState,
     onQueryChange: (String) -> Unit,
     onTextModeChange: (SearchTextMode) -> Unit,
     onSearch: () -> Unit,
@@ -425,7 +440,7 @@ private fun SearchModeAvailability(
 
 @Composable
 private fun SearchAppliedFilterRow(
-    state: SearchState,
+    state: SearchControlsState,
     onApplyCriteria: (SearchCriteria) -> Unit
 ) {
     val criteria = state.appliedCriteria
@@ -474,7 +489,7 @@ private fun SearchRemovalChip(
 }
 
 @Composable
-private fun categorySummary(target: SearchFilterTarget, state: SearchState): String? {
+private fun categorySummary(target: SearchFilterTarget, state: SearchControlsState): String? {
     val criteria = state.appliedCriteria
     val unavailable = stringResource(Res.string.search_unavailable_selection)
     val unknown = stringResource(Res.string.search_unknown)

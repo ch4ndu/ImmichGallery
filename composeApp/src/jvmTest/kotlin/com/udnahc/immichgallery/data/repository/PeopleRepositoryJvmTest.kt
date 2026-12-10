@@ -491,7 +491,7 @@ class PeopleRepositoryJvmTest {
             assetDao = database.assetDao(),
             syncMetadataDao = database.syncMetadataDao(),
             serverConfigRepository = config,
-            editsEnricher = AssetEditsEnricher(service, database.assetDao(), session),
+            editsEnricher = AssetEditsEnricher(service),
             detailMosaicCacheDao = database.detailMosaicCacheDao().recordOwnerClearBatches(ownerClearBatches),
             sessionStateRepository = session
         )

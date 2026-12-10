@@ -38,7 +38,6 @@ data class TimelineManualSyncResult(
 class TimelineManualSyncAction internal constructor(
     private val syncBuckets: suspend () -> Result<TimelineBucketSyncResult>,
     private val syncAssets: suspend (List<TimelineBucket>) -> Result<TimelineAssetSyncResult>,
-    private val clearMosaicBuckets: suspend (Set<String>) -> Unit,
     private val prepareMosaic: suspend (
         Set<String>,
         TimelineGroupSize,
@@ -52,13 +51,11 @@ class TimelineManualSyncAction internal constructor(
     constructor(
         getTimelineBucketsUseCase: GetTimelineBucketsUseCase,
         syncAllTimelineAssetsAction: SyncAllTimelineAssetsAction,
-        clearTimelineMosaicCacheAction: ClearTimelineMosaicCacheAction,
         prepareTimelineMosaicCacheAction: PrepareTimelineMosaicCacheAction,
         sessionStateRepository: SessionStateRepository
     ) : this(
         syncBuckets = getTimelineBucketsUseCase::sync,
         syncAssets = syncAllTimelineAssetsAction::invoke,
-        clearMosaicBuckets = { bucketIds -> clearTimelineMosaicCacheAction.buckets(bucketIds) },
         prepareMosaic = { bucketIds, groupSize, columnCount, families, geometryRequest, cacheDisplayResults ->
             prepareTimelineMosaicCacheAction(
                 timeBuckets = bucketIds,
@@ -82,9 +79,6 @@ class TimelineManualSyncAction internal constructor(
     private suspend fun run(request: TimelineManualSyncRequest): Result<TimelineManualSyncResult> =
         try {
             val bucketResult = syncBuckets().getOrElse { return Result.failure(it) }
-            if (bucketResult.removedBucketIds.isNotEmpty()) {
-                clearMosaicBuckets(bucketResult.removedBucketIds)
-            }
             val assetResult = syncAssetsWithRetry(bucketResult.buckets)
                 .getOrElse { return Result.failure(it) }
             val changedSuccessfulBucketIds =

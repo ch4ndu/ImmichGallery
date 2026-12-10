@@ -18,6 +18,7 @@ import com.udnahc.immichgallery.LocalAppActive
 import com.udnahc.immichgallery.domain.model.*
 import com.udnahc.immichgallery.ui.util.PhotoOverlayReturnTarget
 import com.udnahc.immichgallery.ui.util.ViewerWindowPlacement
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.datetime.LocalDate
 import kotlinx.datetime.TimeZone
@@ -60,20 +61,27 @@ class ViewerStaticPlaybackUiTest {
         }
     }
 
-    @Test fun escapeDismissesLoadingAndFailedStackStatusBackToTheSameViewer() {
+    @Test fun stackLoadsOffTheUiThreadAndEscapeReturnsFromLoadingAndFailure() {
+        val loaderThread = AtomicReference<Thread>()
         val pending = CompletableDeferred<Result<AssetStackLookup>>()
         fixture = ViewerOverlayUiFixture()
         compose.setContent { fixture.Content {
             StaticPhotoOverlay(listOf(viewerFixtureAsset("a", stackCount = 2)), 0, "", ::detail,
-                getAssetStack = { pending.await() }, onPersonClick = null, onDismiss = { returned += it })
+                getAssetStack = {
+                    loaderThread.set(Thread.currentThread())
+                    pending.await()
+                }, onPersonClick = null, onDismiss = { returned += it })
         } }
         openStack()
         compose.onNodeWithText("Loading stack…").assertIsDisplayed()
+        compose.waitUntil { loaderThread.get() != null }
+        compose.runOnIdle { assertNotSame(Thread.currentThread(), loaderThread.get()) }
         press(Key.Escape)
         compose.onNodeWithContentDescription("More options").assertIsDisplayed()
 
         openStack()
         compose.runOnIdle { pending.complete(Result.failure(IllegalStateException("failed"))) }
+        compose.waitUntil { compose.onAllNodesWithText("Retry").fetchSemanticsNodes().isNotEmpty() }
         compose.onNodeWithText("Retry").assertIsDisplayed()
         press(Key.Escape)
         compose.onNodeWithContentDescription("More options").assertIsDisplayed()
@@ -319,6 +327,7 @@ class ViewerStaticPlaybackUiTest {
         compose.waitUntil { fixture.settledIds.lastOrNull() == "b" }
         compose.onNodeWithContentDescription("Enter fullscreen").performClick()
         openStack()
+        compose.waitUntil { compose.onAllNodesWithText("Show thumbnails").fetchSemanticsNodes().isNotEmpty() }
         compose.onNodeWithText("Show thumbnails").performClick()
         compose.onNodeWithContentDescription("Asset 2 of 2").performClick()
         compose.onNodeWithTag("media:child:selected").assertIsDisplayed()
@@ -327,6 +336,7 @@ class ViewerStaticPlaybackUiTest {
         compose.onNodeWithTag("media:b:selected").assertIsDisplayed()
         compose.runOnIdle { assertEquals(ViewerWindowPlacement.Fullscreen, fixture.placement) }
         openStack()
+        compose.waitUntil { compose.onAllNodesWithText("Show thumbnails").fetchSemanticsNodes().isNotEmpty() }
         compose.onNodeWithText("Show thumbnails").performClick()
         compose.onNodeWithContentDescription("Asset 2 of 2").performClick()
         compose.onNodeWithContentDescription("Show photo information").performClick()

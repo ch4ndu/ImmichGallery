@@ -57,7 +57,12 @@ video playback, or desktop viewer shortcuts.
   exit composition. Timeline commits asset id and bucket together through
   `TimelineOverlayCoordinator`.
 - `lastSelectedAssetId`/host-retained content keeps the exit destination alive
-  until the shared transition completes.
+  until the shared transition completes. `PhotoOverlayHost`'s keyed
+  `SharedTransitionLayout` is the sole writer of `stlTransitionActive`
+  (resetting it in `finally`) so child overlay disposal cannot leave transition
+  activity stuck or prematurely release host exit awaits. `StackSessionController`
+  offloads `loadAssetStack` onto `Dispatchers.IO` while publishing state back on
+  the owning Compose scope.
 - `PhotoOverlayHost` has an explicit return policy. Current-asset mode is the
   default for Timeline, Album, Person, Explore Search, and Favorites. Memories
   selects origin mode: the cover stays hidden and remains the shared-element

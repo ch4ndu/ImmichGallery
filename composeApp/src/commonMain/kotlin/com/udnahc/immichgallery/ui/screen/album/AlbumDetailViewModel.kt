@@ -106,7 +106,7 @@ class AlbumDetailViewModel(
     private val _state = MutableStateFlow(
         AlbumDetailState(
             targetRowHeight = savedTargetRowHeight,
-            viewConfig = getViewConfigUseCase()
+            viewConfig = getViewConfigUseCase().normalized
         )
     )
     val state: StateFlow<AlbumDetailState> = _state.asStateFlow()

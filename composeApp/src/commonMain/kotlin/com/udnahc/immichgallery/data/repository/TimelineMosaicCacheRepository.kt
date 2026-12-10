@@ -78,9 +78,11 @@ class TimelineMosaicCacheRepository(
         return try {
             val familiesKey = timelineMosaicFamiliesKey(families.normalizedMosaicFamilies())
             val widthKey = timelineMosaicGeometryWidthKey(geometryRequest.availableWidth)
-            val rows = database.getTimelineSkeletonRowsForBuckets(
-                timeBuckets, groupSize.apiValue, columnCount, familiesKey, widthKey, TIMELINE_MOSAIC_GEOMETRY_VERSION
-            )
+            val rows = withContext(Dispatchers.IO) {
+                database.getTimelineSkeletonRowsForBuckets(
+                    timeBuckets, groupSize.apiValue, columnCount, familiesKey, widthKey, TIMELINE_MOSAIC_GEOMETRY_VERSION
+                )
+            }
             withContext(Dispatchers.Default) {
                 Result.success(TimelineMosaicSkeleton(validatedTimelineMosaicSkeleton(
                     rows, groupSize, geometryRequest, timelineMosaicGroupingZoneId(groupSize)
@@ -115,32 +117,34 @@ class TimelineMosaicCacheRepository(
             val familiesKey = timelineMosaicFamiliesKey(normalizedFamilies)
             val groupMode = groupSize.apiValue
             val widthKey = geometryRequest?.let { timelineMosaicGeometryWidthKey(it.availableWidth) }
-            val rows = database.useReaderConnection { reader ->
-                val chunks = timeBuckets.chunked(SQLITE_IN_QUERY_CHUNK_SIZE)
-                reader.deferredTransaction {
-                    PersistedMosaicRows(
-                        assignments = chunks.flatMap {
-                            timelineDao.getMosaicAssignments(it, groupMode, columnCount, familiesKey)
-                        },
-                        geometry = if (widthKey == null) emptyList() else chunks.flatMap {
-                            timelineDao.getMosaicGeometry(
-                                it, groupMode, columnCount, familiesKey, widthKey, TIMELINE_MOSAIC_GEOMETRY_VERSION
-                            )
-                        },
-                        bucketGeometry = if (widthKey == null) emptyList() else chunks.flatMap {
-                            timelineDao.getBucketGeometry(
-                                it, groupMode, columnCount, familiesKey, widthKey, TIMELINE_MOSAIC_GEOMETRY_VERSION
-                            )
-                        },
-                        display = if (widthKey == null || !includeDisplayCache) emptyList() else chunks.flatMap {
-                            timelineDao.getMosaicDisplayCache(
-                                it, groupMode, columnCount, familiesKey, widthKey, TIMELINE_MOSAIC_DISPLAY_CACHE_VERSION
-                            )
-                        },
-                        assets = buildMap {
-                            for (ids in chunks) putAll(assetDao.getTimelineAssetsForBuckets(ids))
-                        }
-                    )
+            val rows = withContext(Dispatchers.IO) {
+                database.useReaderConnection { reader ->
+                    val chunks = timeBuckets.chunked(SQLITE_IN_QUERY_CHUNK_SIZE)
+                    reader.deferredTransaction {
+                        PersistedMosaicRows(
+                            assignments = chunks.flatMap {
+                                timelineDao.getMosaicAssignments(it, groupMode, columnCount, familiesKey)
+                            },
+                            geometry = if (widthKey == null) emptyList() else chunks.flatMap {
+                                timelineDao.getMosaicGeometry(
+                                    it, groupMode, columnCount, familiesKey, widthKey, TIMELINE_MOSAIC_GEOMETRY_VERSION
+                                )
+                            },
+                            bucketGeometry = if (widthKey == null) emptyList() else chunks.flatMap {
+                                timelineDao.getBucketGeometry(
+                                    it, groupMode, columnCount, familiesKey, widthKey, TIMELINE_MOSAIC_GEOMETRY_VERSION
+                                )
+                            },
+                            display = if (widthKey == null || !includeDisplayCache) emptyList() else chunks.flatMap {
+                                timelineDao.getMosaicDisplayCache(
+                                    it, groupMode, columnCount, familiesKey, widthKey, TIMELINE_MOSAIC_DISPLAY_CACHE_VERSION
+                                )
+                            },
+                            assets = buildMap {
+                                for (ids in chunks) putAll(assetDao.getTimelineAssetsForBuckets(ids))
+                            }
+                        )
+                    }
                 }
             }
             withContext(Dispatchers.Default) {
@@ -301,13 +305,15 @@ class TimelineMosaicCacheRepository(
         if (timeBuckets.isEmpty()) return
         sessionStateRepository.withOperation { token ->
             sessionStateRepository.withCommit(token) {
-                database.useWriterConnection { writer ->
-                    writer.immediateTransaction {
-                        timeBuckets.chunked(SQLITE_IN_QUERY_CHUNK_SIZE).forEach { ids ->
-                            timelineDao.clearMosaicAssignmentsForBuckets(ids)
-                            timelineDao.clearMosaicDisplayCacheForBuckets(ids)
-                            timelineDao.clearMosaicGeometryForBuckets(ids)
-                            timelineDao.clearBucketGeometryForBuckets(ids)
+                withContext(Dispatchers.IO) {
+                    database.useWriterConnection { writer ->
+                        writer.immediateTransaction {
+                            timeBuckets.chunked(SQLITE_IN_QUERY_CHUNK_SIZE).forEach { ids ->
+                                timelineDao.clearMosaicAssignmentsForBuckets(ids)
+                                timelineDao.clearMosaicDisplayCacheForBuckets(ids)
+                                timelineDao.clearMosaicGeometryForBuckets(ids)
+                                timelineDao.clearBucketGeometryForBuckets(ids)
+                            }
                         }
                     }
                 }
@@ -324,12 +330,14 @@ class TimelineMosaicCacheRepository(
     }
 
     internal suspend fun clearAllForSessionMutation() {
-        database.useWriterConnection { writer ->
-            writer.immediateTransaction {
-                timelineDao.clearAllTimelineMosaicAssignments()
-                timelineDao.clearAllTimelineMosaicDisplayCache()
-                timelineDao.clearAllTimelineMosaicGeometry()
-                timelineDao.clearAllTimelineBucketGeometry()
+        withContext(Dispatchers.IO) {
+            database.useWriterConnection { writer ->
+                writer.immediateTransaction {
+                    timelineDao.clearAllTimelineMosaicAssignments()
+                    timelineDao.clearAllTimelineMosaicDisplayCache()
+                    timelineDao.clearAllTimelineMosaicGeometry()
+                    timelineDao.clearAllTimelineBucketGeometry()
+                }
             }
         }
     }

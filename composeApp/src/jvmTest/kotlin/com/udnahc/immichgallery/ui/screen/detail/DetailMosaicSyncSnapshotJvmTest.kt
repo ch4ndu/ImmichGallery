@@ -11,6 +11,7 @@ import com.udnahc.immichgallery.data.local.entity.AssetEntity
 import com.udnahc.immichgallery.data.remote.HttpClientFactory
 import com.udnahc.immichgallery.data.repository.ServerConfigRepository
 import com.udnahc.immichgallery.data.repository.SessionStateRepository
+import com.udnahc.immichgallery.data.repository.VIEW_CONFIG_MOSAIC_COLUMN_COUNT_KEY
 import com.udnahc.immichgallery.di.platformModule
 import com.udnahc.immichgallery.di.sharedModule
 import com.udnahc.immichgallery.domain.action.auth.RunSessionOperationAction
@@ -63,6 +64,26 @@ import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class DetailMosaicSyncSnapshotJvmTest {
+    @Test fun albumAndPersonNormalizeSavedMosaicDensityAtConstruction() = runBlocking {
+        val rawConfig = ViewConfig(mosaicColumnCount = 0)
+        for (owner in DetailMosaicCacheOwnerType.entries) {
+            withDetail(
+                owner,
+                savedMosaicColumnCount = rawConfig.mosaicColumnCount,
+                // Keep any observer-driven repair from hiding the constructor's initial value.
+                beforeLayout = { awaitCancellation() },
+                fetch = { pageOf(null) }
+            ) {
+                val initialConfig = when (val vm = viewModel) {
+                    is AlbumDetailViewModel -> vm.state.value.viewConfig
+                    is PersonDetailViewModel -> vm.state.value.viewConfig
+                    else -> error("Unexpected detail ViewModel")
+                }
+                assertEquals(rawConfig.normalized, initialConfig, owner.name)
+            }
+        }
+    }
+
     @Test fun albumSettingsPreparesTheFullCommitAfterACompetingRefresh() =
         fullSnapshotSurvivesRefresh(DetailMosaicCacheOwnerType.ALBUM)
 
@@ -227,6 +248,7 @@ class DetailMosaicSyncSnapshotJvmTest {
     private suspend fun withDetail(
         owner: DetailMosaicCacheOwnerType,
         observeAlbumChanges: Boolean = true,
+        savedMosaicColumnCount: Int? = null,
         beforeLayout: suspend () -> Unit = {},
         fetch: suspend (Int) -> String,
         block: suspend Detail.() -> Unit
@@ -247,7 +269,15 @@ class DetailMosaicSyncSnapshotJvmTest {
         val app = koinApplication {
             modules(sharedModule, platformModule(), module {
                 single<AppDatabase> { db }
-                single<Settings> { TestSettings() }
+                single<Settings> {
+                    TestSettings().apply {
+                        savedMosaicColumnCount?.let {
+                            putString("server_url", "https://immich.example")
+                            putString("api_key", "test-key")
+                            putInt(VIEW_CONFIG_MOSAIC_COLUMN_COUNT_KEY, it)
+                        }
+                    }
+                }
                 single<HttpClient> { client }
                 if (!observeAlbumChanges) single<AlbumDao> {
                     object : AlbumDao by db.albumDao() {
@@ -261,8 +291,12 @@ class DetailMosaicSyncSnapshotJvmTest {
         try {
             val detail = with(app.koin) {
                 get<ServerConfigRepository>().apply {
-                    replaceSession("https://immich.example", "test-key")
-                    setViewConfig(ViewConfig(mosaicEnabled = false, cacheMosaicResults = false))
+                    if (savedMosaicColumnCount == null) {
+                        replaceSession("https://immich.example", "test-key")
+                        setViewConfig(ViewConfig(mosaicEnabled = false, cacheMosaicResults = false))
+                    } else {
+                        assertEquals(savedMosaicColumnCount, getViewConfig().mosaicColumnCount)
+                    }
                 }
                 val realRunner = RunSessionOperationAction(get<SessionStateRepository>())
                 val runner = object : SessionOperationRunner by realRunner {

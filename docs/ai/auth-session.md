@@ -57,9 +57,7 @@ AppNavigation
 Normal API requests capture the configured URL and API key as one session
 snapshot and attach `x-api-key` explicitly. The shared Ktor client and every
 authenticated image client refuse automatic redirects, so a server response
-cannot forward the custom credential header to another authority. Image clients
-also attach the key only when the final request URL exactly matches the
-configured scheme, host, and port.
+cannot forward the custom credential header to another authority. Image clients also attach the key only when the final request URL exactly matches the configured scheme, host, and port; `isExactConfiguredOrigin` fails closed on blank, scheme-less, or host-less configured server URLs.
 
 JVM Desktop explicitly uses HTTP/1.1 in its Java Ktor engine. Java's default
 HTTP/2 negotiation can cause self-hosted HTTP endpoints to close the connection
@@ -68,7 +66,11 @@ also applies to the shared client used for desktop image fetching; TLS
 certificate validation and the no-redirect policy remain enabled.
 
 The normalized server URL and key are stored by `multiplatform-settings`; they
-are configuration, not Room rows. JVM Desktop uses the app-specific Java
+are configuration, not Room rows. Android declares `android:allowBackup="false"`
+and `android:dataExtractionRules="@xml/data_extraction_rules"` excluding
+`sharedpref`, `database`, and `file` under both `<cloud-backup>` and
+`<device-transfer>` so Android 12+ Device-to-Device transfers cannot copy
+credentials or cache files. JVM Desktop uses the app-specific Java
 Preferences node `com/udnahc/immichgallery`. A one-time migration copies known
 legacy root-node keys, durably flushes the destination, and only then removes
 those known legacy keys; logout never clears unrelated root preferences.
@@ -139,9 +141,12 @@ configuration-last:
    resource failure, so a later cleanup retry or application restart is needed.
 3. Clear `ServerConfigRepository`, including credentials and server-scoped view preferences,
    or save the validated replacement URL/key, then install the prepared fresh
-   loader. If the wrapped clear/configuration block fails, the configuration is
-   unchanged and the prepared loader is still installed so the session remains
-   usable and retryable.
+   loader. Both `clear()` and `replaceSession()` snapshot non-slideshow settings
+   and live state and return a rollback closure (preserving any preferences saved
+   after mutation) so mid-removal or post-mutation failures restore the previous
+   session cleanly; if installing the prepared loader fails, `CoilImageCacheController`
+   shuts down that prepared loader and propagates the failure while rollback
+   restores the previous configuration.
 4. For successful logout, retain completion in `MainScreenState` and navigate to
    Login. Completion survives absent collectors and is terminal for that Main
    owner; navigation removes the owner rather than clearing the completion flag.

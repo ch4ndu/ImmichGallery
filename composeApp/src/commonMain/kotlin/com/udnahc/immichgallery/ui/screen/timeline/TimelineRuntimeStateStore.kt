@@ -131,29 +131,17 @@ private fun DeferredScrollMosaicBatch.withPublish(
     var changed = false
     publish.stateUpdates.forEach { (key, state) ->
         val fragmentKey = DeferredMosaicFragmentKey.State(key)
-        val fragment = publish.copy(
-            stateUpdates = mapOf(key to state),
-            geometryUpdates = emptyMap(),
-            repairRequests = emptyList()
-        )
+        val fragment = publish.withUpdates(stateUpdates = mapOf(key to state))
         changed = nextFragments.putIfNewer(fragmentKey, fragment, replaceEqual) || changed
     }
     publish.geometryUpdates.forEach { (key, geometry) ->
         val fragmentKey = DeferredMosaicFragmentKey.Geometry(key)
-        val fragment = publish.copy(
-            stateUpdates = emptyMap(),
-            geometryUpdates = mapOf(key to geometry),
-            repairRequests = emptyList()
-        )
+        val fragment = publish.withUpdates(geometryUpdates = mapOf(key to geometry))
         changed = nextFragments.putIfNewer(fragmentKey, fragment, replaceEqual) || changed
     }
     publish.repairRequests.forEach { request ->
         val fragmentKey = DeferredMosaicFragmentKey.Repair(request.timeBucket)
-        val fragment = publish.copy(
-            stateUpdates = emptyMap(),
-            geometryUpdates = emptyMap(),
-            repairRequests = listOf(request)
-        )
+        val fragment = publish.withUpdates(repairRequests = listOf(request))
         changed = nextFragments.putIfNewer(fragmentKey, fragment, replaceEqual) || changed
     }
     if (!changed) return this to false
@@ -460,7 +448,7 @@ internal class TimelineRuntimeStateStore {
         ) {
             return null
         }
-        return copy(
+        return withUpdates(
             stateUpdates = currentStateUpdates,
             geometryUpdates = currentGeometryUpdates,
             repairRequests = currentRepairRequests

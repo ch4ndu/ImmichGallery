@@ -108,7 +108,7 @@ class PersonDetailViewModel(
     private val _state = MutableStateFlow(
         PersonDetailState(
             targetRowHeight = savedTargetRowHeight,
-            viewConfig = getViewConfigUseCase()
+            viewConfig = getViewConfigUseCase().normalized
         )
     )
     val state: StateFlow<PersonDetailState> = _state.asStateFlow()

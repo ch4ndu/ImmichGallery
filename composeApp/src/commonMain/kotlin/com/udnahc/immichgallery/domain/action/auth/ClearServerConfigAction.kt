@@ -8,7 +8,7 @@ class ClearServerConfigAction internal constructor(
     private val mutate: suspend (suspend () -> Unit) -> Unit,
     private val rotateImageCache: suspend (suspend () -> Unit) -> Unit,
     private val clearServerState: suspend () -> Unit,
-    private val clearConfiguration: () -> Unit
+    private val clearConfiguration: () -> (Throwable) -> Unit
 ) {
     constructor(
         serverConfigRepository: ServerConfigRepository,
@@ -27,9 +27,15 @@ class ClearServerConfigAction internal constructor(
         // has cleared. A failure can then be retried without exposing partial
         // data under a different login.
         mutate {
-            rotateImageCache {
-                clearServerState()
-                clearConfiguration()
+            var rollbackConfiguration: ((Throwable) -> Unit)? = null
+            try {
+                rotateImageCache {
+                    clearServerState()
+                    rollbackConfiguration = clearConfiguration()
+                }
+            } catch (failure: Throwable) {
+                rollbackConfiguration?.invoke(failure)
+                throw failure
             }
         }
     }

@@ -85,7 +85,8 @@ internal class LocalNetworkEndpointClassifier(
     private fun normalizedHost(serverUrl: String): String? = runCatching {
         val url = Url(serverUrl)
         if (url.protocol.name !in HTTP_PROTOCOLS || !serverUrl.contains("://")) return null
-        url.host.removePrefix("[").removeSuffix("]").trimEnd('.').lowercase()
+        val host = url.host.removePrefix("[").removeSuffix("]").lowercase()
+        if (':' in host) host else host.trimEnd('.')
     }.getOrNull()?.takeIf { it.isNotBlank() }
 
     private fun literalScope(host: String): EndpointNetworkScope? {
@@ -96,24 +97,59 @@ internal class LocalNetworkEndpointClassifier(
             return if (isLocalIpv4(octets)) EndpointNetworkScope.Local else EndpointNetworkScope.Public
         }
 
-        if (!host.contains(':')) return null
-        val normalizedIpv6 = host.substringBefore('%').lowercase()
-        val mappedIpv4 = normalizedIpv6.removePrefix("::ffff:")
-        if (mappedIpv4 != normalizedIpv6) return literalScope(mappedIpv4)
-
-        return if (
-            normalizedIpv6 == "::1" ||
-            normalizedIpv6.startsWith("fc") ||
-            normalizedIpv6.startsWith("fd") ||
-            normalizedIpv6.startsWith("fe8") ||
-            normalizedIpv6.startsWith("fe9") ||
-            normalizedIpv6.startsWith("fea") ||
-            normalizedIpv6.startsWith("feb")
-        ) {
-            EndpointNetworkScope.Local
-        } else {
-            EndpointNetworkScope.Public
+        if (':' !in host) return null
+        val bytes = parseIpv6(host) ?: return EndpointNetworkScope.Unknown
+        val first = bytes[0].toInt() and 0xff
+        val second = bytes[1].toInt() and 0xff
+        val isLocal = when {
+            bytes[15] == 1.toByte() && (0..14).all { bytes[it] == 0.toByte() } -> true
+            (first and 0xfe) == 0xfc -> true
+            first == 0xfe && (second and 0xc0) == 0x80 -> true
+            bytes[10] == 0xff.toByte() && bytes[11] == 0xff.toByte() &&
+                (0..9).all { bytes[it] == 0.toByte() } ->
+                isLocalIpv4((12..15).map { bytes[it].toInt() and 0xff })
+            else -> false
         }
+        return if (isLocal) EndpointNetworkScope.Local else EndpointNetworkScope.Public
+    }
+
+    private fun parseIpv6(host: String): ByteArray? {
+        val literal = host.substringBefore('%')
+        val address = if ('.' in literal) {
+            // The dotted suffix occupies the last two 16-bit groups.
+            val parts = literal.substringAfterLast(':').split('.')
+            if (parts.size != IPV4_PART_COUNT) return null
+            val octets = parts.map { part ->
+                if (part.length !in 1..3 || part.any { it !in '0'..'9' }) return null
+                part.toInt().takeIf { it in IPV4_OCTET_RANGE } ?: return null
+            }
+            val high = (octets[0] shl 8) or octets[1]
+            val low = (octets[2] shl 8) or octets[3]
+            "${literal.substringBeforeLast(':')}:${high.toString(16)}:${low.toString(16)}"
+        } else {
+            literal
+        }
+
+        val compression = address.indexOf("::")
+        val left = if (compression >= 0) address.substring(0, compression) else address
+        val right = if (compression >= 0) address.substring(compression + 2) else ""
+        val leftGroups = if (left.isEmpty()) emptyList() else left.split(':')
+        val rightGroups = if (right.isEmpty()) emptyList() else right.split(':')
+        val omittedGroups = 8 - leftGroups.size - rightGroups.size
+        if (compression >= 0 && omittedGroups <= 0) return null
+        if (compression < 0 && omittedGroups != 0) return null
+
+        val bytes = ByteArray(16)
+        for ((index, group) in (leftGroups + rightGroups).withIndex()) {
+            if (group.length !in 1..4 || group.any { it !in '0'..'9' && it.lowercaseChar() !in 'a'..'f' }) {
+                return null
+            }
+            val word = group.toInt(16)
+            val offset = 2 * (if (index < leftGroups.size) index else index + omittedGroups)
+            bytes[offset] = (word shr 8).toByte()
+            bytes[offset + 1] = word.toByte()
+        }
+        return bytes
     }
 
     private fun isLocalIpv4(octets: List<Int>): Boolean =

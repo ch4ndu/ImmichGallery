@@ -57,8 +57,24 @@ class SyncForegroundService : Service() {
         when (intent?.action) {
             ACTION_MANUAL_TIMELINE_SYNC, ACTION_UPDATE -> {
                 // These commands may arrive through startForegroundService.
-                startForegroundNow(maxOf(currentTrackedCount(), 1), request) {
-                    if (request != null) startManualJob(startId, request) else reconcileForegroundState()
+                if (request != null) {
+                    startForegroundNow(maxOf(currentTrackedCount(), 1), request) {
+                        startManualJob(startId, request)
+                    }
+                } else {
+                    handleForegroundUpdate(
+                        promoteForeground = { count, onPromoted ->
+                            startForegroundNow(count, onPromoted = onPromoted)
+                        },
+                        refreshNotification = { count ->
+                            val manager = getSystemService(NotificationManager::class.java)
+                            manager.notify(NOTIFICATION_ID, buildNotification(count))
+                        },
+                        stopService = {
+                            ownership.stopStartId(trackedActiveCount = 0)?.let(::stopSyncForegroundService)
+                        },
+                        currentTrackedCount = ::currentTrackedCount
+                    )
                 }
             }
 
@@ -231,6 +247,23 @@ class SyncForegroundService : Service() {
         @Volatile
         internal var serviceStarted = false
             private set
+
+        internal fun handleForegroundUpdate(
+            promoteForeground: (count: Int, onPromoted: () -> Unit) -> Unit,
+            refreshNotification: (count: Int) -> Unit,
+            stopService: () -> Unit,
+            currentTrackedCount: () -> Int
+        ) {
+            val promotedCount = maxOf(currentTrackedCount(), 1)
+            promoteForeground(promotedCount) {
+                val currentCount = currentTrackedCount()
+                when {
+                    currentCount <= 0 -> stopService()
+                    currentCount != promotedCount -> refreshNotification(currentCount)
+                    else -> Unit
+                }
+            }
+        }
 
         internal fun withForegroundPromotion(
             sdkInt: Int,

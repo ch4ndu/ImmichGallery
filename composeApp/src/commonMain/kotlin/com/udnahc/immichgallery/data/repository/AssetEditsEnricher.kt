@@ -1,6 +1,5 @@
 package com.udnahc.immichgallery.data.repository
 
-import com.udnahc.immichgallery.data.local.dao.AssetDao
 import com.udnahc.immichgallery.data.model.AssetResponse
 import com.udnahc.immichgallery.data.model.orientedDimensions
 import com.udnahc.immichgallery.data.remote.ImmichApiService
@@ -26,12 +25,6 @@ import org.lighthousegames.logging.logging
 class AssetEditsEnricher(
     private val apiService: ImmichApiService
 ) {
-    constructor(
-        apiService: ImmichApiService,
-        @Suppress("UNUSED_PARAMETER") assetDao: AssetDao,
-        @Suppress("UNUSED_PARAMETER") sessionStateRepository: SessionStateRepository
-    ) : this(apiService)
-
     private val log = logging("AssetEditsEnricher")
 
     /**

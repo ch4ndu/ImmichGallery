@@ -19,6 +19,7 @@ import com.udnahc.immichgallery.domain.model.DetailMosaicCacheOwnerType
 import com.udnahc.immichgallery.domain.model.DetailMosaicSectionGeometryEntry
 import com.udnahc.immichgallery.domain.model.GroupSize
 import com.udnahc.immichgallery.domain.model.MosaicBandItem
+import com.udnahc.immichgallery.domain.model.MosaicBandKind
 import com.udnahc.immichgallery.domain.model.MosaicAssignmentCheckpoint
 import com.udnahc.immichgallery.domain.model.MosaicBandAssignment
 import com.udnahc.immichgallery.domain.model.MosaicLayoutSpec
@@ -71,6 +72,95 @@ import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 class PhotoGridDetailLayoutCoordinatorTest {
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun mosaicZoomPersistsTheLatestHeightAndKeepsTheReadyDisplayCache() = runTest {
+        var state = coordinatorState(
+            assets = List(12) { asset("a$it") },
+            viewConfig = ViewConfig(mosaicEnabled = true, cacheMosaicResults = false)
+        )
+        val publishedItems = mutableListOf<List<PhotoGridDisplayItem>>()
+        val savedHeights = mutableListOf<Pair<RowHeightScope, Float>>()
+        var computations = 0
+        val coordinator = coordinator(
+            scope = this,
+            scheduler = testScheduler,
+            getState = { state },
+            updateState = { transform ->
+                state = transform(state)
+                publishedItems += state.displayItems
+            },
+            mosaicEngine = CallbackMosaicSectionComputer { computations++ },
+            persistTargetRowHeight = { heightScope, height -> savedHeights += heightScope to height }
+        )
+        coordinator.setAvailableViewportHeight(600f)
+        coordinator.setAvailableWidth(360f)
+        coordinator.handleAssetEmission(state.assets)
+        advanceUntilIdle()
+
+        val readyItems = state.displayItems
+        val readyComputations = computations
+        assertTrue(readyItems.isFinalMosaicGroupDisplay())
+        assertTrue(readyComputations > 0)
+        publishedItems.clear()
+
+        coordinator.setTargetRowHeight(160f)
+        runCurrent()
+        coordinator.setTargetRowHeight(180f)
+        runCurrent()
+        assertEquals(180f, state.targetRowHeight)
+        assertTrue(savedHeights.isEmpty())
+
+        advanceUntilIdle()
+        assertEquals(listOf(RowHeightScope.ALBUM_DETAIL to 180f), savedHeights)
+        assertEquals(2, publishedItems.size)
+        publishedItems.forEach { assertSame(readyItems, it) }
+
+        coordinator.activateForegroundMosaic()
+        advanceUntilIdle()
+        assertEquals(readyComputations, computations)
+        assertSame(readyItems, state.displayItems)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun mosaicWithAnInvalidLayoutSpecClearsDisplayWithoutPackingStandardRows() = runTest {
+        var state = coordinatorState(
+            assets = List(12) { asset("a$it") },
+            viewConfig = ViewConfig(mosaicEnabled = true, mosaicColumnCount = 0)
+        ).copy(displayItems = listOf(HeaderItem("old", 0, "Old", label = "Old")))
+        val publishedItems = mutableListOf<List<PhotoGridDisplayItem>>()
+        val coordinator = coordinator(
+            scope = this,
+            scheduler = testScheduler,
+            getState = { state },
+            updateState = { transform ->
+                val previousItems = state.displayItems
+                state = transform(state)
+                if (state.displayItems !== previousItems) publishedItems += state.displayItems
+            }
+        )
+
+        coordinator.setAvailableWidth(360f)
+        advanceUntilIdle()
+
+        assertTrue(publishedItems.isNotEmpty())
+        assertTrue(publishedItems.all { it.isEmpty() })
+        assertTrue(state.displayItems.isEmpty())
+    }
+
+    @Test
+    fun onlyRealMosaicBandsAndCompletedMosaicFallbackRowsAreFinal() {
+        val band = MosaicBandItem("band", 0, "Group", emptyList(), bandHeight = 80f)
+        val row = RowItem("row", 0, "Group", emptyList(), rowHeight = 80f, kind = RowItemKind.MOSAIC_FALLBACK)
+
+        assertTrue(listOf(band).isFinalMosaicGroupDisplay())
+        assertTrue(listOf(row).isFinalMosaicGroupDisplay())
+        assertTrue(listOf(band, row).isFinalMosaicGroupDisplay())
+        assertFalse(listOf(row, band.copy(kind = MosaicBandKind.FALLBACK)).isFinalMosaicGroupDisplay())
+        assertFalse(listOf(row.copy(kind = RowItemKind.STANDARD)).isFinalMosaicGroupDisplay())
+    }
+
     @OptIn(ExperimentalCoroutinesApi::class)
     @Test
     fun failedViewConfigSavePreservesTheReadyLayoutCache() = runTest {
@@ -1246,6 +1336,7 @@ class PhotoGridDetailLayoutCoordinatorTest {
         },
         mosaicEngine: MosaicSectionComputer = MosaicRenderEngine(),
         persistViewConfig: suspend (ViewConfig) -> Unit = {},
+        persistTargetRowHeight: suspend (RowHeightScope, Float) -> Unit = { _, _ -> },
         mosaicConfigPreparationCoordinator: MosaicConfigPreparationCoordinator = MosaicConfigPreparationCoordinator(),
         sessionOperationRunner: SessionOperationRunner? = null,
         mosaicRuntimeStateMutex: Mutex = Mutex(),
@@ -1269,7 +1360,7 @@ class PhotoGridDetailLayoutCoordinatorTest {
             withGroupSize = { state, groupSize -> state.copy(groupSize = groupSize) },
             withViewConfig = { state, viewConfig -> state.copy(viewConfig = viewConfig) },
             withDisplayItems = { state, items -> state.withDisplayItems(items) },
-            persistTargetRowHeight = { _, _ -> },
+            persistTargetRowHeight = persistTargetRowHeight,
             persistViewConfig = persistViewConfig,
             cacheOwnerType = cacheOwnerType,
             cacheOwnerId = "test",

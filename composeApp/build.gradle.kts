@@ -241,7 +241,7 @@ kotlin {
 
             // Coil
             implementation(libs.coil.compose)
-            implementation(libs.coil.network.ktor3)
+            implementation(libs.coil.network.core)
 
             // Material Kolor
             implementation(libs.material.kolor)
@@ -281,9 +281,11 @@ kotlin {
             implementation(libs.compose.uiTestJUnit4)
         }
         iosMain.dependencies {
+            implementation(libs.coil.network.ktor3)
             implementation(libs.ktor.client.darwin)
         }
         jvmMain.dependencies {
+            implementation(libs.coil.network.ktor3)
             implementation(compose.desktop.currentOs)
             // KmLogging 2.0.3 still references the pre-kotlin.time Clock/Instant ABI.
             runtimeOnly(libs.kotlinx.datetime.compat)

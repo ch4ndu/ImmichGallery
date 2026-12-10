@@ -1,13 +1,20 @@
 package com.udnahc.immichgallery.data.repository
 
+import com.udnahc.immichgallery.domain.action.auth.DirectSessionOperationRunner
 import com.udnahc.immichgallery.domain.action.auth.RunSessionOperationAction
+import kotlin.coroutines.Continuation
+import kotlin.coroutines.CoroutineContext
+import kotlin.coroutines.startCoroutine
+import kotlin.coroutines.suspendCoroutine
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
@@ -77,6 +84,66 @@ class SessionStateRepositoryTest {
         }
         runner.runForGeneration(newGeneration) {}
         runner.runForOwner(ownerEpoch) {}
+    }
+
+    @Test
+    fun failedMutationRejectsStaleGenerationBeforeRegisteringTheJob() = runTest {
+        val repository = SessionStateRepository()
+        val runner = RunSessionOperationAction(repository)
+        val oldStamp = runner.awaitAdmittedStamp()
+        assertFailsWith<IllegalStateException> { repository.mutate { error("clear failed") } }
+        val currentStamp = runner.awaitAdmittedStamp()
+        assertEquals(oldStamp.copy(generation = oldStamp.generation + 1), currentStamp)
+
+        // Registration hashes its Job key even when a later rejection cleans up the registry.
+        var jobLookups = 0
+        suspendCoroutine<Unit> { continuation ->
+            val parent = continuation.context.job
+            val watchedJob = object : Job by parent {
+                override fun hashCode(): Int {
+                    jobLookups++
+                    return parent.hashCode()
+                }
+            }
+            val checks: suspend () -> Unit = {
+                assertFailsWith<StaleSessionOperationException> {
+                    repository.withOperationForStamp(oldStamp) { error("Unexpected work") }
+                }
+                assertFailsWith<StaleSessionOperationException> {
+                    runner.runForStamp(oldStamp) { error("Unexpected work") }
+                }
+                assertFailsWith<StaleSessionOperationException> {
+                    runner.runForGeneration(oldStamp.generation) { error("Unexpected work") }
+                }
+                assertEquals(0, repository.registeredJobCount())
+                assertEquals(0, jobLookups)
+
+                runner.runForStamp(currentStamp) {
+                    assertEquals(1, repository.registeredJobCount())
+                }
+                assertTrue(jobLookups > 0)
+            }
+            checks.startCoroutine(object : Continuation<Unit> by continuation {
+                override val context = object : CoroutineContext by continuation.context {
+                    @Suppress("UNCHECKED_CAST")
+                    override fun <E : CoroutineContext.Element> get(key: CoroutineContext.Key<E>): E? =
+                        if (key == Job) watchedJob as E else continuation.context[key]
+                }
+            })
+        }
+        assertEquals(0, repository.registeredJobCount())
+    }
+
+    @Test
+    fun directRunnerRequiresBothStampFieldsToBeZero() = runTest {
+        val runner = DirectSessionOperationRunner
+        assertFailsWith<StaleSessionOperationException> {
+            runner.runForStamp(SessionOperationStamp(0L, 1L)) { error("Unexpected work") }
+        }
+        assertFailsWith<StaleSessionOperationException> {
+            runner.runForStamp(SessionOperationStamp(1L, 0L)) { error("Unexpected work") }
+        }
+        assertEquals("admitted", runner.runForStamp(SessionOperationStamp(0L, 0L)) { "admitted" })
     }
 
     @Test

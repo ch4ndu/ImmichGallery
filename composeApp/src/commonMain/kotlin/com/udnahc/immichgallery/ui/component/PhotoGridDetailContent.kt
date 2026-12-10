@@ -423,7 +423,7 @@ fun PhotoGridDetailActions(
     groupSize: GroupSize,
     viewConfig: ViewConfig,
     onGroupSizeSelected: (GroupSize) -> Unit,
-    onViewConfigChanged: (ViewConfig) -> Unit,
+    onViewConfigChanged: suspend (ViewConfig) -> Unit,
     onPrepareViewConfig: suspend (ViewConfig) -> Result<Unit> = { Result.success(Unit) }
 ) {
     GroupSizeDropdown(

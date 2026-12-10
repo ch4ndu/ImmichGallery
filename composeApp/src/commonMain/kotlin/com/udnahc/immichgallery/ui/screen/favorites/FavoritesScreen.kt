@@ -46,6 +46,7 @@ import com.udnahc.immichgallery.ui.component.PhotoOverlayHost
 import com.udnahc.immichgallery.ui.component.ScrollbarOverlay
 import com.udnahc.immichgallery.ui.component.StaticPhotoOverlay
 import com.udnahc.immichgallery.ui.component.StaticPhotoOverlaySourceIdentity
+import com.udnahc.immichgallery.ui.component.photoGridDisplayItemContentType
 import com.udnahc.immichgallery.ui.component.resolveStaticPhotoOverlayInitialIndex
 import com.udnahc.immichgallery.ui.model.asText
 import com.udnahc.immichgallery.ui.theme.Dimens
@@ -151,7 +152,7 @@ fun FavoritesScreen(
 
 @OptIn(ExperimentalSharedTransitionApi::class)
 @Composable
-private fun FavoritesContent(
+internal fun FavoritesContent(
     state: FavoritesState,
     listState: LazyListState,
     transitionAssetId: String?,
@@ -286,10 +287,11 @@ private fun FavoritesGrid(
         ?.let { page ->
             FavoritesAutoLoadKey(state.activeRequestGeneration, page)
         }
-    LaunchedEffect(shouldLoadMore, automaticLoadKey, state.isLoadingMore) {
+    val canAutoLoadMore = state.rows.isNotEmpty() && shouldLoadMore
+    LaunchedEffect(canAutoLoadMore, automaticLoadKey, state.isLoadingMore) {
         if (
             shouldAutomaticallyLoadFavoritesPage(
-                shouldLoadMore = shouldLoadMore,
+                shouldLoadMore = canAutoLoadMore,
                 isLoadingMore = state.isLoadingMore,
                 candidate = automaticLoadKey,
                 lastAttempt = lastAutomaticLoadKey
@@ -344,7 +346,7 @@ private fun FavoritesGrid(
                     items(
                         items = state.rows,
                         key = { it.gridKey },
-                        contentType = { "favorites_photo_row" }
+                        contentType = { photoGridDisplayItemContentType(it) }
                     ) { row ->
                         JustifiedPhotoRow(
                             row = row,

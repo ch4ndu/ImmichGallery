@@ -88,8 +88,10 @@ Cold sync is the only blocking Timeline sync path. It runs when there is no warm
    - set `_isBuilding = false`;
    - set `_buildError = NoConnectionToServer`;
    - do not mark cold sync complete.
-9. Clear metadata-reported removed-bucket Mosaic rows as soon as metadata has
-   committed, before the fallible asset phase. For changed bucket asset syncs,
+9. Removed-bucket Mosaic rows are already cleared atomically inside the
+   metadata `immediateTransaction` in `TimelineRepository.syncBuckets()` (all
+   four Timeline Mosaic artifact tables, chunked by `SQLITE_IN_QUERY_CHUNK_SIZE`)
+   before the fallible asset phase begins. For changed bucket asset syncs,
    `TimelineRepository` clears persistent Timeline Mosaic artifacts in the same
    transaction that writes the new asset refs only when the final ordered
    visible content changed, before returning the changed result.
@@ -155,9 +157,7 @@ For each bucket:
      when the final ordered visible content changed;
    - return `changed = orderedAssetsChanged(before, finalCandidates)`.
 
-Removed-bucket metadata writes use the same candidate-only pruning inside their
-transaction. Count-changed buckets retain their cached references and metadata
-until successful asset refresh; no global orphan sweep is performed.
+Removed-bucket metadata writes use the same candidate-only pruning and clear all four Timeline Mosaic artifact tables (chunked by `SQLITE_IN_QUERY_CHUNK_SIZE`) inside their `immediateTransaction` as the sole disk-cleanup owner. Count-changed buckets retain their cached references and metadata until successful asset refresh; no global orphan sweep is performed.
 
 After an admitted removal transaction commits, `TimelineRepository` retains its
 removed metadata in memory before releasing the session commit boundary. This
@@ -184,14 +184,14 @@ The returned `changed` value is a layout/content invalidation signal, not merely
 
 ## Warm Launch Sync
 
-Warm launch is cached-first and non-blocking. After the cached bucket metadata
+Warm launch is cached-first and non-blocking. Empty persisted skeleton reads before bucket observation sets `isSourceReady` remain pending (`Loading`) instead of failing prematurely. After the cached bucket metadata
 observation, `TimelineViewModel` loads persisted skeletons for both `MONTH` and
 `DAY` groupings (`getTimelineMosaicSkeletonUseCase`), repairs any missing
 expected positive-count cached/loaded buckets via
 `PrepareTimelineMosaicCacheAction` while keeping the skeleton gate closed, and
 hydrates in-memory skeletons, bucket geometry, and section geometry for both
 groupings under `timelineRuntimePublicationMutex` before marking the skeleton
-`Loaded` and opening `timelineGeometryReady` (if either `MONTH` or `DAY` remains
+`Loaded` and opening `timelineGeometryReady` (authoritative cold-empty libraries store empty dual-group identities only when `failedBucketIds.isEmpty()` and `buckets.isEmpty()`; if either `MONTH` or `DAY` remains
 incomplete after repair, the skeleton load is marked `Failed`, `timelineGeometryReady`
 stays `false`, the skeleton gate remains closed so estimated placeholders are
 never exposed, a retryable error is surfaced via `_buildError` when no prior
@@ -270,14 +270,15 @@ Manual refresh is the top-bar full Timeline refresh after warm cache exists. It 
 2. `_uiConfig.isSyncing` becomes true and sync banners are cleared.
 3. `beginManualRefresh()` sets `manualRefreshActive = true`, clears pending visible refresh queues, and waits for any active visible refresh job to finish.
 4. On Android, `TimelineManualSyncStarter` starts `SyncForegroundService` with the request. The service calls `startForeground(...)` immediately, then runs `TimelineManualSyncCoordinator` from a service-owned coroutine scope. On JVM/iOS, the ViewModel runs the coordinator directly.
-5. `TimelineManualSyncAction` refreshes bucket metadata, immediately clears
-   artifacts for metadata-reported removed buckets, refreshes every remaining
-   bucket asset with one retry for ordinary failures, preserves cached data on
-   failures, and runs sync-time Mosaic precompute only when Mosaic cache
-   results are enabled and a valid geometry request was supplied. Changed
-   bucket asset writes clear their persistent Timeline Mosaic artifacts inside
-   the repository transaction that writes the new refs only when final ordered
-   visible content changed.
+5. `TimelineManualSyncAction` refreshes bucket metadata (where
+   `TimelineRepository.syncBuckets()` atomically clears all four Timeline Mosaic
+   artifact tables for removed buckets inside its metadata `immediateTransaction`),
+   refreshes every remaining bucket asset with one retry for ordinary failures,
+   preserves cached data on failures, and runs sync-time Mosaic precompute only
+   when Mosaic cache results are enabled and a valid geometry request was
+   supplied. Changed bucket asset writes clear their persistent Timeline Mosaic
+   artifacts inside the repository transaction that writes the new refs only
+   when final ordered visible content changed.
 6. `TimelineViewModel` consumes the coordinator result, publishes removed/changed buckets, records successful buckets as server-refreshed, publishes Mosaic geometry summaries from precompute, sets success/failure banners, calls `endManualRefresh()`, and resumes visible refresh.
 7. Album/Person detail syncs may still run concurrently; the foreground notification stays active until every tracked foreground work operation finishes.
 
@@ -320,8 +321,9 @@ If `ViewConfig.cacheMosaicResults = false`, manual refresh does not clear Timeli
 
 Manual refresh loops through every current metadata bucket inside `TimelineManualSyncAction`:
 
-1. After the metadata transaction, clear every removed-bucket artifact before
-   starting asset requests.
+1. Removed-bucket Mosaic artifacts are already cleared atomically inside the
+   metadata `immediateTransaction` by `TimelineRepository.syncBuckets()` before
+   asset requests start.
 2. Call `SyncAllTimelineAssetsAction` for all current buckets. Each bucket that
    takes the write path may still write assets/refs for bookkeeping self-heal,
    but it clears persistent Timeline Mosaic artifacts in that same transaction

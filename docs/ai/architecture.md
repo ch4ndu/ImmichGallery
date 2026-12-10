@@ -21,8 +21,7 @@ For the shared photo/video viewer, information sheet, slideshow, and return tran
 - Ktor 3 HTTP client with per-platform engines: OkHttp, Darwin, and Java.
   The JVM Java engine explicitly uses HTTP/1.1 for compatibility with
   self-hosted HTTP servers that reject HTTP/2 upgrade requests.
-- Coil 3 authenticated image loading via an OkHttp fetcher on Android and
-  `KtorNetworkFetcherFactory` on iOS/JVM.
+- Coil 3 authenticated image loading via an OkHttp fetcher on Android (`coil-network-okhttp` in `androidMain`) and `KtorNetworkFetcherFactory` on iOS/JVM (`coil-network-ktor3` in `iosMain`/`jvmMain`), with `commonMain` depending only on `coil-network-core` so Android release packages never bundle an unused Ktor fetcher ServiceLoader target.
 - Koin and its singleton Coil controller are process-owned on every platform.
   Android starts them from `Application`; iOS and JVM start them before their
   Compose host. Recreated Compose roots therefore cannot open competing disk
@@ -228,7 +227,7 @@ origin ownership and session cancellation.
 
 ## Pagination And Scrollbar
 
-- Explore retains Search page tracking in `SearchState` and near-end detection from lazy layout state. Query/type edits invalidate active request generations and clear the executed result set; search, load-more, and row-projection results publish only when their query, type, and generation still match. Each generation/page pair is attempted automatically at most once, so a failed page remains explicitly retryable through the Load more button without entering an automatic retry loop. A server `nextPage` remains explicitly actionable even when API filtering yields zero supported assets.
+- Explore retains Search page tracking in `SearchState` and near-end detection from lazy layout state. Query/type edits invalidate active request generations and clear the executed result set; search, load-more, and row-projection results publish only when their query, type, and generation still match. Each generation/page pair is attempted automatically at most once (including automatic continuation across sparse pages when a server `nextPage` remains after API filtering yields zero supported assets), while a failed page remains explicitly retryable through the `Retry` action without entering an automatic retry loop.
 - Favorites resolves the authenticated owner when its root destination opens.
   One logical load may consume multiple partner-only or unsupported-only server
   pages. Success and typed failure both carry consumed pages; failure also

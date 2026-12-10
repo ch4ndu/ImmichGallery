@@ -161,32 +161,34 @@ internal fun TimelineDateNavigation(
     val headerOffset = with(LocalDensity.current) { Dimens.sectionHeaderHeight.roundToPx() }
     // First reveal the bucket and let the existing materialization/Mosaic queue
     // run. Keep the stable asset id until its actual row or band is published.
-    LaunchedEffect(target, state.displayIndex, state.buckets) {
-        val destination = target ?: return@LaunchedEffect
-        val bucketIndex = state.buckets.indexOfFirst { it.timeBucket == destination.timeBucket }
-        if (bucketIndex < 0) {
-            cancel()
-            return@LaunchedEffect
+    val destination = target
+    if (destination != null) {
+        LaunchedEffect(destination, state.displayIndex, state.buckets) {
+            val bucketIndex = state.buckets.indexOfFirst { it.timeBucket == destination.timeBucket }
+            if (bucketIndex < 0) {
+                cancel()
+                return@LaunchedEffect
+            }
+            val projection = state.displayIndex
+            val exactIndex = destination.assetId?.let(projection.assetDisplayIndexById::get)
+            if (exactIndex == null && positionedBucket == destination.timeBucket) return@LaunchedEffect
+            val displayIndex = exactIndex ?: projection.displayIndexesByBucket[bucketIndex]
+                ?.firstOrNull() ?: return@LaunchedEffect
+            val offset = if (exactIndex != null) -headerOffset else 0
+            if (exactIndex != null) {
+                scrollAnchorReconciler.requestAssetAnchor(
+                    projection, destination.assetId, bucketIndex, offset
+                )
+            } else {
+                scrollAnchorReconciler.requestBucketAnchor(
+                    projection, bucketIndex, projection.gridKeyByDisplayIndex.getOrNull(displayIndex), offset
+                )
+            }
+            listState.requestScrollToItem(displayIndex, offset)
+            positionedBucket = destination.timeBucket
+            onBucketTargeted(bucketIndex, TimelineBucketTargetReason.DateNavigation)
+            if (exactIndex != null || destination.assetId == null) clearRequest()
         }
-        val projection = state.displayIndex
-        val exactIndex = destination.assetId?.let(projection.assetDisplayIndexById::get)
-        if (exactIndex == null && positionedBucket == destination.timeBucket) return@LaunchedEffect
-        val displayIndex = exactIndex ?: projection.displayIndexesByBucket[bucketIndex]
-            ?.firstOrNull() ?: return@LaunchedEffect
-        val offset = if (exactIndex != null) -headerOffset else 0
-        if (exactIndex != null) {
-            scrollAnchorReconciler.requestAssetAnchor(
-                projection, destination.assetId, bucketIndex, offset
-            )
-        } else {
-            scrollAnchorReconciler.requestBucketAnchor(
-                projection, bucketIndex, projection.gridKeyByDisplayIndex.getOrNull(displayIndex), offset
-            )
-        }
-        listState.requestScrollToItem(displayIndex, offset)
-        positionedBucket = destination.timeBucket
-        onBucketTargeted(bucketIndex, TimelineBucketTargetReason.DateNavigation)
-        if (exactIndex != null || destination.assetId == null) clearRequest()
     }
     if (showPicker) {
         val today = remember { timelineToday() }

@@ -1,6 +1,8 @@
 package com.udnahc.immichgallery.data.repository
 
+import androidx.room.deferredTransaction
 import androidx.room.immediateTransaction
+import androidx.room.useReaderConnection
 import androidx.room.useWriterConnection
 import com.udnahc.immichgallery.data.local.AppDatabase
 import com.udnahc.immichgallery.data.local.dao.SQLITE_IN_QUERY_CHUNK_SIZE
@@ -83,14 +85,18 @@ class TimelineRepository(
 
     suspend fun getBucketSnapshot(timeBucket: String): TimelineBucketSnapshot {
         val base = baseUrl()
-        return withContext(Dispatchers.IO) {
-            val assets = assetDao.getTimelineAssets(timeBucket).map { it.toDomain(base) }
-            TimelineBucketSnapshot(
-                timeBucket = timeBucket,
-                assets = assets,
-                expectedCount = timelineDao.getBucketAssetCount(timeBucket)
-            )
+        val (assets, expectedCount) = withContext(Dispatchers.IO) {
+            database.useReaderConnection { reader ->
+                reader.deferredTransaction {
+                    assetDao.getTimelineAssets(timeBucket) to timelineDao.getBucketAssetCount(timeBucket)
+                }
+            }
         }
+        return TimelineBucketSnapshot(
+            timeBucket = timeBucket,
+            assets = assets.map { it.toDomain(base) },
+            expectedCount = expectedCount
+        )
     }
 
     suspend fun hasCachedBuckets(): Boolean =
@@ -160,6 +166,8 @@ class TimelineRepository(
                                     timelineDao.deleteBucketSnapshot(timeBucket)
                                     assetDao.pruneRemovedAssetCandidates(removedAssetIds)
                                 }
+                                changes.removedBucketIds.chunked(SQLITE_IN_QUERY_CHUNK_SIZE)
+                                    .forEach { clearTimelineMosaicArtifactsForBuckets(it) }
                                 timelineDao.replaceBuckets(entities)
                             }
                             syncMetadataDao.upsert(
@@ -243,7 +251,7 @@ class TimelineRepository(
                             assetDao.pruneRemovedAssetCandidates(removedAssetCandidates)
                             assetDao.refreshTimelineBucketSnapshots(listOf(timeBucket))
                             if (changed) {
-                                clearTimelineMosaicArtifactsForBucket(timeBucket)
+                                clearTimelineMosaicArtifactsForBuckets(listOf(timeBucket))
                             }
                             changed to removedAssets
                         } ?: return@useWriterConnection false
@@ -348,8 +356,7 @@ class TimelineRepository(
         }
     }
 
-    private suspend fun clearTimelineMosaicArtifactsForBucket(timeBucket: String) {
-        val bucketIds = listOf(timeBucket)
+    private suspend fun clearTimelineMosaicArtifactsForBuckets(bucketIds: List<String>) {
         timelineDao.clearMosaicAssignmentsForBuckets(bucketIds)
         timelineDao.clearMosaicGeometryForBuckets(bucketIds)
         timelineDao.clearMosaicDisplayCacheForBuckets(bucketIds)

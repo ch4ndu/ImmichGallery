@@ -60,7 +60,7 @@ class MainScreenViewModelTest {
                         clearCount++
                         clearGate.await()
                     },
-                    clearConfiguration = {}
+                    clearConfiguration = { {} }
                 )
             )
             viewModel.logout()
@@ -91,7 +91,7 @@ class MainScreenViewModelTest {
                     mutate = { block -> block() },
                     rotateImageCache = { block -> block() },
                     clearServerState = { error("clear failed") },
-                    clearConfiguration = {}
+                    clearConfiguration = { {} }
                 )
             )
             viewModel.logout()
@@ -111,7 +111,7 @@ class MainScreenViewModelTest {
                 mutate = { block -> block() },
                 rotateImageCache = { block -> block() },
                 clearServerState = { if (++clearCount == 1) error("clear failed") },
-                clearConfiguration = {}
+                clearConfiguration = { {} }
             )
         )
 

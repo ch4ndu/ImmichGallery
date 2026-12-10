@@ -8,6 +8,7 @@ import com.udnahc.immichgallery.domain.model.GroupSize
 import com.udnahc.immichgallery.domain.model.HeaderItem
 import com.udnahc.immichgallery.domain.model.MosaicAssignmentCheckpoint
 import com.udnahc.immichgallery.domain.model.MosaicBandItem
+import com.udnahc.immichgallery.domain.model.MosaicBandKind
 import com.udnahc.immichgallery.domain.model.MosaicSectionGeometryRange
 import com.udnahc.immichgallery.domain.model.PhotoGridDisplayItem
 import com.udnahc.immichgallery.domain.model.PlaceholderItem
@@ -38,7 +39,7 @@ internal fun List<PhotoGridDisplayItem>.isFinalMosaicGroupDisplay(): Boolean =
                 photoItems.isNotEmpty() &&
                         photoItems.none { it is PlaceholderItem } &&
                         photoItems.all { item ->
-                            item is MosaicBandItem ||
+                            (item is MosaicBandItem && item.kind == MosaicBandKind.REAL) ||
                                     (item is RowItem && item.kind == RowItemKind.MOSAIC_FALLBACK)
                         }
             }
@@ -173,7 +174,7 @@ internal data class DetailAssetFingerprint(
 internal fun PhotoGridDetailLayoutSnapshot.displayCacheKey(assetRevision: Int): DetailDisplayCacheKey =
     DetailDisplayCacheKey(
         availableWidth = availableWidth,
-        targetRowHeight = targetRowHeight,
+        targetRowHeight = if (viewConfig.mosaicEnabled) 0f else targetRowHeight,
         maxRowHeight = rowHeightBounds.max,
         groupSize = groupSize,
         viewConfig = viewConfig.normalized,

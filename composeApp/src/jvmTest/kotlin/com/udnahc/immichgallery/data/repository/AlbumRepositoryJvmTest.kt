@@ -1187,7 +1187,7 @@ class AlbumRepositoryJvmTest {
         val client = HttpClientFactory.create(engine)
         val service = ImmichApiService(client, config)
         val session = SessionStateRepository()
-        val editsEnricher = AssetEditsEnricher(service, database.assetDao(), session)
+        val editsEnricher = AssetEditsEnricher(service)
         val repository = AlbumRepository(
             database = database,
             apiService = service,

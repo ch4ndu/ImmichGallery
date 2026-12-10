@@ -4,11 +4,15 @@ import androidx.compose.animation.ExperimentalSharedTransitionApi
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
@@ -35,8 +39,10 @@ import androidx.navigation.NavHostController
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
+import com.udnahc.immichgallery.LocalAppActive
 import com.udnahc.immichgallery.domain.model.*
 import com.udnahc.immichgallery.ui.component.MosaicViewConfigIconMenu
+import com.udnahc.immichgallery.ui.component.PhotoOverlayHost
 import com.udnahc.immichgallery.ui.model.SearchUiMessage
 import com.udnahc.immichgallery.ui.navigation.AlbumsRoute
 import com.udnahc.immichgallery.ui.navigation.TabShellCallbacks
@@ -158,6 +164,115 @@ class SearchRedesignUiTest {
         compose.onNodeWithText("Sam").performClick()
         compose.onNodeWithText("Cancel").performClick()
         compose.runOnIdle { assertEquals(1, submitted.size) }
+    }
+
+    @Test fun nonEmptyResultsWaitForPackedRowsBeforeAutomaticallyLoadingMore() {
+        val criteria = SearchCriteria(query = "mountains")
+        val assets = listOf(Asset("mountains", AssetType.IMAGE, "mountains.jpg", "", "", ""))
+        var state by mutableStateOf(SearchState(
+            query = "mountains",
+            hasSearched = true,
+            results = assets,
+            submittedSession = SearchSession(criteria, SearchEndpoint.SMART, 1, nextPage = 2)
+        ))
+        val rows = packIntoRows(assets, availableWidth = 320f, targetRowHeight = 120f, spacing = GRID_SPACING_DP)
+        val listState = LazyListState()
+        val requested = mutableListOf<Int?>()
+        compose.setContent {
+            CompositionLocalProvider(LocalAppActive provides false) {
+                MaterialTheme {
+                    Box(Modifier.size(360.dp, 640.dp)) {
+                        SearchContent(
+                            state = state,
+                            listState = listState,
+                            onQueryChange = {},
+                            onTextModeChange = {},
+                            onSearch = {},
+                            onPhotoClick = {},
+                            onSetAvailableWidth = {},
+                            onLoadMore = { requested.add(state.nextPage) }
+                        )
+                    }
+                }
+            }
+        }
+
+        compose.runOnIdle {
+            assertEquals(1, listState.layoutInfo.totalItemsCount)
+            assertEquals(emptyList(), requested)
+            state = state.copy(rows = rows)
+        }
+        compose.runOnIdle {
+            assertEquals(rows.size + 1, listState.layoutInfo.totalItemsCount)
+            assertEquals(listOf<Int?>(2), requested)
+            state = state.copy(isLoadingMore = true)
+        }
+        compose.runOnIdle { state = state.copy(isLoadingMore = false) }
+        compose.runOnIdle { assertEquals(listOf<Int?>(2), requested) }
+    }
+
+    @Test fun openingResultAfterLoadMoreFailureDoesNotAutoRetryUntilRetryClick() {
+        val criteria = SearchCriteria(query = "mountains")
+        val asset = Asset("mountains", AssetType.IMAGE, "mountains.jpg", "", "", "")
+        val results = listOf(asset)
+        var state by mutableStateOf(SearchState(
+            query = "mountains",
+            hasSearched = true,
+            serverCapabilities = capabilities,
+            results = results,
+            rows = packIntoRows(results, availableWidth = 320f, targetRowHeight = 120f, spacing = GRID_SPACING_DP),
+            submittedSession = SearchSession(criteria, SearchEndpoint.SMART, 1, nextPage = 2)
+        ))
+        val listState = LazyListState()
+        val requested = mutableListOf<Int?>()
+        lateinit var openPhoto: (String) -> Unit
+        compose.setContent {
+            CompositionLocalProvider(LocalAppActive provides false) {
+                MaterialTheme {
+                    Box(Modifier.size(360.dp, 640.dp)) {
+                        PhotoOverlayHost(
+                            resolveInitialIndex = { id -> results.indexOfFirst { it.id == id }.takeIf { it >= 0 } },
+                            content = { showOverlay, transitionAssetId, hiddenAssetId, onPhotoClick ->
+                                SideEffect { openPhoto = onPhotoClick }
+                                SearchContent(
+                                    state = state,
+                                    showOverlay = showOverlay,
+                                    transitionAssetId = transitionAssetId,
+                                    hiddenAssetId = hiddenAssetId,
+                                    onQueryChange = {},
+                                    onTextModeChange = {},
+                                    onSearch = {},
+                                    onPhotoClick = onPhotoClick,
+                                    onSetAvailableWidth = {},
+                                    onLoadMore = {
+                                        requested.add(state.nextPage)
+                                        state = state.copy(loadMoreError = SearchUiMessage.SearchFailed)
+                                    },
+                                    listState = listState,
+                                    sharedTransitionScope = this
+                                )
+                            },
+                            overlay = { _, dismiss, _, _, _ ->
+                                Button(onClick = { dismiss(asset.id) }) { Text("Close photo") }
+                            }
+                        )
+                    }
+                }
+            }
+        }
+
+        compose.onNodeWithText("Retry").assertIsDisplayed()
+        compose.runOnIdle {
+            assertEquals(listOf<Int?>(2), requested)
+            openPhoto(asset.id)
+        }
+        compose.onNodeWithText("Close photo").assertIsDisplayed().performClick()
+        compose.onNodeWithText("Close photo").assertDoesNotExist()
+        compose.onNodeWithText("Retry").assertIsDisplayed()
+        compose.runOnIdle { assertEquals(listOf<Int?>(2), requested) }
+
+        compose.onNodeWithText("Retry").performClick()
+        compose.runOnIdle { assertEquals(listOf<Int?>(2, 2), requested) }
     }
 
     @Test fun sparsePagesAdvanceAutomaticallyAndFailureNeedsRetry() {

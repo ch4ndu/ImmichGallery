@@ -110,8 +110,12 @@ structure; it must not wait for every bucket's server refresh.
    `MONTH` and `DAY`, then every bucket renders headers plus one placeholder
    per final band with the band's own key and height, so replacement does not
    move the list. Prepared skeletons for both `MONTH` and `DAY` are retained in
-   memory by `TimelineSkeletonIdentity` and restored under `timelineRuntimePublicationMutex`
+   memory by `TimelineSkeletonIdentity` (bounded to the active `MONTH`/`DAY`
+   pair plus the most recent alternate prepared pair) and restored under `timelineRuntimePublicationMutex`
    when switching `MONTH` ↔ `DAY` or applying a prepared `ViewConfig`.
+   Empty persisted reads before bucket observation marks `isSourceReady` remain
+   pending (`Loading`), and an authoritative successful empty library stores
+   empty dual-group identities to open readiness.
    `timelineGeometryReady` opens only when dual-group skeleton coverage is
    complete; if load/repair fails, the skeleton status is marked `Failed` and
    the gate stays closed so estimated placeholders are not exposed.

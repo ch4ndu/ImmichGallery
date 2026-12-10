@@ -15,8 +15,6 @@ import com.udnahc.immichgallery.domain.model.DetailMosaicSectionGeometryEntry
 import com.udnahc.immichgallery.domain.model.GRID_SPACING_DP
 import com.udnahc.immichgallery.domain.model.GroupSize
 import com.udnahc.immichgallery.domain.model.HeaderItem
-import com.udnahc.immichgallery.domain.model.MOSAIC_FALLBACK_MIN_COMPLETE_ROW_PHOTOS
-import com.udnahc.immichgallery.domain.model.MOSAIC_FALLBACK_PROMOTE_WIDE_IMAGES
 import com.udnahc.immichgallery.domain.model.MosaicAssignmentCheckpoint
 import com.udnahc.immichgallery.domain.model.MosaicDisplayBandRecord
 import com.udnahc.immichgallery.domain.model.MosaicKeyScope
@@ -260,14 +258,15 @@ class PhotoGridDetailLayoutCoordinator<S>(
             if (clamped == snapshot.targetRowHeight) {
                 false
             } else {
-                clearLayoutCachesLocked()
+                val rebuildLayout = !snapshot.viewConfig.mosaicEnabled
+                if (rebuildLayout) clearLayoutCachesLocked()
                 hasSavedTargetRowHeight = true
                 savedTargetRowHeight = clamped
                 rowHeightPersistenceRunner.launch(debounce = true) {
                     persistTargetRowHeight(targetRowHeightScope, clamped)
                 }
                 updateState { state -> withTargetRowHeight(state, clamped) }
-                true
+                rebuildLayout
             }
         }
     }
@@ -514,21 +513,25 @@ class PhotoGridDetailLayoutCoordinator<S>(
             if (!isCurrent) return@layout
             sessionOperationRunner.runForOwner(ownerSessionEpoch) layoutOperation@{
                 val snapshot = snapshotOf(getState())
+                val layoutSpec = if (snapshot.viewConfig.mosaicEnabled) {
+                    mosaicLayoutSpecForSnapshot(snapshot)
+                } else {
+                    null
+                }
                 val cacheKey = snapshot.displayCacheKey(revision)
                 mosaicRuntimeStateMutex.withLock {
                     if (!isCurrentMosaicRun(generation, mosaicGeneration, revision)) return@layoutOperation
+                    if (snapshot.viewConfig.mosaicEnabled && (layoutSpec == null || snapshot.assets.isEmpty())) {
+                        updateState { state -> withDisplayItems(state, emptyList()) }
+                        return@layoutOperation
+                    }
                     displayCache?.takeIf { it.key == cacheKey }?.let { cached ->
                         updateState { state -> withDisplayItems(state, cached.items) }
                         return@layoutOperation
                     }
                 }
-                val layoutSpec = mosaicLayoutSpecForSnapshot(snapshot)
-                if (snapshot.viewConfig.mosaicEnabled &&
-                    layoutSpec != null &&
-                    snapshot.assets.isNotEmpty() &&
-                    snapshot.availableWidth > 0f
-                ) {
-                    buildMosaicDisplayItems(snapshot, generation, mosaicGeneration, revision, cacheKey)
+                if (layoutSpec != null) {
+                    buildMosaicDisplayItems(snapshot, layoutSpec, generation, mosaicGeneration, revision, cacheKey)
                 } else {
                     val items = buildDisplayItems(snapshot)
                     mosaicRuntimeStateMutex.withLock {
@@ -543,12 +546,12 @@ class PhotoGridDetailLayoutCoordinator<S>(
 
     private suspend fun buildMosaicDisplayItems(
         snapshot: PhotoGridDetailLayoutSnapshot,
+        layoutSpec: com.udnahc.immichgallery.domain.model.MosaicLayoutSpec,
         runnerGeneration: Long,
         mosaicGeneration: Long,
         revision: Int,
         cacheKey: DetailDisplayCacheKey
     ) {
-        val layoutSpec = mosaicLayoutSpecForSnapshot(snapshot) ?: return
         val persistentCacheLookup = persistentCacheLookup(snapshot, layoutSpec.cellHeight)
         val ownerFingerprint = snapshot.assets.detailPersistentFingerprint()
         val persistentArtifacts = if (persistentCacheLookup != null) {
@@ -1452,9 +1455,7 @@ class PhotoGridDetailLayoutCoordinator<S>(
                 availableWidth = snapshot.availableWidth,
                 targetRowHeight = snapshot.targetRowHeight,
                 spacing = GRID_SPACING_DP,
-                maxRowHeight = snapshot.rowHeightBounds.max,
-                promoteWideImages = !snapshot.viewConfig.mosaicEnabled || MOSAIC_FALLBACK_PROMOTE_WIDE_IMAGES,
-                minCompleteRowPhotos = if (snapshot.viewConfig.mosaicEnabled) MOSAIC_FALLBACK_MIN_COMPLETE_ROW_PHOTOS else 1
+                maxRowHeight = snapshot.rowHeightBounds.max
             )
         }
         return items

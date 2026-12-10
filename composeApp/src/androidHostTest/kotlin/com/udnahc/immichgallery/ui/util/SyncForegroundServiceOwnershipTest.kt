@@ -116,6 +116,47 @@ class SyncForegroundServiceOwnershipTest {
         }
     }
 
+    @Test
+    fun activeUpdateWithStableCountPromotesOnlyOnce() {
+        assertForegroundUpdate(countAfterPromotion = 1, expectedRefreshes = emptyList(), expectedStops = 0)
+    }
+
+    @Test
+    fun activeUpdateWithChangedPositiveCountPromotesOnceAndRefreshesNotification() {
+        assertForegroundUpdate(countAfterPromotion = 2, expectedRefreshes = listOf(2), expectedStops = 0)
+    }
+
+    @Test
+    fun activeUpdateWithCountDroppingToZeroPromotesOnceAndStops() {
+        assertForegroundUpdate(countAfterPromotion = 0, expectedRefreshes = emptyList(), expectedStops = 1)
+    }
+
+    private fun assertForegroundUpdate(
+        countAfterPromotion: Int,
+        expectedRefreshes: List<Int>,
+        expectedStops: Int
+    ) {
+        var trackedCount = 1
+        val promotedCounts = mutableListOf<Int>()
+        val refreshedCounts = mutableListOf<Int>()
+        var stops = 0
+
+        SyncForegroundService.handleForegroundUpdate(
+            promoteForeground = { count, onPromoted ->
+                promotedCounts += count
+                trackedCount = countAfterPromotion
+                onPromoted()
+            },
+            refreshNotification = { refreshedCounts += it },
+            stopService = { stops++ },
+            currentTrackedCount = { trackedCount }
+        )
+
+        assertEquals(listOf(1), promotedCounts)
+        assertEquals(expectedRefreshes, refreshedCounts)
+        assertEquals(expectedStops, stops)
+    }
+
     @OptIn(ExperimentalCoroutinesApi::class)
     @Test
     fun cancellationBeforeDispatchedBodyRunsRetainsExactlyOneFailureForALateCollector() = runTest {
@@ -152,7 +193,6 @@ class SyncForegroundServiceOwnershipTest {
                 Result.success(TimelineBucketSyncResult(emptyList()))
             },
             syncAssets = { Result.success(TimelineAssetSyncResult(emptySet(), emptySet())) },
-            clearMosaicBuckets = {},
             prepareMosaic = { _, _, _, _, _, _ -> error("Unexpected sync") }
         ),
         SyncActivityTracker(object : PlatformSyncActivityNotifier {

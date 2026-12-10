@@ -33,15 +33,17 @@ internal const val EDITS_RESOLUTION_VERSION_SCOPE = "edits_resolution_version"
 internal const val CURRENT_EDITS_RESOLUTION_VERSION = 2L
 
 internal suspend fun AppDatabase.ensureEditsResolutionVersion() {
-    useWriterConnection { writer ->
-        writer.immediateTransaction {
-            val metadata = syncMetadataDao()
-            if (metadata.getLastSyncedAt(EDITS_RESOLUTION_VERSION_SCOPE) == CURRENT_EDITS_RESOLUTION_VERSION) {
-                return@immediateTransaction
+    withContext(Dispatchers.IO) {
+        useWriterConnection { writer ->
+            writer.immediateTransaction {
+                val metadata = syncMetadataDao()
+                if (metadata.getLastSyncedAt(EDITS_RESOLUTION_VERSION_SCOPE) == CURRENT_EDITS_RESOLUTION_VERSION) {
+                    return@immediateTransaction
+                }
+                // Older resolved rows may have applied rotation to already-edited dimensions.
+                assetDao().clearLegacyEditsResolved()
+                metadata.upsert(SyncMetadataEntity(EDITS_RESOLUTION_VERSION_SCOPE, CURRENT_EDITS_RESOLUTION_VERSION))
             }
-            // Older resolved rows may have applied rotation to already-edited dimensions.
-            assetDao().clearLegacyEditsResolved()
-            metadata.upsert(SyncMetadataEntity(EDITS_RESOLUTION_VERSION_SCOPE, CURRENT_EDITS_RESOLUTION_VERSION))
         }
     }
 }
