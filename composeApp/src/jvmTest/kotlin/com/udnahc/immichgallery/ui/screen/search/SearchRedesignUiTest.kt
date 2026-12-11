@@ -386,7 +386,6 @@ class SearchRedesignUiTest {
                                     events += "Timeline disposed"
                                     callbacks.refresh = null
                                     callbacks.syncing = false
-                                    callbacks.coldSyncBlocking = false
                                     callbacks.prepareMosaic = null
                                 }
                             }

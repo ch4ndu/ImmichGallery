@@ -1,5 +1,6 @@
 package com.udnahc.immichgallery.data.repository
 
+import androidx.lifecycle.viewModelScope
 import androidx.room.Room
 import androidx.sqlite.driver.bundled.BundledSQLiteDriver
 import com.udnahc.immichgallery.data.local.AppDatabase
@@ -7,9 +8,14 @@ import com.udnahc.immichgallery.data.local.MIGRATION_1_2
 import com.udnahc.immichgallery.data.local.entity.AssetEntity
 import com.udnahc.immichgallery.data.local.entity.PersonAssetCrossRef
 import com.udnahc.immichgallery.data.local.entity.PersonEntity
+import com.udnahc.immichgallery.data.local.entity.SyncMetadataEntity
 import com.udnahc.immichgallery.data.remote.HttpClientFactory
 import com.udnahc.immichgallery.data.remote.ImmichApiService
+import com.udnahc.immichgallery.domain.usecase.people.GetPeopleUseCase
 import com.udnahc.immichgallery.test.TestSettings
+import com.udnahc.immichgallery.ui.screen.people.PeopleViewModel
+import com.udnahc.immichgallery.ui.util.PlatformSyncActivityNotifier
+import com.udnahc.immichgallery.ui.util.SyncActivityTracker
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.mock.MockEngine
 import io.ktor.client.engine.mock.respond
@@ -18,15 +24,21 @@ import io.ktor.http.HttpHeaders
 import io.ktor.http.headersOf
 import java.io.File
 import java.nio.file.Files
-import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.async
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.IO
-import kotlinx.coroutines.test.runTest
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertIs
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.IO
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.test.runTest
 
 class PeopleRepositoryJvmTest {
     @Test
@@ -102,32 +114,28 @@ class PeopleRepositoryJvmTest {
     }
 
     @Test
-    fun peopleSyncFalseBelowTotalPreservesCachedPeopleAndRefs() = runTest {
-        val engine = MockEngine {
-            respond(
-                peoplePage(
-                    ids = listOf("new-person"),
-                    total = 2,
-                    hidden = 0,
-                    hasNextPage = false
-                ),
-                headers = jsonHeaders
+    fun peopleSyncAcceptsFilteredTerminalPageBelowTotalIncludingEmpty() = runTest {
+        val bodies = ArrayDeque(
+            listOf(
+                peoplePage(ids = listOf("new-person"), total = 2, hidden = 0, hasNextPage = false),
+                peoplePage(ids = emptyList(), total = 2, hidden = 0, hasNextPage = false)
             )
+        )
+        val engine = MockEngine { request ->
+            assertEquals("1", request.url.parameters["page"])
+            respond(bodies.removeFirst(), headers = jsonHeaders)
         }
 
         withRepository(engine) {
             seedPeople("old-person")
             seedPersonRefs("old-person", listOf("old-asset" to 0))
 
-            val result = repository.syncPeople()
+            repository.syncPeople().getOrThrow()
+            assertEquals(listOf("new-person"), repository.observePeople().first().map { it.id })
+            assertTrue(database.personDao().getPersonAssetRefOrders("old-person").isEmpty())
 
-            assertTrue(result.isFailure)
-            assertIs<PeoplePaginationCompatibilityException>(result.exceptionOrNull())
-            assertEquals(listOf("old-person"), database.personDao().getPersonIds())
-            assertEquals(
-                listOf("old-asset" to 0),
-                database.personDao().getPersonAssetRefOrders("old-person").map { it.assetId to it.sortOrder }
-            )
+            repository.syncPeople().getOrThrow()
+            assertTrue(repository.observePeople().first().isEmpty())
         }
     }
 
@@ -160,11 +168,12 @@ class PeopleRepositoryJvmTest {
     }
 
     @Test
-    fun peopleSyncEmptyContinuationPreservesCachedPeopleAndRefs() = runTest {
+    fun incompleteOrOverCountPeoplePagesPreserveCachedPeopleAndRefs() = runTest {
         val bodies = ArrayDeque(
             listOf(
-                peoplePage(ids = listOf("new-person"), total = 2, hidden = 0, hasNextPage = true),
-                peoplePage(ids = emptyList(), total = 2, hidden = 0, hasNextPage = false)
+                peoplePage(ids = listOf("new-person"), total = 2, hidden = 0),
+                peoplePage(ids = emptyList(), total = 2, hidden = 0),
+                peoplePage(ids = listOf("new-person"), total = 0, hidden = 0, hasNextPage = false)
             )
         )
         val engine = MockEngine {
@@ -175,15 +184,16 @@ class PeopleRepositoryJvmTest {
             seedPeople("old-person")
             seedPersonRefs("old-person", listOf("old-asset" to 0))
 
-            val result = repository.syncPeople()
+            repeat(2) {
+                val result = repository.syncPeople()
 
-            assertTrue(result.isFailure)
-            assertIs<PeoplePaginationCompatibilityException>(result.exceptionOrNull())
-            assertEquals(listOf("old-person"), database.personDao().getPersonIds())
-            assertEquals(
-                listOf("old-asset" to 0),
-                database.personDao().getPersonAssetRefOrders("old-person").map { it.assetId to it.sortOrder }
-            )
+                assertIs<PeoplePaginationCompatibilityException>(result.exceptionOrNull())
+                assertEquals(listOf("old-person"), database.personDao().getPersonIds())
+                assertEquals(
+                    listOf("old-asset"),
+                    repository.getPersonAssets("old-person").map { it.id }
+                )
+            }
         }
     }
 
@@ -465,6 +475,78 @@ class PeopleRepositoryJvmTest {
         }
     }
 
+    @Test
+    fun malformedPersonPagesKeepCachedMembershipButExplicitEmptyClearsIt() = runTest {
+        val engine = personAssetEngine(
+            """{"assets":{}}""",
+            searchPage(listOf("partial" to "IMAGE"), nextPage = "2"),
+            """{"assets":{"items":null}}""",
+            searchPage(emptyList())
+        )
+        withRepository(engine) {
+            seedPeople("person-1")
+            seedPersonRefs("person-1", listOf("cached" to 0))
+            val before = repository.getPersonAssets("person-1")
+            val freshness = PeopleRepository.SYNC_SCOPE_PERSON_PREFIX + "person-1"
+            database.syncMetadataDao().upsert(SyncMetadataEntity(freshness, 123))
+
+            assertTrue(repository.syncPersonAssetsPage("person-1", page = 1).isFailure)
+            assertEquals(before, repository.getPersonAssets("person-1"))
+            assertTrue(repository.syncAllPersonAssets("person-1").isFailure)
+            assertEquals(before, repository.getPersonAssets("person-1"))
+            assertEquals(123L, repository.getPersonDetailLastSyncedAt("person-1"))
+            assertTrue(database.assetDao().getAssetsByIds(listOf("partial")).isEmpty())
+
+            assertTrue(repository.syncAllPersonAssets("person-1").getOrThrow().changed)
+            assertTrue(repository.getPersonAssets("person-1").isEmpty())
+        }
+    }
+
+    @Test
+    fun failedLogoutClearsPeopleBuildStateAndShellRefreshRetries() = runTest {
+        val fetching = CompletableDeferred<Unit>()
+        val releaseHeldResponse = CompletableDeferred<Unit>()
+        val requests = AtomicInteger()
+        val engine = MockEngine { request ->
+            assertEquals("/api/people", request.url.encodedPath)
+            if (requests.incrementAndGet() == 1) {
+                fetching.complete(Unit)
+                releaseHeldResponse.await()
+            }
+            respond(peoplePage(ids = listOf("retried"), total = 1, hidden = 0), headers = jsonHeaders)
+        }
+        withRepository(engine) {
+            val tracker = SyncActivityTracker(object : PlatformSyncActivityNotifier {
+                override fun onActiveSyncCountChanged(activeCount: Int) = Unit
+            })
+            val viewModel = PeopleViewModel(GetPeopleUseCase(repository), tracker)
+            try {
+                fetching.await()
+                assertTrue(viewModel.state.value.isBuilding)
+                val ownerEpoch = session.ownerEpochSnapshot()
+                val logout = collectionLogout(session, config) { error("Cache clear failed") }
+                assertTrue(logout().isFailure)
+
+                val cancelled = viewModel.state.value
+                assertFalse(cancelled.isBuilding)
+                assertFalse(cancelled.isSyncing)
+                assertNull(cancelled.error)
+                assertNull(cancelled.bannerError)
+                assertEquals(0, tracker.activeCount.value)
+                assertEquals(0, session.registeredJobCount())
+                assertEquals(ownerEpoch, session.ownerEpochSnapshot())
+
+                viewModel.refreshAll()
+                viewModel.state.first { it.people.map { person -> person.id } == listOf("retried") && !it.isBuilding }
+                tracker.activeCount.first { it == 0 }
+                assertEquals(2, requests.get())
+            } finally {
+                releaseHeldResponse.complete(Unit)
+                viewModel.viewModelScope.coroutineContext[Job]?.cancelAndJoin()
+            }
+        }
+    }
+
     private suspend fun withRepository(
         engine: MockEngine,
         ownerClearBatches: MutableList<List<String>>? = null,
@@ -496,7 +578,7 @@ class PeopleRepositoryJvmTest {
             sessionStateRepository = session
         )
         try {
-            RepositoryHarness(database, repository, client, tempDir).block()
+            RepositoryHarness(database, repository, client, tempDir, session, config).block()
         } finally {
             client.close()
             database.close()
@@ -508,7 +590,9 @@ class PeopleRepositoryJvmTest {
         val database: AppDatabase,
         val repository: PeopleRepository,
         val client: HttpClient,
-        val tempDir: File
+        val tempDir: File,
+        val session: SessionStateRepository,
+        val config: ServerConfigRepository
     )
 
     private suspend fun RepositoryHarness.seedPeople(vararg ids: String) {

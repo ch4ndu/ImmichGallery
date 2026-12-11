@@ -190,7 +190,8 @@ repopulating cache.
 
 If any cache clear fails, the action does not clear the active configuration.
 Main stays visible and shows a retryable logout message, preventing cached data
-from being exposed under a different server identity.
+from being exposed under a different server identity. Albums and People release
+their refresh indicators during cancellation, so a readmitted session can refresh again.
 
 Application logging is disabled on Android, iOS, and JVM for every build. HTTP
 logging is also disabled, and retained log call sites use stable operation
@@ -199,8 +200,10 @@ messages.
 
 ## Developer Login Defaults
 
-`composeApp/build.gradle.kts` generates `LocalLoginDefaults` with blank
-fallbacks. Local development can populate them with the gitignored
+`composeApp/build.gradle.kts` generates `LocalLoginDefaults` even when the
+checkout has no `local.properties`. When enabled, file values take precedence
+over Gradle properties and environment variables. Disabling defaults generates
+blank values. Local development can supply them with the gitignored
 `local.properties` keys:
 
 ```properties

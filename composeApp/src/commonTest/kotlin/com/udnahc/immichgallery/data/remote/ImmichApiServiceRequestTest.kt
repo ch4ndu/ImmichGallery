@@ -1,16 +1,24 @@
 package com.udnahc.immichgallery.data.remote
 
 import com.udnahc.immichgallery.data.repository.ServerConfigRepository
+import com.udnahc.immichgallery.domain.model.toDetail
 import com.udnahc.immichgallery.test.TestSettings
 import io.ktor.client.engine.mock.MockEngine
 import io.ktor.client.engine.mock.respond
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.headersOf
+import io.ktor.serialization.JsonConvertException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -19,18 +27,22 @@ import kotlin.test.assertNull
 
 class ImmichApiServiceRequestTest {
     @Test
-    fun timelineRequestsUseStackedQueryParameters() = runTest {
+    fun timelineRequestsUseTimelineVisibilityAndStacksWithSessionAuth() = runTest {
         val requests = mutableListOf<RequestSnapshot>()
+        val catalogKey = "2026-01-01T00:00:00.000+05:30"
+        val bucket = "$catalogKey/reserved value"
         val engine = MockEngine { request ->
             requests += RequestSnapshot(
                 path = request.url.encodedPath,
                 timeBucket = request.url.parameters["timeBucket"],
-                withStacked = request.url.parameters["withStacked"]
+                withStacked = request.url.parameters["withStacked"],
+                visibility = request.url.parameters["visibility"],
+                apiKey = request.headers["x-api-key"]
             )
             respond(
                 content = when (request.url.encodedPath) {
                     "/api/server/version" -> """{"major":1,"minor":142,"patch":0}"""
-                    "/api/timeline/buckets" -> """[{"timeBucket":"2026-01","count":1}]"""
+                    "/api/timeline/buckets" -> """[{"timeBucket":"$catalogKey","count":1}]"""
                     "/api/timeline/bucket" -> timelineBucketResponse
                     else -> error("Unexpected request ${request.url.encodedPath}")
                 },
@@ -40,8 +52,8 @@ class ImmichApiServiceRequestTest {
         val client = HttpClientFactory.create(engine)
         val service = ImmichApiService(client, configuration())
         try {
-            service.getTimelineBuckets()
-            service.getTimelineBucket("2026-01-01T00:00:00.000+05:30/reserved value")
+            assertEquals(catalogKey, service.getTimelineBuckets().single().timeBucket)
+            assertEquals(2, service.getTimelineBucket(bucket).single().stack?.assetCount)
         } finally {
             client.close()
         }
@@ -51,10 +63,126 @@ class ImmichApiServiceRequestTest {
             listOf("/api/timeline/buckets", "/api/timeline/bucket"),
             timelineRequests.map { it.path }
         )
-        assertEquals("true", timelineRequests[0].withStacked)
+        timelineRequests.forEach {
+            assertEquals("true", it.withStacked)
+            assertEquals("timeline", it.visibility)
+            assertEquals("api-key", it.apiKey)
+        }
         assertNull(timelineRequests[0].timeBucket)
-        assertEquals("true", timelineRequests[1].withStacked)
-        assertEquals("2026-01-01T00:00:00.000+05:30/reserved value", timelineRequests[1].timeBucket)
+        assertEquals(bucket, timelineRequests[1].timeBucket)
+    }
+
+    @Test
+    fun timelineBucketNormalizesCaptureTimesAndRejectsMalformedNonemptyDates() = runTest {
+        val utc = "2026-01-01T00:30:00.123456Z"
+        val localExifTime = "2025-12-31T18:30:00.123456"
+        var timestamp = utc
+        val engine = MockEngine { request ->
+            val body = when (request.url.encodedPath) {
+                "/api/server/version" -> """{"major":3,"minor":4,"patch":0}"""
+                "/api/timeline/bucket" -> timelineBucketResponse.replace(
+                    """"fileCreatedAt":["2026-01-01T00:00:00Z"]""",
+                    """"fileCreatedAt":["$timestamp"]"""
+                )
+                "/api/assets/asset-1" -> """{
+                    "id":"asset-1",
+                    "fileCreatedAt":"$utc",
+                    "exifInfo":{"dateTimeOriginal":"$localExifTime"}
+                }"""
+                else -> error("Unexpected request ${request.url.encodedPath}")
+            }
+            respond(body, headers = jsonHeaders)
+        }
+        val client = HttpClientFactory.create(engine)
+        val service = ImmichApiService(client, configuration())
+        try {
+            for (spelling in listOf(
+                utc,
+                "2026-01-01T00:30:00.123456",
+                "2026-01-01 00:30:00.123456",
+                "2026-01-01T06:00:00.123456+05:30",
+                "${localExifTime}-06:00"
+            )) {
+                timestamp = spelling
+                assertEquals(utc, service.getTimelineBucket("2026-01").single().fileCreatedAt, spelling)
+            }
+
+            timestamp = ""
+            assertEquals("", service.getTimelineBucket("2026-01").single().fileCreatedAt)
+            for (malformed in listOf("2026-01-01", "2026-13-01T00:30:00")) {
+                timestamp = malformed
+                val failure = assertFailsWith<TimelineApiCompatibilityException> {
+                    service.getTimelineBucket("2026-01")
+                }
+                assertEquals("/api/timeline/bucket", failure.endpoint)
+                assertEquals("3.4.0", failure.serverVersion)
+                assertEquals(TimelineCompatibilityCategory.SHAPE, failure.category)
+            }
+
+            val detail = service.getAssetInfo("asset-1").toDetail("https://immich.example")
+            assertEquals(localExifTime, detail.dateTime)
+        } finally {
+            client.close()
+        }
+    }
+
+    @Test
+    fun timelineBucketRejectsDuplicateOrBlankSelectedIds() = runTest {
+        val row = Json.parseToJsonElement(timelineBucketResponse).jsonObject
+        val duplicateRows = row.mapValues { (_, column) -> JsonArray(column.jsonArray + column.jsonArray) }
+        var responseBody = JsonObject(duplicateRows)
+        val engine = MockEngine { request ->
+            val body = when (request.url.encodedPath) {
+                "/api/server/version" -> """{"major":3,"minor":4,"patch":0}"""
+                "/api/timeline/bucket" -> responseBody.toString()
+                else -> error("Unexpected request ${request.url.encodedPath}")
+            }
+            respond(body, headers = jsonHeaders)
+        }
+        val client = HttpClientFactory.create(engine)
+        val service = ImmichApiService(client, configuration())
+        try {
+            val duplicate = assertFailsWith<TimelineApiCompatibilityException> { service.getTimelineBucket("2026-01") }
+            assertEquals(TimelineCompatibilityCategory.SHAPE, duplicate.category)
+
+            responseBody = JsonObject(row + ("id" to JsonArray(listOf(JsonPrimitive(" ")))))
+            val blank = assertFailsWith<TimelineApiCompatibilityException> { service.getTimelineBucket("2026-01") }
+            assertEquals(TimelineCompatibilityCategory.SHAPE, blank.category)
+
+            responseBody = JsonObject(
+                duplicateRows + ("visibility" to JsonArray(listOf(JsonPrimitive("timeline"), JsonPrimitive("archive"))))
+            )
+            assertEquals("asset-1", service.getTimelineBucket("2026-01").single().id)
+        } finally {
+            client.close()
+        }
+    }
+
+    @Test
+    fun detailAssetSearchRequiresItemsAndAcceptsAnExplicitEmptyPage() = runTest {
+        var responseBody = """{"assets":{"items":[]}}"""
+        val engine = MockEngine { request ->
+            assertEquals("/api/search/metadata", request.url.encodedPath)
+            respond(responseBody, headers = jsonHeaders)
+        }
+        val client = HttpClientFactory.create(engine)
+        val service = ImmichApiService(client, configuration())
+        try {
+            assertEquals(emptyList(), service.getAlbumAssets("album-1").assets.items)
+            assertEquals(emptyList(), service.getPersonAssets("person-1").assets.items)
+
+            for (malformed in listOf(
+                """{"assets":{}}""",
+                """{"assets":{"items":null}}""",
+                """{"assets":{"items":{}}}"""
+            )) {
+                responseBody = malformed
+                assertFailsWith<JsonConvertException>(malformed) { service.getAlbumAssets("album-1") }
+                assertFailsWith<JsonConvertException>(malformed) { service.getPersonAssets("person-1") }
+            }
+        } finally {
+            client.close()
+        }
     }
 
     @Test
@@ -169,6 +297,8 @@ class ImmichApiServiceRequestTest {
         val size: String? = null,
         val timeBucket: String? = null,
         val withStacked: String? = null,
+        val visibility: String? = null,
+        val apiKey: String? = null,
         val withHidden: String? = null
     )
 

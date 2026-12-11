@@ -1,7 +1,9 @@
 package com.udnahc.immichgallery.data.model
 
 import androidx.compose.runtime.Immutable
+import kotlinx.datetime.parseOrNull
 import kotlinx.serialization.Serializable
+import kotlin.time.Instant
 
 @Immutable
 @Serializable
@@ -105,7 +107,7 @@ data class TimelineBucketColumnarResponse(
                 ownerId = ownerId[i],
                 type = if (isImg) "IMAGE" else "VIDEO",
                 originalFileName = "",
-                fileCreatedAt = fileCreatedAt[i],
+                fileCreatedAt = normalizeFileCreatedAt(fileCreatedAt[i]),
                 isFavorite = isFavorite[i],
                 isArchived = false,
                 thumbhash = thumbhash[i],
@@ -114,6 +116,13 @@ data class TimelineBucketColumnarResponse(
                 visibility = visibility[i]
             )
         }
+    }
+
+    private fun normalizeFileCreatedAt(value: String): String {
+        // The Timeline column is UTC when it omits an offset, including SQL-style timestamps.
+        val iso = value.replace(' ', 'T')
+        val instant = Instant.parseOrNull(iso) ?: Instant.parseOrNull("${iso}Z")
+        return instant?.toString() ?: value
     }
 
     private fun validateColumnLengths() {

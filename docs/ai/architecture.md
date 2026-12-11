@@ -173,7 +173,7 @@ Platform directories are `androidMain/`, `iosMain/`, and `jvmMain/`. Use `expect
   spacing geometry keys, and display version. This table is separate from the
   Timeline Mosaic tables because Timeline cache is sync-bucket oriented.
 - `SyncMetadataEntity` tracks cache freshness scopes such as timeline buckets.
-- Platform database builders use `BundledSQLiteDriver`, `setQueryCoroutineContext(Dispatchers.IO)`, and `fallbackToDestructiveMigration(true)` because the database is a re-fetchable cache.
+- Platform database builders use `BundledSQLiteDriver`, `setQueryCoroutineContext(Dispatchers.IO)`, and the shared Room migration chain documented in [Data and cache rules](data-cache-time.md#room-cache).
 
 ## Photo Grid And Overlay
 

@@ -1,5 +1,6 @@
 package com.udnahc.immichgallery.data.repository
 
+import com.udnahc.immichgallery.data.model.AssetEditActionItem
 import com.udnahc.immichgallery.data.model.AssetResponse
 import com.udnahc.immichgallery.data.model.orientedDimensions
 import com.udnahc.immichgallery.data.remote.ImmichApiService
@@ -51,18 +52,42 @@ class AssetEditsEnricher(
 
     private suspend fun resolveAspect(assetId: String, width: Int, height: Int): ResolvedEditAspect? {
         try {
-            val editsResp = apiService.getAssetEdits(assetId)
-            val finalDims = simulateEditDimensions(
-                width, height, editsResp.edits
-            ) ?: return null
-            val aspect = finalDims[0].toFloat() / finalDims[1].toFloat()
-            return ResolvedEditAspect(assetId, aspect)
+            val edits = apiService.getAssetEdits(assetId).edits
+            return ResolvedEditAspect(assetId, calculateAspect(width, height, edits))
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             log.w { "Failed to resolve edits for <redacted>" }
             return null
         }
+    }
+
+    internal suspend fun resolveTimelineAspect(asset: AssetResponse): Float {
+        val (width, height) = checkNotNull(asset.exifInfo?.orientedDimensions())
+        val response = apiService.getAssetEdits(asset.id)
+        check(response.assetId.isEmpty() || response.assetId == asset.id) { "Asset edits identity mismatch" }
+        val edits = response.edits
+        // The shared simulator tolerates unsupported actions for detail grids. Timeline
+        // cannot mark geometry exact if the simulator would skip a geometry action.
+        check(edits.all { edit ->
+            val parameters = edit.parameters
+            when (edit.action.uppercase()) {
+                "CROP" -> (parameters.width ?: 0) > 0 && (parameters.height ?: 0) > 0
+                "ROTATE" -> parameters.angle?.rem(90) == 0
+                "MIRROR" -> true
+                else -> false
+            }
+        }) { "Unsupported Timeline edit geometry" }
+        return calculateAspect(width, height, edits)
+    }
+
+    private fun calculateAspect(width: Int, height: Int, edits: List<AssetEditActionItem>): Float {
+        val finalDims = checkNotNull(simulateEditDimensions(width, height, edits)) {
+            "Asset edit dimensions could not be calculated"
+        }
+        val aspect = finalDims[0].toFloat() / finalDims[1].toFloat()
+        check(aspect.isFinite() && aspect > 0f) { "Invalid edited asset aspect" }
+        return aspect
     }
 
     private data class ResolvedEditAspect(

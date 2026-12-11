@@ -1,6 +1,7 @@
 package com.udnahc.immichgallery.data.model
 
 import androidx.compose.runtime.Immutable
+import kotlinx.serialization.Required
 import kotlinx.serialization.Serializable
 
 /**
@@ -17,7 +18,7 @@ import kotlinx.serialization.Serializable
 @Serializable
 data class AssetEditsResponse(
     val assetId: String = "",
-    val edits: List<AssetEditActionItem> = emptyList()
+    @Required val edits: List<AssetEditActionItem> = emptyList()
 )
 
 @Immutable

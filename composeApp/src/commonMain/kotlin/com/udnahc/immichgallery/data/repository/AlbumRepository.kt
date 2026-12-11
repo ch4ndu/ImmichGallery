@@ -23,12 +23,16 @@ import com.udnahc.immichgallery.domain.model.toAlbumEntity
 import com.udnahc.immichgallery.domain.model.toDomain
 import com.udnahc.immichgallery.domain.model.toDomainOrNull
 import com.udnahc.immichgallery.runSuspendCatching
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withContext
 
 class AlbumRepository(
@@ -42,6 +46,8 @@ class AlbumRepository(
     private val detailMosaicCacheDao: DetailMosaicCacheDao,
     private val sessionStateRepository: SessionStateRepository
 ) {
+    private val activeDetails = MutableStateFlow(emptySet<DetailRequest>())
+
     private fun baseUrl(): String = serverConfigRepository.getServerUrl().trimEnd('/')
 
     // --- Reactive Room reads ---
@@ -107,30 +113,35 @@ class AlbumRepository(
         return sessionStateRepository.withOperation { token -> runSuspendCatching {
             val responses = apiService.getAlbums()
             val entities = responses.map { it.toAlbumEntity() }
+            val listedIds = entities.map { it.id }.toSet()
             sessionStateRepository.withCommit(token) {
-                withContext(Dispatchers.IO) {
+                // Publish the listing and its invalidations together, even if the caller is cancelled.
+                withContext(Dispatchers.IO + NonCancellable) {
                     database.useWriterConnection { transactor ->
                         transactor.immediateTransaction {
-                        val removedAlbumIds = albumDao.getAlbumIds().toSet() - entities.map { it.id }.toSet()
-                        removedAlbumIds.chunked(SQLITE_IN_QUERY_CHUNK_SIZE).forEach { removedIds ->
-                            val removedAssetIds = removedIds.flatMap { id ->
-                                albumDao.getAlbumAssetRefOrders(id).map { it.assetId }
+                            val removedAlbumIds = albumDao.getAlbumIds().toSet() - listedIds
+                            removedAlbumIds.chunked(SQLITE_IN_QUERY_CHUNK_SIZE).forEach { removedIds ->
+                                val removedAssetIds = removedIds.flatMap { id ->
+                                    albumDao.getAlbumAssetRefOrders(id).map { it.assetId }
+                                }
+                                albumDao.clearAlbumRefsForAlbums(removedIds)
+                                assetDao.pruneRemovedAssetCandidates(removedAssetIds)
+                                detailMosaicCacheDao.clearOwnerCaches(
+                                    DetailMosaicCacheOwnerType.ALBUM.name,
+                                    removedIds
+                                )
+                                syncMetadataDao.clearScopes(
+                                    removedIds.map { "$SYNC_SCOPE_ALBUM_PREFIX$it" }
+                                )
                             }
-                            albumDao.clearAlbumRefsForAlbums(removedIds)
-                            assetDao.pruneRemovedAssetCandidates(removedAssetIds)
-                            detailMosaicCacheDao.clearOwnerCaches(
-                                DetailMosaicCacheOwnerType.ALBUM.name,
-                                removedIds
-                            )
-                            syncMetadataDao.clearScopes(
-                                removedIds.map { "$SYNC_SCOPE_ALBUM_PREFIX$it" }
+                            albumDao.replaceAlbums(entities)
+                            syncMetadataDao.upsert(
+                                SyncMetadataEntity(SYNC_SCOPE_ALBUMS, currentEpochMillis())
                             )
                         }
-                        albumDao.replaceAlbums(entities)
-                        syncMetadataDao.upsert(
-                            SyncMetadataEntity(SYNC_SCOPE_ALBUMS, currentEpochMillis())
-                        )
-                        }
+                    }
+                    activeDetails.update { requests ->
+                        requests.filterTo(mutableSetOf()) { it.albumId in listedIds }
                     }
                 }
             }
@@ -143,7 +154,7 @@ class AlbumRepository(
         order: String? = null,
         size: Int = ALBUM_PAGE_SIZE
     ): Result<AlbumDetailSyncResult> {
-        return sessionStateRepository.withOperation { token -> runSuspendCatching {
+        return withDetailRequest(albumId) { token, request -> runSuspendCatching {
             val pageWindow = detailRawPageWindow(page, size)
             val baseRawOffset = pageWindow.startSortOrder
             val detail = if (page == 1) apiService.getAlbumDetail(albumId) else null
@@ -160,7 +171,10 @@ class AlbumRepository(
             }
             val skippedRawRange = detailSkippedForwardRawRange(page, nextPage, size)
             val supportedAssets = supportedDetailRawAssetResponses(rawItems, baseRawOffset)
-            sessionStateRepository.withCommit(token) { database.ensureEditsResolutionVersion() }
+            sessionStateRepository.withCommit(token) {
+                ensureDetailIsCurrent(request)
+                database.ensureEditsResolutionVersion()
+            }
             val assetEntities = prepareDetailAssetEntities(
                 supportedAssets.map { it.response },
                 assetDao,
@@ -171,6 +185,7 @@ class AlbumRepository(
             var albumName = ""
             var changed = false
             sessionStateRepository.withCommit(token) {
+                ensureDetailIsCurrent(request)
                 withContext(Dispatchers.IO) {
                     database.useWriterConnection { transactor ->
                         transactor.immediateTransaction {
@@ -268,6 +283,7 @@ class AlbumRepository(
                     }
                 }
             }
+            ensureDetailIsCurrent(request)
             AlbumDetailSyncResult(
                 albumName = albumName,
                 changed = changed,
@@ -278,7 +294,7 @@ class AlbumRepository(
     }
 
     suspend fun syncAllAlbumAssets(albumId: String): Result<AlbumDetailSyncResult> {
-        return sessionStateRepository.withOperation { token -> runSuspendCatching {
+        return withDetailRequest(albumId) { token, request -> runSuspendCatching {
             val detail = apiService.getAlbumDetail(albumId)
             val order = normalizeAlbumOrder(detail.order)
             val allItems = mutableListOf<DetailRawAssetResponse>()
@@ -299,7 +315,10 @@ class AlbumRepository(
                 nextPage?.let { detailRawPageWindow(it, ALBUM_PAGE_SIZE) }
                 page = nextPage ?: break
             }
-            sessionStateRepository.withCommit(token) { database.ensureEditsResolutionVersion() }
+            sessionStateRepository.withCommit(token) {
+                ensureDetailIsCurrent(request)
+                database.ensureEditsResolutionVersion()
+            }
             val assetEntities = prepareDetailAssetEntities(
                 allItems.map { it.response },
                 assetDao,
@@ -310,6 +329,7 @@ class AlbumRepository(
             var changed = false
             var completeAssets: List<Asset> = emptyList()
             sessionStateRepository.withCommit(token) {
+                ensureDetailIsCurrent(request)
                 withContext(Dispatchers.IO) {
                     database.useWriterConnection { transactor ->
                         transactor.immediateTransaction {
@@ -351,6 +371,7 @@ class AlbumRepository(
                     }
                 }
             }
+            ensureDetailIsCurrent(request)
             AlbumDetailSyncResult(
                 albumName = detail.albumName,
                 changed = changed,
@@ -360,6 +381,28 @@ class AlbumRepository(
             )
         } }
     }
+
+    private suspend fun <T> withDetailRequest(
+        albumId: String,
+        block: suspend (SessionOperationToken, DetailRequest) -> T
+    ): T = sessionStateRepository.withOperation { token ->
+        // Identity belongs to this operation, including across removal and re-add of the same ID.
+        val request = DetailRequest(albumId)
+        try {
+            sessionStateRepository.withCommit(token) { activeDetails.update { it + request } }
+            block(token, request)
+        } finally {
+            activeDetails.update { it - request }
+        }
+    }
+
+    private fun ensureDetailIsCurrent(request: DetailRequest) {
+        if (request !in activeDetails.value) {
+            throw CancellationException("Album detail was superseded by the album list")
+        }
+    }
+
+    private class DetailRequest(val albumId: String)
 
     internal suspend fun clearCacheForSessionMutation() {
         withContext(Dispatchers.IO) {

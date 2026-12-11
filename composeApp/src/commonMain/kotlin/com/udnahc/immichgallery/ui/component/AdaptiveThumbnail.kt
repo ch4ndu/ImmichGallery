@@ -36,6 +36,7 @@ import coil3.size.Precision
 import coil3.size.Scale
 import coil3.size.Size
 import com.udnahc.immichgallery.LocalAppActive
+import com.udnahc.immichgallery.canDrawGalleryImages
 import com.udnahc.immichgallery.domain.model.Asset
 import com.udnahc.immichgallery.domain.model.ThumbnailSizes
 import com.udnahc.immichgallery.runSuspendCatching
@@ -366,8 +367,10 @@ internal class AdaptiveThumbnailState(initial: DisplayedThumbnail?) {
 internal fun rememberGridThumbnail(source: ThumbnailSource): AdaptiveThumbnailState {
     val environment = thumbnailEnvironment()
     val presentation = LocalThumbnailPresentation.current
+    val canLoad = LocalAppActive.current && environment.loader != null
     return remember(source, environment.ownerEpoch, environment.loader, presentation) {
-        AdaptiveThumbnailState(presentation?.remount(source, environment.sizes))
+        // An unfocused remount starts empty. Only a still-mounted cell keeps its accepted image.
+        AdaptiveThumbnailState(if (canLoad) presentation?.remount(source, environment.sizes) else null)
     }
 }
 
@@ -385,20 +388,20 @@ internal fun AdaptiveThumbnail(
     val loader = environment.loader
     val presentation = LocalThumbnailPresentation.current
     val context = LocalPlatformContext.current
-    val appActive = LocalAppActive.current
-    val state = gridState ?: remember(source, environment.ownerEpoch, loader, appActive) {
+    val canDraw = canDrawGalleryImages
+    val state = gridState ?: remember(source, environment.ownerEpoch, loader, canDraw) {
         AdaptiveThumbnailState(null)
     }
     var measured by remember { mutableStateOf(IntSize.Zero) }
     val target = if (viewerFallback) ViewerThumbnailFallbackSize else measured
     val crop = contentScale == ContentScale.Crop
     val sizes = environment.sizes
-    val active = appActive && loader != null && source.url.isNotBlank()
-    val request = if (active) {
+    val hasSource = loader != null && source.url.isNotBlank()
+    val request = if (canDraw && LocalAppActive.current && hasSource) {
         if (viewerFallback) source.viewerFallback(sizes) else source.select(target, crop, sizes)
     } else null
     val displayed = state.displayed
-    LaunchedEffect(loader, source, request, environment.ownerEpoch) {
+    LaunchedEffect(loader, source, request, state) {
         if (loader == null || request == null) return@LaunchedEffect
         if (displayed?.variant?.covers(request, source, sizes) == true) return@LaunchedEffect
         if (displayed != null) snapshotFlow { measured }.debounce(UPGRADE_SETTLE_MS).first()
@@ -418,7 +421,7 @@ internal fun AdaptiveThumbnail(
 
     val measure = if (viewerFallback) Modifier else Modifier.onSizeChanged { measured = it }
     Box(modifier.then(measure)) {
-        if (active && displayed != null) {
+        if (canDraw && hasSource && displayed != null) {
             ThumbnailBitmap(displayed.image, contentDescription, contentScale, Modifier.matchParentSize())
         }
     }

@@ -22,6 +22,12 @@ import org.koin.compose.koinInject
 
 val LocalAppActive = compositionLocalOf { true }
 
+// Only the JVM library supplies a window visibility independent of focus.
+internal val LocalLibraryWindowVisible = compositionLocalOf<Boolean?> { null }
+
+internal val canDrawGalleryImages: Boolean
+    @Composable get() = LocalLibraryWindowVisible.current ?: LocalAppActive.current
+
 @Composable
 fun App() {
     AppKoin {

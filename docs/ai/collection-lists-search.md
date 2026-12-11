@@ -12,13 +12,13 @@ Album/Person detail is documented separately in
 - With no cached albums, the screen shows the blocking preparation/error path.
   With cached albums, it keeps the grid visible while syncing and shows a
   dismissible banner on failure.
-- The main top-bar refresh callback runs the same sync path.
+- The top-bar refresh uses the same sync path. Albums and People clear their busy flags before releasing the gate on cancellation, so a retained screen can refresh again after a failed logout.
 - Startup and refresh use one screen-local sync gate; duplicate refresh/startup
   requests while a list sync is active are ignored until the active sync
   releases the gate.
 - `AlbumRepository.syncAlbums()` replaces the Album list transactionally. It
   also clears relations, Detail Mosaic artifacts, and detail sync metadata for
-  owners removed by the server.
+  owners removed by the server. A committed list that excludes an album cancels earlier detail writes for that ID, even after a later re-add.
 - `AlbumListScreen` is a fixed three-column collection grid. Cards show the
   authenticated cover thumbnail, name, and server asset count; selecting a card
   navigates to `AlbumDetailRoute`.
@@ -34,13 +34,11 @@ Album/Person detail is documented separately in
   releases the gate.
 - `PeopleRepository.syncPeople()` requests `withHidden=true` and follows every
   `/api/people` page in memory, then replaces the list only after the complete
-  fetch succeeds. Hidden rows remain in Room so the raw accumulated count
-  matches `total`; the DAO keeps them out of the visible list. Explicit
-  `hasNextPage=true` continues, explicit `false` is terminal only when the raw
-  count equals `total`, and an omitted flag continues while the count is below
-  `total`. Empty/duplicate/no-new-ID progress, over-count, or early terminal
-  responses are compatibility failures that preserve the current list and
-  relationships. Removed owners clear their detail refs, Detail Mosaic
+  fetch succeeds. The DAO hides hidden rows. Explicit `hasNextPage=false` ends a filtered
+  result, including an empty list, even when `total` is larger. An omitted flag
+  uses the raw count and total to determine continuation. Duplicate IDs, invalid
+  counts and a continuation that makes no progress preserve the current list
+  and relationships. Removed owners clear their detail refs, Detail Mosaic
   artifacts, and detail sync metadata in the same successful transaction.
 - Empty-cache and cached-refresh error behavior matches Albums.
 - Name filtering is local, case-insensitive, and derived from the Room-emitted

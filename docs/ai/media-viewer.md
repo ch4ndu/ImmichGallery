@@ -126,6 +126,8 @@ video playback, or desktop viewer shortcuts.
 ## Still Images
 
 - The grid captures the displayed image when tapped. The host retains that image for the transition and resolves the returning grid image after paging or resize. The filmstrip uses adaptive requests independently. A missing return bitmap falls back to a bounded thumbnail and does not delay dismissal.
+- A visible desktop library keeps the accepted original and its zoom position
+  across focus changes. Opening or retrying an image still requires focus.
 - Still pages request the edited original URL and use the matching thumbnail as
   the transition/loading source.
 - Still-image load state is scoped to the original URL and retained by the
@@ -361,9 +363,10 @@ video playback, or desktop viewer shortcuts.
   can delay playback, and never preloads all media. Failures expose Retry/Close;
   missing opening identity never falls back to page zero. Selected Memory and Stack
   lists are already complete. Static membership remains fixed after preparation.
-- Timeline captures full cached bucket membership and independently materializes
-  needed buckets through cache-only reads. Missing/partial expected rows expose
-  manual-refresh guidance; no detached action triggers server Timeline sync.
+- A detached Timeline window reconciles captured counts with the active
+  session’s verified Room membership before opening the requested asset ID.
+  It reads subsequent months from the same verified cache. A missing opening
+  ID or an incomplete month exposes manual-refresh guidance.
 - Detached eligibility is visible, not minimized, and not terminal. Focus loss
   or another foreground application does not pause it. This explicit binding
   policy also controls its normal-video eligibility; other viewers and server

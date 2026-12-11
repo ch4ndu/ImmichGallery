@@ -44,7 +44,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
-import com.udnahc.immichgallery.LocalAppActive
+import com.udnahc.immichgallery.canDrawGalleryImages
 import com.udnahc.immichgallery.domain.model.DEFAULT_GRID_COLUMN_COUNT
 import com.udnahc.immichgallery.domain.model.Person
 import com.udnahc.immichgallery.ui.component.AdaptiveThumbnail
@@ -218,7 +218,7 @@ private fun PersonItem(
         horizontalAlignment = Alignment.CenterHorizontally,
         modifier = Modifier.clickable(onClick = onClick)
     ) {
-        if (LocalAppActive.current) {
+        if (canDrawGalleryImages) {
             AdaptiveThumbnail(
                 source = ThumbnailSource(person.thumbnailUrl),
                 contentDescription = null,

@@ -8,4 +8,8 @@ class GetBucketAssetsUseCase(
 ) {
     suspend operator fun invoke(timeBucket: String): List<Asset> =
         repository.getAssetsForBucket(timeBucket)
+
+    internal suspend fun verifiedSnapshot(timeBucket: String) = repository.getVerifiedBucketSnapshot(timeBucket)
+
+    internal suspend fun verifiedBuckets() = repository.getVerifiedBuckets()
 }

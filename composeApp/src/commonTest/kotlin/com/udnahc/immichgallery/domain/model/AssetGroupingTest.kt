@@ -48,6 +48,23 @@ class AssetGroupingTest {
     }
 
     @Test
+    fun albumGroupingKeepsSourceDirectionAndTiesWithUnknownDatesLast() {
+        val early = asset("early", "2026-05-10")
+        val tie = asset("tie", early.createdAt)
+        val late = asset("late", "2026-06-10")
+        val unknown = asset("unknown", "bad-date")
+
+        for (size in listOf(GroupSize.DAY, GroupSize.MONTH)) {
+            val ascending = groupAssets(listOf(tie, unknown, early, late), size, preserveSourceOrder = true)
+            val descending = groupAssets(listOf(late, unknown, tie, early), size, preserveSourceOrder = true)
+
+            assertEquals(listOf(listOf(tie, early), listOf(late), listOf(unknown)), ascending.map { it.assets })
+            assertEquals(listOf(listOf(late), listOf(tie, early), listOf(unknown)), descending.map { it.assets })
+            assertIs<AssetGroupDisplayLabel.UnknownDate>(ascending.last().displayLabel)
+        }
+    }
+
+    @Test
     fun noGroupingPreservesOriginalOrderWithoutHeader() {
         val assets = listOf(asset("first", ""), asset("second", "2026-05-10"))
 

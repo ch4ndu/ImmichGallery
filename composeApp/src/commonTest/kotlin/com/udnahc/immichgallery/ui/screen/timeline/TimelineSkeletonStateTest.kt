@@ -11,6 +11,7 @@ import com.udnahc.immichgallery.data.local.AppDatabaseConstructor
 import com.udnahc.immichgallery.data.local.dao.AssetDao
 import com.udnahc.immichgallery.data.local.dao.SyncMetadataDao
 import com.udnahc.immichgallery.data.local.dao.TimelineDao
+import com.udnahc.immichgallery.data.local.dao.TimelineBucketVerificationRow
 import com.udnahc.immichgallery.data.local.entity.SyncMetadataEntity
 import com.udnahc.immichgallery.data.local.entity.TimelineBucketEntity
 import com.udnahc.immichgallery.data.remote.TimelineApiCompatibilityException
@@ -40,6 +41,7 @@ import com.udnahc.immichgallery.domain.model.RowItem
 import com.udnahc.immichgallery.domain.model.RowItemKind
 import com.udnahc.immichgallery.domain.model.TimelineBucketGeometrySummary
 import com.udnahc.immichgallery.domain.model.TimelineBucketSyncResult
+import com.udnahc.immichgallery.domain.model.TimelineCacheException
 import com.udnahc.immichgallery.domain.model.TimelineGroupSize
 import com.udnahc.immichgallery.domain.model.TimelineMosaicBucketSkeleton
 import com.udnahc.immichgallery.domain.model.TimelineMosaicGeometryRequest
@@ -49,6 +51,7 @@ import com.udnahc.immichgallery.domain.model.ViewConfig
 import com.udnahc.immichgallery.domain.model.buildMosaicAssignments
 import com.udnahc.immichgallery.test.TestSettings
 import com.udnahc.immichgallery.ui.model.ConnectionUiMessage
+import com.udnahc.immichgallery.ui.model.TimelineUiMessage
 import com.udnahc.immichgallery.ui.util.MosaicConfigPreparationCoordinator
 import com.udnahc.immichgallery.ui.util.PlatformSyncActivityNotifier
 import com.udnahc.immichgallery.ui.util.TimelineManualSyncStarter
@@ -65,12 +68,14 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -134,7 +139,7 @@ class TimelineSkeletonStateTest {
             cold.begin(token)
             assertFalse(cold.complete(token, publish = { error("failed to publish initial cache") }, afterMarker = {}))
         }
-        assertEquals(ConnectionUiMessage.NoConnectionToServer, cold.failure.value)
+        assertEquals(TimelineUiMessage.CacheLoadFailed, cold.failure.value)
         assertFalse(cold.isBuilding.value)
         assertEquals(0, markerWrites)
 
@@ -175,6 +180,26 @@ class TimelineSkeletonStateTest {
         assertEquals(TimelineSkeletonLoadStatus.Loading, harness.skeletonState.value.status)
         assertFalse(cold.isBuilding.value)
         assertEquals(1, markerWrites)
+    }
+
+    @Test
+    fun failedColdMarkerWriteIsLocalAndDismissalKeepsColdRetry() = runTest {
+        val cold = TimelineColdSyncRecovery { error("test marker write failure") }
+        cold.runAttempt { token ->
+            cold.begin(token)
+            assertFalse(cold.complete(token, publish = {}, afterMarker = { error("marker did not commit") }))
+        }
+        assertEquals(TimelineUiMessage.CacheLoadFailed, cold.failure.value)
+        assertTrue(cold.dismissFailure(TimelineUiMessage.CacheLoadFailed))
+        assertNull(cold.failure.value)
+
+        var retried = false
+        cold.retry(
+            syncJobActive = false,
+            startColdSync = { retried = true },
+            startManualSync = { error("An incomplete cache needs a cold retry") }
+        )
+        assertTrue(retried)
     }
 
     @Test
@@ -321,6 +346,31 @@ class TimelineSkeletonStateTest {
     }
 
     @Test
+    fun startupMarkerReadFailureShowsLocalErrorBeforeRequestAndRetriesOnTheSameOwner() = runTest {
+        val allowMarkerRead = CompletableDeferred<Unit>()
+        withColdSyncViewModel(beforeColdMarkerRead = {
+            if (!allowMarkerRead.isCompleted) {
+                throw TimelineCacheException(IllegalStateException("test cold marker read failure"))
+            }
+        }) { viewModel, metadataResults, marker, manualStart, _ ->
+            assertEquals(TimelineUiMessage.CacheLoadFailed, viewModel.buildError.first { it != null })
+            assertFalse(viewModel.isBuilding.value)
+            assertNull(marker.value)
+            val catalog = Result.success(TimelineBucketSyncResult(emptyList()))
+            assertTrue(metadataResults.trySend(catalog).isFailure)
+
+            allowMarkerRead.complete(Unit)
+            viewModel.refreshAll()
+            viewModel.isBuilding.first { it }
+            metadataResults.send(catalog)
+            viewModel.isBuilding.first { !it }
+            assertEquals(TimelineRepository.SYNC_SCOPE_TIMELINE_COLD_COMPLETE, marker.value?.scope)
+            assertNull(viewModel.buildError.first { it == null })
+            assertFalse(manualStart.isCompleted)
+        }
+    }
+
+    @Test
     fun successfulColdEmptyBuildOpensBothSkeletonGroups() = runTest {
         withColdSyncViewModel(viewConfig = ViewConfig()) { viewModel, metadataResults, marker, _, _ ->
             viewModel.requestPersistedBucketGeometryForCachedBuckets().join()
@@ -347,6 +397,8 @@ class TimelineSkeletonStateTest {
         val holdReloads = MutableStateFlow(false)
         withColdSyncViewModel(
             viewConfig = ViewConfig(mosaicFamilies = families),
+            bucketObservations = flowOf(emptyList()),
+            catalogVerification = flowOf(true),
             wrapSessionRunner = { runner ->
                 object : SessionOperationRunner by runner {
                     override suspend fun <T> runForStamp(stamp: SessionOperationStamp, block: suspend () -> T): T {
@@ -356,9 +408,13 @@ class TimelineSkeletonStateTest {
                 }
             }
         ) { viewModel, _, _, _, _ ->
-            viewModel.requestPersistedBucketGeometryForCachedBuckets().join()
+            viewModel.state.first { it.isSourceReady && it.hasVerifiedCatalog }
+            val active = assertNotNull(viewModel.timelineSkeleton.first {
+                it.identity?.groupSize == TimelineGroupSize.MONTH
+            }.identity)
             holdReloads.value = true
-            val active = assertNotNull(viewModel.timelineSkeleton.value.identity)
+            // Supersede any startup read that entered before the reload hold.
+            viewModel.requestPersistedBucketGeometryForCachedBuckets().cancelAndJoin()
             val bucket = "2026-01"
             val month = skeleton(bucket, 120f)
             val day = daySkeleton(bucket, 120f, 120f)
@@ -387,6 +443,11 @@ class TimelineSkeletonStateTest {
             )
             assertEquals(TimelineSkeletonLoadStatus.Loaded, viewModel.timelineSkeleton.value.status)
             assertEquals(mapOf(bucket to month), viewModel.timelineSkeleton.value.buckets)
+
+            viewModel.setGroupSize(TimelineGroupSize.DAY)
+            val sibling = viewModel.timelineSkeleton.first { it.identity?.groupSize == TimelineGroupSize.DAY }
+            assertEquals(TimelineSkeletonLoadStatus.Loaded, sibling.status)
+            assertEquals(mapOf(bucket to day), sibling.buckets)
         }
     }
 
@@ -435,6 +496,7 @@ class TimelineSkeletonStateTest {
         wrapSessionRunner: (SessionOperationRunner) -> SessionOperationRunner = { it },
         viewConfig: ViewConfig = ViewConfig(mosaicEnabled = false),
         bucketObservations: Flow<List<TimelineBucketEntity>> = emptyFlow(),
+        catalogVerification: Flow<Boolean> = flowOf(false),
         beforeOwnerCreation: (ViewModelStore, MosaicConfigPreparationCoordinator) -> Unit = { _, _ -> },
         database: AppDatabase = AppDatabaseConstructor.initialize(),
         verify: suspend (
@@ -456,8 +518,12 @@ class TimelineSkeletonStateTest {
                 single<Settings> { TestSettings() }
                 single<TimelineDao> {
                     object : TimelineDao by database.timelineDao() {
-                        override fun observeBuckets() = bucketObservations
-                        override suspend fun getBucketCount() = 0
+                        override fun observeVerification(scopePrefix: String) =
+                            combine(bucketObservations, catalogVerification) { buckets, verified ->
+                                buckets.map { bucket ->
+                                    TimelineBucketVerificationRow(bucket, null, null, verified)
+                                }.ifEmpty { listOf(TimelineBucketVerificationRow(null, null, null, verified)) }
+                            }
                     }
                 }
                 single<AssetDao> {

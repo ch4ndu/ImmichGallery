@@ -76,9 +76,12 @@ fun AlbumDetailScreen(
     val navBarPadding = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
     val contentTopPadding = statusBarPadding + Dimens.topBarHeight
     val contentBottomPadding = navBarPadding
+    val standardViewerAssets = state.standardViewerAssets
+    val viewerAssets = standardViewerAssets ?: state.assets
+    val standardViewerIds = remember(standardViewerAssets) { standardViewerAssets?.map { it.id } }
     val overlaySource = StaticPhotoOverlaySourceIdentity(
         ownerKey = "album:$albumId",
-        assetIds = state.assetIds,
+        assetIds = standardViewerIds ?: state.assetIds,
         isPending = !state.isSourceReady ||
             state.isLoading ||
             state.isBuilding ||
@@ -97,7 +100,7 @@ fun AlbumDetailScreen(
             )
         },
         resolveInitialIndex = { id ->
-            state.assets.indexOfFirst { it.id == id }.takeIf { it >= 0 }
+            viewerAssets.indexOfFirst { it.id == id }.takeIf { it >= 0 }
         },
         resolveInitialIndexState = { id ->
             resolveStaticPhotoOverlayInitialIndex(overlaySource, id)
@@ -127,7 +130,7 @@ fun AlbumDetailScreen(
             StaticPhotoOverlay(
                 windowLaunch = windowLaunch,
                 slideshowWindowSource = SlideshowWindowSource.Album(albumId),
-                assets = state.assets,
+                assets = viewerAssets,
                 initialIndex = initialIndex,
                 apiKey = viewModel.apiKey,
                 getAssetDetail = viewModel::getAssetDetail,

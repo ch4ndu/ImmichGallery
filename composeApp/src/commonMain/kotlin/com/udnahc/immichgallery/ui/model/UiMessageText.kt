@@ -26,6 +26,8 @@ import immichgallery.composeapp.generated.resources.login_local_network_permissi
 import immichgallery.composeapp.generated.resources.login_required_fields
 import immichgallery.composeapp.generated.resources.person_sync_in_progress
 import immichgallery.composeapp.generated.resources.logout_failed
+import immichgallery.composeapp.generated.resources.error_load_timeline
+import immichgallery.composeapp.generated.resources.mosaic_apply_failed
 import immichgallery.composeapp.generated.resources.timeline_cannot_connect
 import immichgallery.composeapp.generated.resources.timeline_connected
 import immichgallery.composeapp.generated.resources.timeline_incompatible_api
@@ -65,6 +67,8 @@ val UiMessage.resource: StringResource
         StackUiMessage.NoSupportedMembers -> Res.string.stack_no_supported_members
         PersonDetailUiMessage.SyncInProgress -> Res.string.person_sync_in_progress
         MainUiMessage.LogoutFailed -> Res.string.logout_failed
+        TimelineUiMessage.CacheLoadFailed -> Res.string.error_load_timeline
+        TimelineUiMessage.MosaicLayoutFailed -> Res.string.mosaic_apply_failed
         ConnectionUiMessage.NoConnectionToServer -> Res.string.timeline_no_connection
         ConnectionUiMessage.CannotConnectToServer -> Res.string.timeline_cannot_connect
         ConnectionUiMessage.ConnectedToServer -> Res.string.timeline_connected

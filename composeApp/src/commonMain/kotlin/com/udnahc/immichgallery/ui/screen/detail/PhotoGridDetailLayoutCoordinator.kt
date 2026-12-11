@@ -281,7 +281,9 @@ class PhotoGridDetailLayoutCoordinator<S>(
                 updateState { state -> withGroupSize(state, size) }
                 val nextSnapshot = snapshotOf(getState())
                 if (!pendingSyncedContentRevision && nextSnapshot.assets.isNotEmpty()) {
-                    renderedGroupFingerprints = nextSnapshot.assets.detailGroupFingerprints(size)
+                    renderedGroupFingerprints = nextSnapshot.assets.detailGroupFingerprints(
+                        size, usesAlbumSourceOrder(nextSnapshot)
+                    )
                 }
                 true
             }
@@ -295,8 +297,7 @@ class PhotoGridDetailLayoutCoordinator<S>(
                 false
             } else {
                 persistViewConfig(normalized)
-                clearLayoutCachesLocked()
-                updateState { state -> withViewConfig(state, normalized) }
+                updateViewConfigLocked(normalized)
                 true
             }
         }
@@ -402,8 +403,7 @@ class PhotoGridDetailLayoutCoordinator<S>(
             if (normalized == snapshotOf(getState()).viewConfig) {
                 false
             } else {
-                clearLayoutCachesLocked()
-                updateState { state -> withViewConfig(state, normalized) }
+                updateViewConfigLocked(normalized)
                 true
             }
         }
@@ -453,7 +453,8 @@ class PhotoGridDetailLayoutCoordinator<S>(
 
     fun handleAssetEmission(assets: List<Asset>) {
         enqueueLayoutInvalidation {
-            val fingerprint = assets.detailGroupFingerprints(snapshotOf(getState()).groupSize)
+            val snapshot = snapshotOf(getState())
+            val fingerprint = assets.detailGroupFingerprints(snapshot.groupSize, usesAlbumSourceOrder(snapshot))
             when {
                 renderedGroupFingerprints == null && assets.isNotEmpty() -> {
                     bumpAssetRevisionLocked(fingerprint)
@@ -474,7 +475,7 @@ class PhotoGridDetailLayoutCoordinator<S>(
         if (!changed) return
         enqueueLayoutInvalidation {
             val snapshot = snapshotOf(getState())
-            val fingerprint = snapshot.assets.detailGroupFingerprints(snapshot.groupSize)
+            val fingerprint = snapshot.assets.detailGroupFingerprints(snapshot.groupSize, usesAlbumSourceOrder(snapshot))
             if (fingerprint != renderedGroupFingerprints &&
                 (fingerprint.isNotEmpty() || renderedGroupFingerprints != null)
             ) {
@@ -1444,7 +1445,7 @@ class PhotoGridDetailLayoutCoordinator<S>(
 
     private fun buildDisplayItems(snapshot: PhotoGridDetailLayoutSnapshot): List<PhotoGridDisplayItem> {
         if (snapshot.assets.isEmpty() || snapshot.availableWidth <= 0f) return emptyList()
-        val groups = groupAssets(snapshot.assets, snapshot.groupSize)
+        val groups = groupAssets(snapshot.assets, snapshot.groupSize, usesAlbumSourceOrder(snapshot))
         val items = mutableListOf<PhotoGridDisplayItem>()
         for ((index, group) in groups.withIndex()) {
             items += groupHeaderItems(IndexedAssetGroup(index, group.label, group.assets, group.displayLabel))
@@ -1459,6 +1460,21 @@ class PhotoGridDetailLayoutCoordinator<S>(
             )
         }
         return items
+    }
+
+    private fun usesAlbumSourceOrder(snapshot: PhotoGridDetailLayoutSnapshot): Boolean =
+        cacheOwnerType == DetailMosaicCacheOwnerType.ALBUM && !snapshot.viewConfig.mosaicEnabled
+
+    private fun updateViewConfigLocked(config: ViewConfig) {
+        val previous = snapshotOf(getState())
+        clearLayoutCachesLocked()
+        updateState { state -> withViewConfig(state, config) }
+        val current = snapshotOf(getState())
+        if (renderedGroupFingerprints != null && usesAlbumSourceOrder(previous) != usesAlbumSourceOrder(current)) {
+            renderedGroupFingerprints = current.assets.detailGroupFingerprints(
+                current.groupSize, usesAlbumSourceOrder(current)
+            )
+        }
     }
 
     private fun logMosaicAssignmentStats(

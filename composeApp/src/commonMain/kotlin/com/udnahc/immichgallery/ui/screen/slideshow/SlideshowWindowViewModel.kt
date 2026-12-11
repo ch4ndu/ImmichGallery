@@ -39,6 +39,7 @@ class SlideshowWindowViewModel(
     val state = mutableState.asStateFlow()
     private val mutableTimeline = MutableStateFlow(TimelineOverlayState())
     val timeline = mutableTimeline.asStateFlow()
+    private var timelineBuckets = emptyList<TimelineBucket>()
     private val cachedAssets = MutableStateFlow<Map<String, List<Asset>>>(emptyMap())
     private val commands = Channel<suspend () -> Unit>(Channel.UNLIMITED)
     private var lifetime: Job? = null
@@ -67,7 +68,10 @@ class SlideshowWindowViewModel(
                 }
             } finally {
                 sourceScope = null
+                apiKey = ""
                 mutableState.value = SlideshowWindowState.Closed
+                cachedAssets.value = emptyMap()
+                mutableTimeline.value = TimelineOverlayState()
             }
         }
     }
@@ -92,11 +96,9 @@ class SlideshowWindowViewModel(
 
     fun requestBucket(key: String, retry: Boolean = false) {
         commands.trySend {
-            val source = request?.source as? SlideshowWindowSource.Timeline
-            if (source != null && source.buckets.any { it.timeBucket == key } &&
-                assetsForBucket(key) == null &&
+            if (timelineBuckets.any { it.timeBucket == key } && assetsForBucket(key) == null &&
                 (retry || mutableTimeline.value.bucketStatuses[key] == SlideshowCandidateStatus.UNRESOLVED)) {
-                loadBucket(source, key)
+                loadBucket(key)
             }
         }
     }
@@ -110,8 +112,9 @@ class SlideshowWindowViewModel(
             if (source is SlideshowWindowSource.Timeline) {
                 cachedAssets.value = emptyMap()
                 mutableTimeline.value = TimelineOverlayState()
-                rebuildTimeline(source)
-                if (!loadBucket(source, source.openingBucket)) {
+                val verified = bucketAssets.verifiedBuckets().associateBy { it.timeBucket }
+                timelineBuckets = source.buckets.mapNotNull { verified[it.timeBucket] }
+                if (!loadBucket(source.openingBucket)) {
                     publish(SlideshowWindowState.Failed(SlideshowWindowFailure.CACHE_UNAVAILABLE))
                     return
                 }
@@ -121,7 +124,7 @@ class SlideshowWindowViewModel(
                     publish(SlideshowWindowState.Failed(SlideshowWindowFailure.MISSING_ASSET))
                     return
                 }
-                val bucketIndex = source.buckets.indexOfFirst { it.timeBucket == source.openingBucket }
+                val bucketIndex = timelineBuckets.indexOfFirst { it.timeBucket == source.openingBucket }
                 initialIndex = mutableTimeline.value.pageIndex.bucketStartPages[bucketIndex] + localIndex
                 if (mutableTimeline.value.pageIndex.totalPages == 1 &&
                     value.config.videoPolicy == SlideshowVideoPolicy.SKIP &&
@@ -170,19 +173,22 @@ class SlideshowWindowViewModel(
         mutableState.update { if (it == SlideshowWindowState.Closed) it else value }
     }
 
-    private suspend fun loadBucket(source: SlideshowWindowSource.Timeline, key: String): Boolean {
-        val expected = source.buckets.firstOrNull { it.timeBucket == key } ?: return false
+    private suspend fun loadBucket(key: String): Boolean {
+        if (timelineBuckets.none { it.timeBucket == key }) return false
         mutableTimeline.update { it.copy(bucketStatuses = it.bucketStatuses + (key to SlideshowCandidateStatus.LOADING)) }
         try {
-            val assets = bucketAssets(key).distinctBy(Asset::id)
+            val snapshot = bucketAssets.verifiedSnapshot(key)
             currentCoroutineContext().ensureActive()
-            // A partial/missing cache is unavailable, never a complete or server-refreshed source.
-            if (assets.size != expected.count) {
-                mutableTimeline.update { it.copy(bucketStatuses = it.bucketStatuses + (key to SlideshowCandidateStatus.CACHE_UNAVAILABLE)) }
+            if (snapshot == null) {
+                timelineBuckets = timelineBuckets.filterNot { it.timeBucket == key }
+                rebuildTimeline()
                 return false
             }
-            cachedAssets.update { it + (key to assets) }
-            rebuildTimeline(source)
+            cachedAssets.update { it + (key to snapshot.assets) }
+            timelineBuckets = timelineBuckets.map {
+                if (it.timeBucket == key) it.copy(count = snapshot.assets.size) else it
+            }
+            rebuildTimeline()
             return true
         } catch (error: CancellationException) {
             throw error
@@ -192,12 +198,12 @@ class SlideshowWindowViewModel(
         }
     }
 
-    private fun rebuildTimeline(source: SlideshowWindowSource.Timeline) {
+    private fun rebuildTimeline() {
         val starts = mutableListOf<Int>()
         val counts = mutableListOf<Int>()
         val indexes = mutableMapOf<String, Int>()
         var offset = 0
-        source.buckets.forEach { bucket ->
+        timelineBuckets.forEach { bucket ->
             starts += offset
             val assets = assetsForBucket(bucket.timeBucket)
             val count = assets?.size ?: bucket.count
@@ -208,8 +214,8 @@ class SlideshowWindowViewModel(
         mutableTimeline.update { previous ->
             TimelineOverlayState(
                 pageIndex = TimelinePageIndex(starts, counts, offset, indexes),
-                buckets = source.buckets,
-                bucketStatuses = source.buckets.associate { bucket ->
+                buckets = timelineBuckets,
+                bucketStatuses = timelineBuckets.associate { bucket ->
                     bucket.timeBucket to if (assetsForBucket(bucket.timeBucket) != null)
                         SlideshowCandidateStatus.MATERIALIZED else
                         previous.bucketStatuses[bucket.timeBucket] ?: SlideshowCandidateStatus.UNRESOLVED

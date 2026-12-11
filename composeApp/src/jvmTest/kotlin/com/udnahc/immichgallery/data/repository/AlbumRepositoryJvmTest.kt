@@ -1,5 +1,6 @@
 package com.udnahc.immichgallery.data.repository
 
+import androidx.lifecycle.viewModelScope
 import androidx.room.Room
 import androidx.room.execSQL
 import androidx.room.immediateTransaction
@@ -9,40 +10,59 @@ import com.udnahc.immichgallery.data.local.AppDatabase
 import com.udnahc.immichgallery.data.local.MIGRATION_1_2
 import com.udnahc.immichgallery.data.local.dao.AssetDao
 import com.udnahc.immichgallery.data.local.dao.DetailMosaicCacheDao
-import com.udnahc.immichgallery.data.local.entity.DetailMosaicAssignmentEntity
-import com.udnahc.immichgallery.data.local.entity.SyncMetadataEntity
+import com.udnahc.immichgallery.data.local.dao.TIMELINE_MONTH_SCOPE_PREFIX
 import com.udnahc.immichgallery.data.local.entity.AlbumAssetCrossRef
 import com.udnahc.immichgallery.data.local.entity.AlbumEntity
 import com.udnahc.immichgallery.data.local.entity.AssetEntity
+import com.udnahc.immichgallery.data.local.entity.DetailMosaicAssignmentEntity
 import com.udnahc.immichgallery.data.local.entity.PersonAssetCrossRef
+import com.udnahc.immichgallery.data.local.entity.SyncMetadataEntity
 import com.udnahc.immichgallery.data.local.entity.TimelineAssetCrossRef
 import com.udnahc.immichgallery.data.local.entity.TimelineBucketEntity
 import com.udnahc.immichgallery.data.model.AssetResponse
 import com.udnahc.immichgallery.data.model.ImmichPaginationCompatibilityException
 import com.udnahc.immichgallery.data.remote.HttpClientFactory
 import com.udnahc.immichgallery.data.remote.ImmichApiService
+import com.udnahc.immichgallery.domain.action.auth.ClearServerConfigAction
+import com.udnahc.immichgallery.domain.action.auth.ServerScopedImageCache
+import com.udnahc.immichgallery.domain.action.auth.ServerScopedStateClearer
+import com.udnahc.immichgallery.domain.model.timelineAssetForDate
+import com.udnahc.immichgallery.domain.model.timelineDaySections
+import com.udnahc.immichgallery.domain.usecase.album.GetAlbumsUseCase
 import com.udnahc.immichgallery.test.TestSettings
+import com.udnahc.immichgallery.ui.screen.album.AlbumListViewModel
+import com.udnahc.immichgallery.ui.util.PlatformSyncActivityNotifier
+import com.udnahc.immichgallery.ui.util.SyncActivityTracker
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.mock.MockEngine
 import io.ktor.client.engine.mock.respond
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
+import io.ktor.http.HttpStatusCode
 import io.ktor.http.headersOf
 import java.io.File
 import java.nio.file.Files
+import java.util.TimeZone
 import java.util.concurrent.atomic.AtomicInteger
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.IO
-import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
-import kotlin.test.assertIs
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertIs
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.IO
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.test.runTest
+import kotlinx.datetime.LocalDate
 
 class AlbumRepositoryJvmTest {
     @Test
@@ -110,25 +130,61 @@ class AlbumRepositoryJvmTest {
     }
 
     @Test
-    fun timelineFailedEditRefreshPreservesEntireCachedBucket() = runTest {
+    fun timelineFailedEditRefreshPreservesEntireVerifiedBucket() = runTest {
+        val timeBucket = "2026-01"
+        var ids = listOf("edited")
+        var edits: String? = croppedEdits
         val engine = MockEngine { request ->
             val body = when (request.url.encodedPath) {
                 "/api/server/version" -> serverVersion
-                "/api/timeline/bucket" -> timelineBucket(listOf("new", "edited"))
+                "/api/timeline/bucket" -> timelineBucket(ids)
                 "/api/assets/edited" -> assetDetail("edited", isEdited = true)
-                "/api/assets/edited/edits" -> error("Unavailable edits")
+                "/api/assets/edited/edits" -> edits
+                    ?: return@MockEngine respond("{}", status = HttpStatusCode.ServiceUnavailable, headers = jsonHeaders)
                 else -> error("Unexpected request ${request.url.encodedPath}")
             }
             respond(body, headers = jsonHeaders)
         }
         withRepository(engine) {
             seedTimelineEditedAsset()
-            val before = database.assetDao().getTimelineAssets("2026-01")
+            timelineRepository.syncBucketAssets(timeBucket).getOrThrow()
+            val before = timelineRepository.getBucketSnapshot(timeBucket)
+            assertEquals(1, before.expectedCount)
+            assertEquals("edited", before.assets.single().id)
+            assertEquals(0.5f, before.assets.single().aspectRatio)
+            val exactAsset = database.assetDao().getAssetsByIds(listOf("edited")).single()
+            assertTrue(exactAsset.editsResolved)
+            val storedSnapshot = database.timelineDao().getAllBucketSnapshots().single()
 
-            assertTrue(timelineRepository.syncBucketAssets("2026-01").isFailure)
+            val monthScope = TIMELINE_MONTH_SCOPE_PREFIX + timeBucket
+            val lastVerifiedAt = 123L
+            val syncMetadata = database.syncMetadataDao()
+            // A fixed old marker detects accidental refreshes even within the same clock tick.
+            syncMetadata.upsert(SyncMetadataEntity(monthScope, lastVerifiedAt))
+            ids = listOf("new", "edited")
+            val failures = listOf(
+                "unavailable edits" to null,
+                "crop missing height" to """{"edits":[{"action":"crop","parameters":{"x":0,"y":0,"width":100}}]}""",
+                "crop with zero width" to """{"edits":[{"action":"crop","parameters":{"x":0,"y":0,"width":0,"height":200}}]}""",
+                "missing edits member" to "{}"
+            )
+            for ((failure, body) in failures) {
+                edits = body
+                assertTrue(timelineRepository.syncBucketAssets(timeBucket).isFailure, failure)
+                assertEquals(before, timelineRepository.getBucketSnapshot(timeBucket), failure)
+                assertEquals(listOf(exactAsset), database.assetDao().getAssetsByIds(listOf("edited", "new")), failure)
+                assertEquals(listOf(storedSnapshot), database.timelineDao().getAllBucketSnapshots(), failure)
+                assertEquals(lastVerifiedAt, syncMetadata.getLastSyncedAt(monthScope), failure)
+            }
 
-            assertEquals(before, database.assetDao().getTimelineAssets("2026-01"))
-            assertTrue(database.assetDao().getAssetsByIds(listOf("new")).isEmpty())
+            edits = """{"edits":[]}"""
+            assertTrue(timelineRepository.syncBucketAssets(timeBucket).getOrThrow().changed)
+            val after = timelineRepository.getBucketSnapshot(timeBucket)
+            assertEquals(2, after.expectedCount)
+            assertEquals(ids, after.assets.map { it.id })
+            assertEquals(2f, after.assets.last().aspectRatio)
+            assertTrue(database.assetDao().getAssetsByIds(listOf("edited")).single().editsResolved)
+            assertTrue(checkNotNull(syncMetadata.getLastSyncedAt(monthScope)) > lastVerifiedAt)
         }
     }
 
@@ -1080,6 +1136,176 @@ class AlbumRepositoryJvmTest {
     }
 
     @Test
+    fun timelineRepositoryFiltersArchivedRowsAndKeepsVerifiedAssetsOnMalformedRefresh() = runTest {
+        val timeBucket = "2026-01"
+        var bucketBody = timelineBucket(
+            ids = listOf("archived", "visible", "locked"),
+            visibility = listOf("archive", "timeline", "locked")
+        )
+        val engine = MockEngine { request ->
+            val body = when (request.url.encodedPath) {
+                "/api/server/version" -> serverVersion
+                "/api/timeline/buckets" -> {
+                    assertEquals("timeline", request.url.parameters["visibility"])
+                    assertEquals("true", request.url.parameters["withStacked"])
+                    """[{"timeBucket":"$timeBucket","count":1}]"""
+                }
+                "/api/timeline/bucket" -> {
+                    assertEquals("timeline", request.url.parameters["visibility"])
+                    assertEquals("true", request.url.parameters["withStacked"])
+                    bucketBody
+                }
+                else -> error("Unexpected Timeline request")
+            }
+            respond(body, headers = jsonHeaders)
+        }
+        withRepository(engine) {
+            timelineRepository.syncBuckets().getOrThrow()
+            timelineRepository.syncBucketAssets(timeBucket).getOrThrow()
+            val before = timelineRepository.getBucketSnapshot(timeBucket)
+            assertEquals(listOf("visible"), before.assets.map { it.id })
+            assertTrue(database.assetDao().getAssetsByIds(listOf("archived", "locked")).isEmpty())
+
+            bucketBody = """{"id":["partial"]}"""
+            assertTrue(timelineRepository.syncBucketAssets(timeBucket).isFailure)
+            assertEquals(before, timelineRepository.getBucketSnapshot(timeBucket))
+            assertTrue(database.assetDao().getAssetsByIds(listOf("partial")).isEmpty())
+        }
+    }
+
+    @Test
+    fun unresolvedTimelineEditUsesProvisionalGeometryAndRetriesUnchangedMembership() = runTest {
+        val timeBucket = "2026-01"
+        val orientedExif = ""","exifInfo":{"exifImageWidth":400,"exifImageHeight":200,"orientation":"6"}"""
+        var detail = """{"id":"wrong","isEdited":true,"width":400,"height":200}"""
+        var editsAvailable = false
+        var editRequests = 0
+        val engine = MockEngine { request ->
+            val body = when (request.url.encodedPath) {
+                "/api/server/version" -> serverVersion
+                "/api/timeline/bucket" -> timelineBucket(listOf("new", "edited"))
+                "/api/assets/edited" -> detail
+                "/api/assets/edited/edits" -> {
+                    editRequests++
+                    if (!editsAvailable) {
+                        return@MockEngine respond("{}", status = HttpStatusCode.Unauthorized, headers = jsonHeaders)
+                    }
+                    """{"edits":[{"action":"rotate","parameters":{"angle":90}}]}"""
+                }
+                else -> error("Unexpected Timeline request")
+            }
+            respond(body, headers = jsonHeaders)
+        }
+        withRepository(engine) {
+            seedTimelineEditedAsset()
+            val unresolved = database.assetDao().getAssetsByIds(listOf("edited")).single()
+                .copy(editsResolved = false, aspectRatio = 0.75f)
+            database.assetDao().upsertAssets(listOf(unresolved))
+            val before = database.assetDao().getTimelineAssets(timeBucket)
+
+            assertTrue(timelineRepository.syncBucketAssets(timeBucket).isFailure)
+            detail = """{"id":"edited","isEdited":true,"width":400,"height":200$orientedExif}"""
+            assertTrue(timelineRepository.syncBucketAssets(timeBucket).isFailure)
+            assertEquals(before, database.assetDao().getTimelineAssets(timeBucket))
+            assertTrue(database.assetDao().getAssetsByIds(listOf("new")).isEmpty())
+            assertEquals(1, editRequests)
+
+            detail = """{"id":"edited","isEdited":true,"width":400,"height":200}"""
+            assertTrue(timelineRepository.syncBucketAssets(timeBucket).getOrThrow().changed)
+            val provisional = timelineRepository.getAssetsForBucket(timeBucket)
+            assertEquals(listOf("new", "edited"), provisional.map { it.id })
+            val provisionalEdit = database.assetDao().getAssetsByIds(listOf("edited")).single()
+            assertFalse(provisionalEdit.editsResolved)
+            assertTrue(provisionalEdit.isEdited)
+            assertTrue(provisionalEdit.aspectRatio.isFinite() && provisionalEdit.aspectRatio > 0f)
+            assertEquals(1, editRequests)
+
+            detail = assetDetail("edited", isEdited = true)
+            editsAvailable = true
+            assertTrue(timelineRepository.syncBucketAssets(timeBucket).getOrThrow().changed)
+            val exact = database.assetDao().getAssetsByIds(listOf("edited")).single()
+            assertTrue(exact.editsResolved)
+            assertEquals(0.5f, timelineRepository.getAssetsForBucket(timeBucket).last().aspectRatio)
+            assertEquals(2, editRequests)
+        }
+    }
+
+    @Test
+    fun timelineDateSelectionUsesVerifiedUtcAcrossAlbumUpdatesAndOfflineReopen() = runTest {
+        val timeBucket = "2026-01"
+        val previousZone = TimeZone.getDefault()
+        val beforeMidnight = LocalDate(2026, 1, 14)
+        val afterMidnight = LocalDate(2026, 1, 15)
+        val localExifDate = "2026-01-15T00:15:00"
+        val ids = listOf("after", "before")
+        var dates = listOf("2026-01-15T06:15:00Z", "2026-01-15T05:45:00Z")
+        var offline = false
+        val engine = MockEngine { request ->
+            check(!offline) { "Cache reads must work without the transport" }
+            val body = when (request.url.encodedPath) {
+                "/api/server/version" -> serverVersion
+                "/api/timeline/buckets" -> """[{"timeBucket":"$timeBucket","count":2}]"""
+                "/api/timeline/bucket" -> timelineBucket(ids, fileCreatedAt = dates)
+                "/api/albums/album-1" -> albumDetail()
+                "/api/search/metadata" -> """{"assets":{"items":[{"id":"before","type":"IMAGE",
+                    "fileCreatedAt":"2026-01-15T08:00:00Z"}]}}"""
+                "/api/assets/before" -> """{"id":"before","fileCreatedAt":"2026-01-15T08:00:00Z",
+                    "exifInfo":{"dateTimeOriginal":"$localExifDate"}}"""
+                else -> error("Unexpected Timeline date request")
+            }
+            respond(body, headers = jsonHeaders)
+        }
+        suspend fun assertDateSelection(repository: TimelineRepository) {
+            val assets = repository.getAssetsForBucket(timeBucket)
+            assertEquals("before", timelineAssetForDate(timeBucket, assets, beforeMidnight)?.id)
+            assertEquals("after", timelineAssetForDate(timeBucket, assets, afterMidnight)?.id)
+            assertEquals(
+                listOf(afterMidnight to listOf("after"), beforeMidnight to listOf("before")),
+                timelineDaySections(timeBucket, assets).map { section ->
+                    section.date to section.assets.map { it.id }
+                }
+            )
+            assertEquals(assets, repository.getBucketSnapshot(timeBucket).assets)
+        }
+
+        TimeZone.setDefault(TimeZone.getTimeZone("America/Chicago"))
+        try {
+            withRepository(engine) {
+                timelineRepository.syncBuckets().getOrThrow()
+                timelineRepository.syncBucketAssets(timeBucket).getOrThrow()
+                assertDateSelection(timelineRepository)
+
+                dates = listOf("2026-01-15T00:15:00-06:00", "2026-01-15T05:45:00")
+                assertFalse(timelineRepository.syncBucketAssets(timeBucket).getOrThrow().changed)
+                assertDateSelection(timelineRepository)
+
+                repository.syncAlbumAssetsPage("album-1", page = 1).getOrThrow()
+                assertEquals("2026-01-15T08:00:00Z", repository.getAlbumAssets("album-1").single().createdAt)
+                val service = ImmichApiService(client, config)
+                val assetRepository = AssetRepository(service, database, config, session)
+                assertEquals(localExifDate, assetRepository.getAssetDetail("before").dateTime)
+                assertDateSelection(timelineRepository)
+
+                offline = true
+                database.close()
+                val reopened = openTestDatabase(tempDir)
+                try {
+                    assertDateSelection(
+                        TimelineRepository(
+                            reopened, service, reopened.timelineDao(), reopened.assetDao(),
+                            reopened.syncMetadataDao(), config, AssetEditsEnricher(service), SessionStateRepository()
+                        )
+                    )
+                } finally {
+                    reopened.close()
+                }
+            }
+        } finally {
+            TimeZone.setDefault(previousZone)
+        }
+    }
+
+    @Test
     fun deletedBucketCannotBeRecreatedByItsInFlightResponse() = runTest {
         val fetching = CompletableDeferred<Unit>()
         val resume = CompletableDeferred<Unit>()
@@ -1168,19 +1394,230 @@ class AlbumRepositoryJvmTest {
         }
     }
 
+    @Test
+    fun lateAlbumDetailCannotRestoreRemovedOwnerOrOverwriteItsReaddedListing() = runTest {
+        for (fullRefresh in listOf(false, true)) {
+            val fetchingDetail = CompletableDeferred<Unit>()
+            val resumeDetail = CompletableDeferred<Unit>()
+            var listing = "[]"
+            val engine = MockEngine { request ->
+                val body = when (request.url.encodedPath) {
+                    "/api/albums" -> listing
+                    "/api/albums/album-1" -> {
+                        if (fetchingDetail.complete(Unit)) resumeDetail.await()
+                        albumDetail()
+                    }
+                    "/api/search/metadata" -> searchPage(listOf("late-photo" to "IMAGE"))
+                    else -> error("Unexpected album request")
+                }
+                respond(body, headers = jsonHeaders)
+            }
+            withRepository(engine) {
+                // Full refresh also exercises an in-flight first open with no cached parent.
+                if (!fullRefresh) seedAlbumRefs("album-1", listOf("cached" to 0))
+                val pending = async {
+                    if (fullRefresh) repository.syncAllAlbumAssets("album-1").getOrThrow()
+                    else repository.syncAlbumAssetsPage("album-1", page = 1).getOrThrow()
+                }
+                fetchingDetail.await()
+                try {
+                    repository.syncAlbums().getOrThrow()
+                    if (fullRefresh) {
+                        listing = """[{"id":"album-1","albumName":"Readded"}]"""
+                        repository.syncAlbums().getOrThrow()
+                    }
+                } finally {
+                    resumeDetail.complete(Unit)
+                }
+                assertFailsWith<CancellationException> { pending.await() }
+                assertEquals(if (fullRefresh) "Readded" else null, repository.getCachedAlbumName("album-1"))
+                assertNull(repository.getAlbumDetailLastSyncedAt("album-1"))
+                assertTrue(repository.getAlbumAssets("album-1").isEmpty())
+                assertTrue(database.assetDao().getAssetsByIds(listOf("cached", "late-photo")).isEmpty())
+
+                if (fullRefresh) {
+                    repository.syncAllAlbumAssets("album-1").getOrThrow()
+                    assertEquals(listOf("late-photo"), repository.getAlbumAssets("album-1").map { it.id })
+                }
+            }
+        }
+    }
+
+    @Test
+    fun albumDetailCanCommitBeforeRemovalAndSurvivesFailedListReplacement() = runTest {
+        val fetchingDetail = CompletableDeferred<Unit>()
+        val resumeDetail = CompletableDeferred<Unit>()
+        var listing = "[]"
+        val engine = MockEngine { request ->
+            val body = when (request.url.encodedPath) {
+                "/api/albums" -> listing
+                "/api/albums/album-1" -> {
+                    fetchingDetail.complete(Unit)
+                    resumeDetail.await()
+                    albumDetail()
+                }
+                "/api/search/metadata" -> searchPage(listOf("new-photo" to "IMAGE"))
+                else -> error("Unexpected album request")
+            }
+            respond(body, headers = jsonHeaders)
+        }
+        withRepository(engine) {
+            seedAlbumRefs("album-1", listOf("cached" to 0))
+            seedAlbumRefs("unrelated", listOf("unrelated-photo" to 0))
+            val pending = async { repository.syncAlbumAssetsPage("album-1", page = 1).getOrThrow() }
+            fetchingDetail.await()
+            try {
+                database.useWriterConnection { writer ->
+                    writer.immediateTransaction {
+                        execSQL("""CREATE TRIGGER reject_album_delete BEFORE DELETE ON albums
+                            BEGIN SELECT RAISE(ABORT, 'Album delete rejected'); END""")
+                    }
+                }
+                assertTrue(repository.syncAlbums().isFailure)
+                assertEquals(listOf("cached"), repository.getAlbumAssets("album-1").map { it.id })
+                database.useWriterConnection { writer ->
+                    writer.immediateTransaction { execSQL("DROP TRIGGER reject_album_delete") }
+                }
+
+                listing = """[{"id":"album-1","albumName":"Retained"}]"""
+                repository.syncAlbums().getOrThrow()
+                assertNull(repository.getCachedAlbumName("unrelated"))
+            } finally {
+                resumeDetail.complete(Unit)
+            }
+            pending.await()
+            assertEquals(listOf("new-photo"), repository.getAlbumAssets("album-1").map { it.id })
+
+            listing = "[]"
+            repository.syncAlbums().getOrThrow()
+            assertTrue(repository.getAlbumAssets("album-1").isEmpty())
+            assertNull(repository.getCachedAlbumName("album-1"))
+            assertNull(repository.getAlbumDetailLastSyncedAt("album-1"))
+            assertTrue(database.assetDao().getAssetsByIds(listOf("new-photo")).isEmpty())
+        }
+    }
+
+    @Test
+    fun successfulLogoutCancelsAnAlbumDetailBeforeItCanWriteForTheNextSession() = runTest {
+        val fetching = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val engine = MockEngine { request ->
+            val body = when (request.url.encodedPath) {
+                "/api/albums/album-1" -> albumDetail()
+                "/api/search/metadata" -> {
+                    fetching.complete(Unit)
+                    release.await()
+                    searchPage(listOf("old-session" to "IMAGE"))
+                }
+                else -> error("Unexpected album request")
+            }
+            respond(body, headers = jsonHeaders)
+        }
+        withRepository(engine) {
+            seedAlbumRefs("album-1", listOf("cached" to 0))
+            val pending = async { repository.syncAlbumAssetsPage("album-1", page = 1) }
+            fetching.await()
+            try {
+                collectionLogout(session, config, repository::clearCacheForSessionMutation)().getOrThrow()
+            } finally {
+                release.complete(Unit)
+            }
+
+            assertFailsWith<CancellationException> { pending.await() }
+            assertNull(repository.getCachedAlbumName("album-1"))
+            assertTrue(repository.getAlbumAssets("album-1").isEmpty())
+            assertTrue(database.assetDao().getAssetsByIds(listOf("old-session")).isEmpty())
+            assertEquals(0, session.registeredJobCount())
+        }
+    }
+
+    @Test
+    fun malformedAlbumPagesKeepCachedMembershipButExplicitEmptyClearsIt() = runTest {
+        val engine = albumAssetEngine(
+            """{"assets":{}}""",
+            searchPage(listOf("partial" to "IMAGE"), nextPage = "2"),
+            """{"assets":{"items":{}}}""",
+            searchPage(emptyList())
+        )
+        withRepository(engine) {
+            seedAlbumRefs("album-1", listOf("cached" to 0))
+            val before = repository.getAlbumAssets("album-1")
+            val freshness = AlbumRepository.SYNC_SCOPE_ALBUM_PREFIX + "album-1"
+            database.syncMetadataDao().upsert(SyncMetadataEntity(freshness, 123))
+
+            assertTrue(repository.syncAlbumAssetsPage("album-1", page = 1).isFailure)
+            assertEquals(before, repository.getAlbumAssets("album-1"))
+            assertTrue(repository.syncAllAlbumAssets("album-1").isFailure)
+            assertEquals(before, repository.getAlbumAssets("album-1"))
+            assertEquals(123L, repository.getAlbumDetailLastSyncedAt("album-1"))
+            assertTrue(database.assetDao().getAssetsByIds(listOf("partial")).isEmpty())
+
+            assertTrue(repository.syncAllAlbumAssets("album-1").getOrThrow().changed)
+            assertTrue(repository.getAlbumAssets("album-1").isEmpty())
+        }
+    }
+
+    @Test
+    fun failedLogoutClearsAlbumRefreshStateAndShellRefreshRetries() = runTest {
+        val fetching = CompletableDeferred<Unit>()
+        val releaseHeldResponse = CompletableDeferred<Unit>()
+        val requests = AtomicInteger()
+        val engine = MockEngine { request ->
+            assertEquals("/api/albums", request.url.encodedPath)
+            if (requests.incrementAndGet() == 1) {
+                fetching.complete(Unit)
+                releaseHeldResponse.await()
+            }
+            respond("""[{"id":"retried","albumName":"Retried"}]""", headers = jsonHeaders)
+        }
+        withRepository(engine) {
+            seedAlbumRefs("album-1", listOf("cached" to 0))
+            val tracker = SyncActivityTracker(object : PlatformSyncActivityNotifier {
+                override fun onActiveSyncCountChanged(activeCount: Int) = Unit
+            })
+            val viewModel = AlbumListViewModel(GetAlbumsUseCase(repository), tracker)
+            try {
+                fetching.await()
+                assertTrue(viewModel.state.value.isSyncing)
+                val ownerEpoch = session.ownerEpochSnapshot()
+                val failedLogout = collectionLogout(session, config) { error("Cache clear failed") }
+                assertTrue(failedLogout().isFailure)
+
+                val cancelled = viewModel.state.value
+                assertFalse(cancelled.isSyncing)
+                assertFalse(cancelled.isBuilding)
+                assertNull(cancelled.error)
+                assertNull(cancelled.bannerError)
+                assertEquals(0, tracker.activeCount.value)
+                assertEquals(0, session.registeredJobCount())
+                assertEquals(ownerEpoch, session.ownerEpochSnapshot())
+                assertEquals(listOf("cached"), repository.getAlbumAssets("album-1").map { it.id })
+
+                viewModel.refreshAll()
+                viewModel.state.first { it.albums.map { album -> album.id } == listOf("retried") && !it.isSyncing }
+                tracker.activeCount.first { it == 0 }
+                assertEquals(2, requests.get())
+
+                val logout = collectionLogout(session, config, repository::clearCacheForSessionMutation)
+                logout().getOrThrow()
+                assertEquals(ownerEpoch + 1, session.ownerEpochSnapshot())
+                assertEquals("", config.getServerUrl())
+                viewModel.state.first { it.albums.isEmpty() }
+                assertEquals(2, requests.get())
+            } finally {
+                releaseHeldResponse.complete(Unit)
+                viewModel.viewModelScope.coroutineContext[Job]?.cancelAndJoin()
+            }
+        }
+    }
+
     private suspend fun withRepository(
         engine: MockEngine,
         ownerClearBatches: MutableList<List<String>>? = null,
         block: suspend RepositoryHarness.() -> Unit
     ) {
         val tempDir = Files.createTempDirectory("immichgallery-album-test").toFile()
-        val database = Room.databaseBuilder<AppDatabase>(
-            name = File(tempDir, "test.db").absolutePath
-        )
-            .setDriver(BundledSQLiteDriver())
-            .setQueryCoroutineContext(Dispatchers.IO)
-            .addMigrations(MIGRATION_1_2)
-            .build()
+        val database = openTestDatabase(tempDir)
         val config = ServerConfigRepository(TestSettings()).apply {
             replaceSession("https://immich.example", "test-key")
         }
@@ -1204,13 +1641,22 @@ class AlbumRepositoryJvmTest {
             database.syncMetadataDao(), config, editsEnricher, session
         )
         try {
-            RepositoryHarness(database, repository, client, tempDir, editsEnricher, timelineRepository, session).block()
+            RepositoryHarness(database, repository, client, tempDir, editsEnricher, timelineRepository, session, config).block()
         } finally {
             client.close()
             database.close()
             tempDir.deleteRecursively()
         }
     }
+
+    private fun openTestDatabase(tempDir: File): AppDatabase =
+        Room.databaseBuilder<AppDatabase>(
+            name = File(tempDir, "test.db").absolutePath
+        )
+            .setDriver(BundledSQLiteDriver())
+            .setQueryCoroutineContext(Dispatchers.IO)
+            .addMigrations(MIGRATION_1_2)
+            .build()
 
     private data class RepositoryHarness(
         val database: AppDatabase,
@@ -1219,7 +1665,8 @@ class AlbumRepositoryJvmTest {
         val tempDir: File,
         val editsEnricher: AssetEditsEnricher,
         val timelineRepository: TimelineRepository,
-        val session: SessionStateRepository
+        val session: SessionStateRepository,
+        val config: ServerConfigRepository
     )
 
     private suspend fun RepositoryHarness.seedTimelineEditedAsset() {
@@ -1233,16 +1680,20 @@ class AlbumRepositoryJvmTest {
     private fun assetDetail(id: String, isEdited: Boolean): String =
         """{"id":"$id","type":"IMAGE","originalFileName":"$id.jpg","isEdited":$isEdited,"width":400,"height":200,"exifInfo":{"exifImageWidth":400,"exifImageHeight":200}}"""
 
-    private fun timelineBucket(ids: List<String>): String {
+    private fun timelineBucket(
+        ids: List<String>,
+        visibility: List<String> = List(ids.size) { "timeline" },
+        fileCreatedAt: List<String> = List(ids.size) { "" }
+    ): String {
         fun column(value: String) = ids.joinToString(",", "[", "]") { value }
-        val encodedIds = ids.joinToString(",", "[", "]") { "\"$it\"" }
+        fun strings(values: List<String>) = values.joinToString(",", "[", "]") { "\"$it\"" }
         return """{
-            "id":$encodedIds,"createdAt":${column("\"\"")},"fileCreatedAt":${column("\"\"")},
+            "id":${strings(ids)},"createdAt":${column("\"\"")},"fileCreatedAt":${strings(fileCreatedAt)},
             "duration":${column("null")},"isImage":${column("true")},"isFavorite":${column("false")},
             "isTrashed":${column("false")},"livePhotoVideoId":${column("null")},
             "localOffsetHours":${column("0")},"ownerId":${column("\"owner\"")},
             "projectionType":${column("null")},"thumbhash":${column("null")},
-            "ratio":${column("2.0")},"visibility":${column("\"timeline\"")}
+            "ratio":${column("2.0")},"visibility":${strings(visibility)}
         }"""
     }
 
@@ -1314,6 +1765,19 @@ class AlbumRepositoryJvmTest {
         )
     }
 }
+
+internal fun collectionLogout(
+    session: SessionStateRepository,
+    config: ServerConfigRepository,
+    clear: suspend () -> Unit
+): ClearServerConfigAction = ClearServerConfigAction(
+    config,
+    session,
+    object : ServerScopedImageCache {
+        override suspend fun rotateAndClearAround(block: suspend () -> Unit) = block()
+    },
+    ServerScopedStateClearer(listOf(clear))
+)
 
 internal suspend fun AppDatabase.rejectDetailRefWrites(table: String) {
     useWriterConnection { writer ->

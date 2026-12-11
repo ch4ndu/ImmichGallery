@@ -36,6 +36,8 @@
 
     <!-- Loading -->
     <string name="loading_timeline">Preparing timeline, please wait…</string>
+    <string name="timeline_unverified_months">Some Timeline months are unavailable until they sync.</string>
+    <string name="timeline_empty">No photos or videos in Timeline</string>
     <string name="loading_albums">Preparing albums, please wait…</string>
     <string name="loading_album">Preparing album, please wait…</string>
     <string name="loading_people">Preparing people, please wait…</string>

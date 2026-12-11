@@ -56,6 +56,7 @@ import com.udnahc.immichgallery.domain.model.TimelineAssetSyncCompatibilityExcep
 import com.udnahc.immichgallery.domain.model.TimelineAssetSyncResult
 import com.udnahc.immichgallery.domain.model.TimelineBucket
 import com.udnahc.immichgallery.domain.model.TimelineBucketSyncResult
+import com.udnahc.immichgallery.domain.model.TimelineCacheException
 import com.udnahc.immichgallery.domain.model.TimelineDateTarget
 import com.udnahc.immichgallery.domain.model.TimelineDisplayIndex
 import com.udnahc.immichgallery.domain.model.TimelineDisplayItem
@@ -99,6 +100,8 @@ import com.udnahc.immichgallery.domain.usecase.timeline.GetTimelineMosaicSkeleto
 import com.udnahc.immichgallery.runSuspendCatching
 import com.udnahc.immichgallery.ui.component.SlideshowCandidateStatus
 import com.udnahc.immichgallery.ui.model.ConnectionUiMessage
+import com.udnahc.immichgallery.ui.model.TimelineUiMessage
+import com.udnahc.immichgallery.ui.model.UiMessage
 import com.udnahc.immichgallery.ui.util.MosaicConfigPreparationCoordinator
 import com.udnahc.immichgallery.ui.util.PhotoGridLayoutRunner
 import com.udnahc.immichgallery.ui.util.SyncActivityKey
@@ -196,10 +199,12 @@ data class TimelineState(
     val pageIndex: TimelinePageIndex = TimelinePageIndex(),
     val buckets: List<TimelineBucket> = emptyList(),
     val viewConfig: ViewConfig = ViewConfig(),
-    val bannerError: ConnectionUiMessage? = null,
+    val bannerError: UiMessage? = null,
     val bannerSuccess: ConnectionUiMessage? = null,
     val lastSyncedAt: Long? = null,
-    val isSyncing: Boolean = false
+    val isSyncing: Boolean = false,
+    val hasVerifiedCatalog: Boolean = false,
+    val hasPendingMonths: Boolean = false
 )
 
 @Immutable
@@ -219,16 +224,20 @@ enum class TimelineBucketTargetReason {
     DateNavigation
 }
 
-private fun Throwable.timelineMessageOr(
-    fallback: ConnectionUiMessage
-): ConnectionUiMessage =
-    if (this is TimelineApiCompatibilityException ||
-        (this is TimelineAssetSyncCompatibilityException &&
-            compatibilityCause is TimelineApiCompatibilityException)
-    ) {
-        ConnectionUiMessage.IncompatibleTimelineApi
-    } else {
-        fallback
+private fun Throwable.timelineMessageOr(fallback: ConnectionUiMessage): UiMessage =
+    when {
+        this is TimelineCacheException -> TimelineUiMessage.CacheLoadFailed
+        this is TimelineApiCompatibilityException ||
+            (this is TimelineAssetSyncCompatibilityException &&
+                compatibilityCause is TimelineApiCompatibilityException) -> ConnectionUiMessage.IncompatibleTimelineApi
+        else -> fallback
+    }
+
+private fun TimelineAssetSyncResult.failureMessage(fallback: ConnectionUiMessage): UiMessage? =
+    when {
+        failedBucketIds.isEmpty() -> null
+        cacheFailedBucketIds.containsAll(failedBucketIds) -> TimelineUiMessage.CacheLoadFailed
+        else -> fallback
     }
 
 // Temporary local experiment: when true, a completed cold Timeline cache is
@@ -339,16 +348,16 @@ internal enum class TimelineStartupMode {
 internal class TimelineColdSyncRecovery(private val markComplete: suspend () -> Unit) {
     private val stateMutex = Mutex()
     private var generation = 0L
-    private var retryFailure: ConnectionUiMessage = ConnectionUiMessage.NoConnectionToServer
+    private val retryFailure = MutableStateFlow<UiMessage?>(null)
     private val initialStartupResolved = MutableStateFlow(false)
     val isBuilding = MutableStateFlow(false)
-    val failure = MutableStateFlow<ConnectionUiMessage?>(null)
+    val failure = MutableStateFlow<UiMessage?>(null)
 
     suspend fun runAttempt(block: suspend (Long) -> Unit) {
         val token = stateMutex.withLock {
             generation += 1
             // A known cold failure shows the loader even while the retry is registering.
-            if (failure.value != null) beginLocked()
+            if (retryFailure.value != null) beginLocked()
             generation
         }
         try {
@@ -356,7 +365,9 @@ internal class TimelineColdSyncRecovery(private val markComplete: suspend () -> 
         } finally {
             withContext(NonCancellable) {
                 stateMutex.withLock {
-                    if (generation == token && isBuilding.value) finishLocked(retryFailure)
+                    if (generation == token && isBuilding.value) {
+                        finishLocked(retryFailure.value ?: ConnectionUiMessage.NoConnectionToServer)
+                    }
                 }
             }
         }
@@ -369,13 +380,12 @@ internal class TimelineColdSyncRecovery(private val markComplete: suspend () -> 
 
     private fun beginLocked() {
         if (isBuilding.value) return
-        retryFailure = failure.value ?: ConnectionUiMessage.NoConnectionToServer
         isBuilding.value = true
         failure.value = null
         initialStartupResolved.value = true
     }
 
-    suspend fun finish(token: Long, error: ConnectionUiMessage? = null) = stateMutex.withLock {
+    suspend fun finish(token: Long, error: UiMessage? = null) = stateMutex.withLock {
         ensureCurrentLocked(token)
         finishLocked(error)
     }
@@ -385,7 +395,8 @@ internal class TimelineColdSyncRecovery(private val markComplete: suspend () -> 
         if (token != generation) throw CancellationException("Timeline cold build was superseded")
     }
 
-    private fun finishLocked(error: ConnectionUiMessage?) {
+    private fun finishLocked(error: UiMessage?) {
+        retryFailure.value = error
         failure.value = error
         initialStartupResolved.value = true
         isBuilding.value = false
@@ -402,9 +413,12 @@ internal class TimelineColdSyncRecovery(private val markComplete: suspend () -> 
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
-            finish(token, ConnectionUiMessage.NoConnectionToServer)
+            finish(token, TimelineUiMessage.CacheLoadFailed)
             false
         }
+
+    // Dismissing a banner must leave an incomplete cold sync eligible for retry.
+    fun dismissFailure(message: UiMessage): Boolean = failure.compareAndSet(message, null)
 
     fun retry(syncJobActive: Boolean, startColdSync: () -> Unit, startManualSync: () -> Unit) {
         if (!initialStartupResolved.value) {
@@ -413,7 +427,7 @@ internal class TimelineColdSyncRecovery(private val markComplete: suspend () -> 
             return
         }
         if (isBuilding.value) return
-        if (failure.value != null) {
+        if (retryFailure.value != null) {
             startColdSync()
         } else {
             startManualSync()
@@ -661,8 +675,10 @@ internal fun reorderTimelineRefreshQueue(
 internal data class BucketData(
     val buckets: List<TimelineBucket> = emptyList(),
     val isSourceReady: Boolean = false,
-    // Cached buckets have Room refs available, but are not necessarily
-    // materialized into bucketAssetsCache/display rows yet.
+    val hasVerifiedCatalog: Boolean = false,
+    val hasPendingMonths: Boolean = false,
+    val verifiedFingerprints: Map<String, String> = emptyMap(),
+    // Verified months include empty payloads; materialization is tracked separately.
     val cachedBuckets: Set<String> = emptySet(),
     val geometryReadyBuckets: Set<MosaicCacheKey> = emptySet(),
     val loadedBuckets: Set<String> = emptySet(),
@@ -844,10 +860,10 @@ internal fun BucketData.publishAssetSyncBuckets(
     changedSuccessfulBucketIds: Set<String>
 ): BucketData {
     val updated = copy(
-        cachedBuckets = cachedBuckets + successfulBucketIds - failedBucketIds,
-        loadedBuckets = loadedBuckets - changedSuccessfulBucketIds - failedBucketIds,
+        cachedBuckets = cachedBuckets + successfulBucketIds,
+        loadedBuckets = loadedBuckets - changedSuccessfulBucketIds,
         loadingBuckets = loadingBuckets - successfulBucketIds - failedBucketIds,
-        failedBuckets = failedBuckets + failedBucketIds - successfulBucketIds,
+        failedBuckets = (failedBuckets + failedBucketIds - successfulBucketIds) - cachedBuckets,
         materializationPublishOwners = materializationPublishOwners - changedSuccessfulBucketIds,
         assetRevisions = assetRevisions.incrementRevisions(changedSuccessfulBucketIds)
     )
@@ -947,7 +963,7 @@ private data class UiConfig(
     val availableHeight: Float = 0f,
     val isLoading: Boolean = false,
     val error: String? = null,
-    val bannerError: ConnectionUiMessage? = null,
+    val bannerError: UiMessage? = null,
     val bannerSuccess: ConnectionUiMessage? = null,
     val lastSyncedAt: Long? = null,
     val isSyncing: Boolean = false,
@@ -1051,8 +1067,8 @@ class TimelineViewModel(
     // Exposed directly (not through debounced pipeline) so UI sees it immediately
     private val coldSync = TimelineColdSyncRecovery(getTimelineBucketsUseCase::markColdTimelineSyncComplete)
     val isBuilding: StateFlow<Boolean> = coldSync.isBuilding.asStateFlow()
-    private val _buildError = MutableStateFlow<ConnectionUiMessage?>(null)
-    val buildError: StateFlow<ConnectionUiMessage?> = combine(coldSync.failure, _buildError) { cold, warm ->
+    private val _buildError = MutableStateFlow<TimelineUiMessage?>(null)
+    val buildError: StateFlow<UiMessage?> = combine(coldSync.failure, _buildError) { cold, warm ->
         cold ?: warm
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
 
@@ -1109,6 +1125,7 @@ class TimelineViewModel(
     private var skeletonLoadJob: Job? = null
     private var skeletonLoadGeneration = 0L
     private var lastBuiltTimelineState: TimelineState? = null
+    private var lastBuiltFingerprints = emptyMap<String, String>()
 
     // Closed (false) until a coordinated bucket+section geometry read completes
     // for the current cached buckets. The mosaic queue's first request waits on
@@ -1309,68 +1326,52 @@ class TimelineViewModel(
             runProgressiveMosaicFlushOwner()
         }
 
-        // Observe Room for buckets (reactive SSOT)
         viewModelScope.launch(Dispatchers.IO) {
-            // Pre-populate cachedBuckets from Room metadata. Actual rows are
-            // materialized only for visible/nearby buckets so a warm launch
-            // does not read and pack every bucket before the user scrolls.
-            val alreadyLoaded = getTimelineBucketsUseCase.getLoadedBucketIds()
-            if (alreadyLoaded.isNotEmpty()) {
-                _bucketData.update { it.copy(cachedBuckets = it.cachedBuckets + alreadyLoaded) }
-            }
-
-            getTimelineBucketsUseCase.observe().collect { buckets ->
-                log.d { "Room emitted <redacted> buckets" }
-                if (!timelineBucketsChanged(_bucketData.value.buckets, buckets)) {
-                    val becameSourceReady = !_bucketData.value.isSourceReady
+            getTimelineBucketsUseCase.observeVerification().collect { verification ->
+                if (ownerSessionEpoch != sessionOperationRunner.ownerEpochSnapshot()) return@collect
+                val buckets = verification.buckets
+                val bucketIds = buckets.mapTo(mutableSetOf()) { it.timeBucket }
+                val before = _bucketData.value
+                val removed = before.verifiedFingerprints.keys - bucketIds
+                val changed = verification.fingerprints.keys.filterTo(mutableSetOf()) { key ->
+                    val old = before.verifiedFingerprints[key]
+                    old != null && old != verification.fingerprints[key]
+                }
+                mutateTimelineRuntime {
+                    (changed + removed).forEach { invalidateRuntimeMosaicAssignmentsLocked(it) }
+                    if (removed.isNotEmpty()) {
+                        invalidatePreparedSkeletonBucketsLocked(removed, removedBuckets = removed)
+                    }
                     _bucketData.update { data ->
-                        if (data.isSourceReady) data else data.copy(isSourceReady = true)
-                    }
-                    if (becameSourceReady ||
-                        shouldRepairTimelineSkeletonAfterSync(
-                            skeletonIdentity = timelineSkeletonIdentity(_uiConfig.value),
-                            skeletonState = _timelineSkeleton.value,
-                            timelineGeometryReady = timelineGeometryReady.value,
-                            requiredBuckets = expectedSkeletonBuckets(_bucketData.value)
-                        )
-                    ) {
-                        requestPersistedBucketGeometryForCachedBuckets(onlyIfIdle = !becameSourceReady)
-                        requestVisibleTimelineMosaicCacheRead()
-                    }
-                    log.d { "Timeline bucket emission ignored because metadata is unchanged" }
-                    return@collect
-                }
-                val bucketIds = buckets.map { it.timeBucket }.toSet()
-                val removedBucketIds = _bucketData.value.buckets
-                    .map { it.timeBucket }
-                    .filter { it !in bucketIds }
-                    .toSet()
-                if (removedBucketIds.isNotEmpty()) {
-                    mutateTimelineRuntime {
-                        invalidatePreparedSkeletonBucketsLocked(
-                            timeBuckets = removedBucketIds,
-                            removedBuckets = removedBucketIds
+                        data.copy(
+                            buckets = buckets,
+                            isSourceReady = true,
+                            hasVerifiedCatalog = verification.catalogVerified,
+                            hasPendingMonths = verification.hasPendingMonths,
+                            verifiedFingerprints = verification.fingerprints,
+                            cachedBuckets = bucketIds,
+                            geometryReadyBuckets = data.geometryReadyBuckets.filter { it.timeBucket in bucketIds }
+                                .toSet(),
+                            loadedBuckets = (data.loadedBuckets intersect bucketIds) - changed,
+                            loadingBuckets = data.loadingBuckets intersect bucketIds,
+                            failedBuckets = data.failedBuckets - bucketIds,
+                            materializationRevisions = data.materializationRevisions.filterKeys { it in bucketIds },
+                            materializationPublishOwners = data.materializationPublishOwners
+                                .filterKeys { it in bucketIds && it !in changed },
+                            assetRevisions = data.assetRevisions.filterKeys { it in bucketIds }
+                                .incrementRevisions(changed)
                         )
                     }
                 }
-                _bucketData.update { data ->
-                    data.copy(
-                        buckets = buckets,
-                        isSourceReady = true,
-                        cachedBuckets = data.cachedBuckets.filter { it in bucketIds }.toSet(),
-                        geometryReadyBuckets = data.geometryReadyBuckets.filter { it.timeBucket in bucketIds }
-                            .toSet(),
-                        loadedBuckets = data.loadedBuckets.filter { it in bucketIds }.toSet(),
-                        loadingBuckets = data.loadingBuckets.filter { it in bucketIds }.toSet(),
-                        failedBuckets = data.failedBuckets.filter { it in bucketIds }.toSet(),
-                        materializationRevisions = data.materializationRevisions.filterKeys { it in bucketIds },
-                        materializationPublishOwners = data.materializationPublishOwners
-                            .filterKeys { it in bucketIds },
-                        assetRevisions = data.assetRevisions.filterKeys { it in bucketIds }
+                val catalogBecameVerified = verification.catalogVerified && !before.hasVerifiedCatalog
+                if (catalogBecameVerified || !before.isSourceReady ||
+                    timelineBucketsChanged(before.buckets, buckets) || changed.isNotEmpty()
+                ) {
+                    requestPersistedBucketGeometryForCachedBuckets(
+                        onlyIfIdle = before.isSourceReady && !catalogBecameVerified
                     )
+                    requestVisibleTimelineMosaicCacheRead()
                 }
-                requestPersistedBucketGeometryForCachedBuckets()
-                requestVisibleTimelineMosaicCacheRead()
             }
         }
 
@@ -1400,8 +1401,14 @@ class TimelineViewModel(
         syncFromServer()
     }
 
-    fun dismissBannerError() {
-        _uiConfig.update { it.copy(bannerError = null) }
+    fun dismissBannerError(message: UiMessage) {
+        _uiConfig.update { config ->
+            if (config.bannerError == message) config.copy(bannerError = null) else config
+        }
+    }
+
+    internal fun dismissColdFailure(message: UiMessage) {
+        coldSync.dismissFailure(message)
     }
 
     fun dismissBannerSuccess() {
@@ -1416,16 +1423,24 @@ class TimelineViewModel(
 
     fun refreshAll() = retryBuild()
 
+    internal fun retryMosaicLayout() {
+        viewModelScope.launch {
+            if (_timelineSkeleton.value.status != TimelineSkeletonLoadStatus.Failed) return@launch
+            _buildError.value = null
+            requestPersistedBucketGeometryForCachedBuckets().join()
+            requestVisibleTimelineMosaicCacheRead()
+        }
+    }
+
     private fun startManualSync() {
         val requestId = timelineManualSyncCoordinator.nextRequestId()
         ownedManualSyncRequestId.getAndUpdate { requestId }
             ?.let(timelineManualSyncCoordinator::acknowledgeOrRetire)
         syncJob?.cancel()
         syncJob = viewModelScope.launch(Dispatchers.IO) {
-            val hadBuildError = _buildError.value != null
             _buildError.value = null
             val start = try {
-                captureManualSyncStart(requestId, hadBuildError = hadBuildError)
+                captureManualSyncStart(requestId)
             } catch (cancelled: CancellationException) {
                 retireManualSyncRequest(requestId)
                 throw cancelled
@@ -1841,17 +1856,18 @@ class TimelineViewModel(
 
     suspend fun resolveDateTarget(date: LocalDate): Result<TimelineDateTarget?> =
         runSuspendCatching {
-            val bucket = withContext(Dispatchers.Default) {
-                timelineBucketForDate(state.value.buckets, date)
-            } ?: return@runSuspendCatching null
-            val assets = withContext(Dispatchers.IO) {
-                assetsForRender(bucket.timeBucket) ?: getBucketAssetsUseCase(bucket.timeBucket)
-            }
-            withContext(Dispatchers.Default) {
-                TimelineDateTarget(
-                    timeBucket = bucket.timeBucket,
-                    assetId = timelineAssetForDate(bucket.timeBucket, assets, date)?.id
-                )
+            sessionOperationRunner.runForOwner(ownerSessionEpoch) {
+                val bucket = withContext(Dispatchers.Default) {
+                    timelineBucketForDate(state.value.buckets, date)
+                } ?: return@runForOwner null
+                val snapshot = getBucketAssetsUseCase.verifiedSnapshot(bucket.timeBucket)
+                    ?: return@runForOwner null
+                withContext(Dispatchers.Default) {
+                    TimelineDateTarget(
+                        timeBucket = bucket.timeBucket,
+                        assetId = timelineAssetForDate(bucket.timeBucket, snapshot.assets, date)?.id
+                    )
+                }
             }
         }
 
@@ -2120,10 +2136,7 @@ class TimelineViewModel(
 
     // --- Private ---
 
-    private suspend fun captureManualSyncStart(
-        requestId: Long,
-        hadBuildError: Boolean = false
-    ): TimelineManualSyncStart =
+    private suspend fun captureManualSyncStart(requestId: Long): TimelineManualSyncStart =
         mutateTimelineRuntime {
             val snapshot = _uiConfig.value
             val geometryRequest =
@@ -2143,7 +2156,7 @@ class TimelineViewModel(
                     mosaicEnabled = snapshot.viewConfig.mosaicEnabled,
                     cacheMosaicResults = snapshot.viewConfig.cacheMosaicResults,
                     geometryRequest = geometryRequest,
-                    hadBannerError = snapshot.bannerError != null || hadBuildError
+                    hadBannerError = snapshot.bannerError is ConnectionUiMessage
                 ),
                 mosaicRuntimeOrigin = TimelineManualMosaicRuntimeOrigin(
                     requestId = requestId,
@@ -2295,12 +2308,12 @@ class TimelineViewModel(
             timelineGeometryReady = timelineGeometryReady.value,
             requiredBuckets = expectedSkeletonBuckets(_bucketData.value)
         )
-        val failed = assetResult.failedBucketIds.isNotEmpty() || skeletonFailed
+        val assetFailure = assetResult.failureMessage(ConnectionUiMessage.CannotConnectToServer)
         val completed = completeActiveManualSyncRequest(result.request.requestId) {
             it.copy(
                 isSyncing = false,
-                bannerError = if (failed) ConnectionUiMessage.CannotConnectToServer else null,
-                bannerSuccess = if (!failed && result.request.hadBannerError) {
+                bannerError = assetFailure ?: it.bannerError as? TimelineUiMessage,
+                bannerSuccess = if (assetFailure == null && !skeletonFailed && result.request.hadBannerError) {
                     ConnectionUiMessage.ConnectedToServer
                 } else {
                     null
@@ -2308,9 +2321,6 @@ class TimelineViewModel(
             )
         }
         if (!completed) return
-        if (skeletonFailed && lastBuiltTimelineState == null) {
-            _buildError.value = ConnectionUiMessage.CannotConnectToServer
-        }
         log.d {
             "Timeline manual refresh finished successful=<redacted> " +
                     "failed=<redacted> changed=<redacted>"
@@ -2420,6 +2430,8 @@ class TimelineViewModel(
                 try {
                 val hasCachedBuckets = getTimelineBucketsUseCase.hasCachedBuckets()
                 val hasCompletedColdSync = getTimelineBucketsUseCase.hasCompletedColdTimelineSync()
+                // Complete the local reads before resolving startup so Retry repeats a failed read.
+                val lastSync = getTimelineBucketsUseCase.getLastSyncedAt()
                 val startupMode = timelineStartupMode(
                     hasCachedBuckets = hasCachedBuckets,
                     hasCompletedColdSync = hasCompletedColdSync,
@@ -2433,7 +2445,9 @@ class TimelineViewModel(
                     TimelineStartupMode.ManualRefresh -> "manual-refresh"
                 }
 
-                val hadBannerError = _uiConfig.value.bannerError != null
+                val hadBannerError = _uiConfig.value.bannerError is ConnectionUiMessage
+                val cacheOnlyLaunch = startupMode == TimelineStartupMode.CachedLaunch &&
+                    !allowTimelineServerRefresh(TimelineServerRefreshSource.CachedLaunch)
                 log.d {
                     "Timeline sync started mode=<redacted> hasCachedBuckets=<redacted> " +
                             "hasCompletedColdSync=<redacted> isFullRefresh=<redacted>"
@@ -2455,21 +2469,18 @@ class TimelineViewModel(
                     // Another owner may already have completed the cache by the time Retry reads its marker.
                     coldSync.finish(token)
                     _uiConfig.update {
-                        it.copy(
-                            isSyncing = true,
-                            bannerError = null,
-                            bannerSuccess = null
-                        )
+                        if (cacheOnlyLaunch) {
+                            it.copy(isSyncing = true)
+                        } else {
+                            it.copy(isSyncing = true, bannerError = null, bannerSuccess = null)
+                        }
                     }
                 }
 
-                val lastSync = getTimelineBucketsUseCase.getLastSyncedAt()
                 _uiConfig.update { it.copy(lastSyncedAt = lastSync) }
                 log.d { "Timeline sync lastSyncedAt=<redacted> mode=<redacted>" }
 
-                if (startupMode == TimelineStartupMode.CachedLaunch &&
-                    !allowTimelineServerRefresh(TimelineServerRefreshSource.CachedLaunch)
-                ) {
+                if (cacheOnlyLaunch) {
                     if (shouldRepairTimelineSkeletonAfterSync(
                             skeletonIdentity = timelineSkeletonIdentity(_uiConfig.value),
                             skeletonState = _timelineSkeleton.value,
@@ -2480,26 +2491,7 @@ class TimelineViewModel(
                         requestPersistedBucketGeometryForCachedBuckets(sessionStamp).join()
                         requestVisibleTimelineMosaicCacheRead(sessionStamp)
                     }
-                    val skeletonFailed = shouldRepairTimelineSkeletonAfterSync(
-                        skeletonIdentity = timelineSkeletonIdentity(_uiConfig.value),
-                        skeletonState = _timelineSkeleton.value,
-                        timelineGeometryReady = timelineGeometryReady.value,
-                        requiredBuckets = expectedSkeletonBuckets(_bucketData.value)
-                    )
-                    _uiConfig.update {
-                        it.copy(
-                            isSyncing = false,
-                            bannerError = if (skeletonFailed) ConnectionUiMessage.CannotConnectToServer else null,
-                            bannerSuccess = if (!skeletonFailed && hadBannerError) {
-                                ConnectionUiMessage.ConnectedToServer
-                            } else {
-                                null
-                            }
-                        )
-                    }
-                    if (skeletonFailed && lastBuiltTimelineState == null) {
-                        _buildError.value = ConnectionUiMessage.CannotConnectToServer
-                    }
+                    _uiConfig.update { it.copy(isSyncing = false) }
                     log.d { "Timeline cached launch server sync skipped by cache-only warm launch experiment" }
                     return@sessionOperation
                 }
@@ -2527,7 +2519,6 @@ class TimelineViewModel(
                             )
 
                             if (isColdSync) {
-                                _bucketData.update { it.copy(buckets = buckets) }
                                 log.d { "Timeline cold asset sync started buckets=<redacted>" }
                                 val coldConfig = _uiConfig.value
                                 val shouldPrepareMosaic = coldConfig.viewConfig.mosaicEnabled &&
@@ -2542,8 +2533,7 @@ class TimelineViewModel(
                                 }
                                 if (shouldPrepareMosaic && geometryRequest == null) {
                                     log.e { "Timeline cold sync cannot start without Mosaic geometry request" }
-                                    coldSync.finish(token, ConnectionUiMessage.NoConnectionToServer)
-                                    _uiConfig.update { it.copy(isSyncing = false) }
+                                    failColdMosaic(token, sessionStamp)
                                 } else {
                                     syncAllTimelineAssetsWithRetry(
                                         buckets,
@@ -2554,8 +2544,9 @@ class TimelineViewModel(
                                                 "Timeline cold asset sync completed successful=<redacted> " +
                                                         "failed=<redacted> changed=<redacted>"
                                             }
-                                            if (assetResult.failedBucketIds.isNotEmpty()) {
-                                                coldSync.finish(token, ConnectionUiMessage.NoConnectionToServer)
+                                            val assetFailure = assetResult.failureMessage(ConnectionUiMessage.NoConnectionToServer)
+                                            if (assetFailure != null) {
+                                                coldSync.finish(token, assetFailure)
                                                 _uiConfig.update { it.copy(isSyncing = false) }
                                                 log.d {
                                                     "Timeline cold sync finished with failed buckets=<redacted> " +
@@ -2579,8 +2570,7 @@ class TimelineViewModel(
                                                 val requiredGeometryRequest =
                                                     geometryRequest ?: run {
                                                         log.e { "Timeline cold sync lost Mosaic geometry request" }
-                                                        coldSync.finish(token, ConnectionUiMessage.NoConnectionToServer)
-                                                        _uiConfig.update { it.copy(isSyncing = false) }
+                                                        failColdMosaic(token, sessionStamp)
                                                         return@coldAssetSuccess
                                                     }
                                                 prepareTimelineMosaicCacheAction(
@@ -2593,20 +2583,26 @@ class TimelineViewModel(
                                                     cacheDisplayResults = coldConfig.viewConfig.cacheMosaicResults
                                                 ).fold(
                                                     onSuccess = { mosaicResult ->
-                                                        val positiveCountBuckets = buckets.asSequence()
-                                                            .filter {
-                                                                it.timeBucket in assetResult.successfulBucketIds &&
-                                                                        it.count > 0
+                                                        val positiveCountBuckets = if (assetResult.successfulBucketIds.isEmpty()) {
+                                                            emptySet()
+                                                        } else {
+                                                            val verifiedBuckets = runSuspendCatching {
+                                                                getTimelineBucketsUseCase.getVerifiedBuckets()
+                                                            }.getOrElse {
+                                                                failColdMosaic(token, sessionStamp)
+                                                                return@fold
                                                             }
-                                                            .mapTo(linkedSetOf()) { it.timeBucket }
+                                                            verifiedBuckets
+                                                                .filter { it.timeBucket in assetResult.successfulBucketIds && it.count > 0 }
+                                                                .mapTo(linkedSetOf()) { it.timeBucket }
+                                                        }
                                                         val isComplete = mosaicResult.failedBucketIds.isEmpty() &&
                                                             mosaicResult.isCompleteFor(
                                                                 expectedBucketIds = positiveCountBuckets,
                                                                 requiredGroupSizes = TIMELINE_MOSAIC_PRECOMPUTE_GROUP_SIZES
                                                             )
                                                         if (!isComplete) {
-                                                            coldSync.finish(token, ConnectionUiMessage.NoConnectionToServer)
-                                                            _uiConfig.update { it.copy(isSyncing = false) }
+                                                            failColdMosaic(token, sessionStamp)
                                                             log.d {
                                                                 "Timeline cold sync finished with mosaicFailed=<redacted> " +
                                                                         "missingGeometry=<redacted>"
@@ -2616,6 +2612,7 @@ class TimelineViewModel(
                                                         val completed = finishColdSync(token, assetResult.successfulBucketIds) {
                                                             publishColdSyncResult(
                                                                 result = mosaicResult,
+                                                                verifiedEmptyCatalog = buckets.isEmpty(),
                                                                 primaryGroupSize = coldConfig.groupSize,
                                                                 columnCount = coldConfig.mosaicColumnCount,
                                                                 families = coldConfig.viewConfig.mosaicFamilies,
@@ -2626,10 +2623,9 @@ class TimelineViewModel(
                                                             log.d { "Timeline cold sync finished successfully buckets=<redacted>" }
                                                         }
                                                     },
-                                                    onFailure = { e ->
+                                                    onFailure = {
                                                         log.e { "Failed cold Timeline Mosaic prepare" }
-                                                        coldSync.finish(token, ConnectionUiMessage.NoConnectionToServer)
-                                                        _uiConfig.update { it.copy(isSyncing = false) }
+                                                        failColdMosaic(token, sessionStamp)
                                                     }
                                                 )
                                             }
@@ -2713,6 +2709,13 @@ class TimelineViewModel(
                 }
             }
         }
+    }
+
+    private suspend fun failColdMosaic(token: Long, sessionStamp: SessionOperationStamp) {
+        coldSync.finish(token, TimelineUiMessage.MosaicLayoutFailed)
+        _uiConfig.update { it.copy(isSyncing = false) }
+        requestPersistedBucketGeometryForCachedBuckets(sessionStamp, onlyIfIdle = true)
+        requestVisibleTimelineMosaicCacheRead(sessionStamp)
     }
 
     private suspend fun finishColdSync(
@@ -2833,7 +2836,7 @@ class TimelineViewModel(
             pendingScrollbarDragRefreshBuckets.removeAll(removedBuckets)
             materializationOwners.keys.removeAll(removedBuckets)
         }
-        val invalidGeometryBuckets = staleBuckets + removedBuckets
+        val invalidGeometryBuckets = removedBuckets
         if (invalidGeometryBuckets.isNotEmpty()) {
             mutateTimelineRuntime {
                 invalidatePreparedSkeletonBucketsLocked(
@@ -3021,7 +3024,7 @@ class TimelineViewModel(
         val generation = expectedGeneration ?: currentBucketAssetGeneration(timeBucket)
         val origin = cacheOriginIfCurrent(timeBucket, generation) ?: return null
         bucketAssetsCache.getCurrent(timeBucket, generation)?.let { return it }
-        val fetched = getBucketAssetsUseCase(timeBucket)
+        val fetched = getBucketAssetsUseCase.verifiedSnapshot(timeBucket)?.assets ?: return null
         return bucketAssetsCache.putIfCurrent(origin, fetched)?.installedEntry?.assets
             ?: bucketAssetsCache.getCurrent(timeBucket, generation)
     }
@@ -3601,7 +3604,7 @@ class TimelineViewModel(
             .filter { bucket ->
                 bucket.timeBucket in knownBuckets &&
                         bucket.timeBucket !in data.failedBuckets &&
-                        (assetsForRender(bucket.timeBucket)?.size ?: bucket.count) > 0
+                        bucket.count > 0
             }
             .mapTo(linkedSetOf()) { it.timeBucket }
     }
@@ -3670,6 +3673,8 @@ class TimelineViewModel(
             rowHeightBounds = config.rowHeightBounds,
             isLoading = config.isLoading,
             isSourceReady = data.isSourceReady,
+            hasVerifiedCatalog = data.hasVerifiedCatalog,
+            hasPendingMonths = data.hasPendingMonths,
             error = config.error,
             displayItems = displayItems,
             displayIndex = displayIndex,
@@ -3685,7 +3690,10 @@ class TimelineViewModel(
             bannerSuccess = config.bannerSuccess,
             lastSyncedAt = config.lastSyncedAt,
             isSyncing = config.isSyncing
-        ).also { lastBuiltTimelineState = it }
+        ).also {
+            lastBuiltTimelineState = it
+            lastBuiltFingerprints = data.verifiedFingerprints
+        }
     }
 
     // Never expose an estimated cached layout: keep the last layout until the exact skeleton loads.
@@ -3694,9 +3702,19 @@ class TimelineViewModel(
         config: UiConfig,
         skeleton: TimelineSkeletonState
     ): TimelineState =
-        lastBuiltTimelineState?.copy(
+        lastBuiltTimelineState?.takeIf { previous ->
+            if (previous.pageIndex.totalPages == 0 && data.buckets.any { it.count > 0 }) {
+                return@takeIf false
+            }
+            (previous.buckets.isNotEmpty() || data.buckets.isEmpty()) && previous.buckets.all { bucket ->
+                val key = bucket.timeBucket
+                key in data.verifiedFingerprints && data.verifiedFingerprints[key] == lastBuiltFingerprints[key]
+            }
+        }?.copy(
             isLoading = config.isLoading,
             isSourceReady = data.isSourceReady,
+            hasVerifiedCatalog = data.hasVerifiedCatalog,
+            hasPendingMonths = data.hasPendingMonths,
             error = config.error,
             bannerError = config.bannerError,
             bannerSuccess = config.bannerSuccess,
@@ -3708,7 +3726,10 @@ class TimelineViewModel(
             rowHeightBounds = config.rowHeightBounds,
             isLoading = skeleton.status != TimelineSkeletonLoadStatus.Failed && _buildError.value == null,
             isSourceReady = data.isSourceReady,
+            hasVerifiedCatalog = data.hasVerifiedCatalog,
+            hasPendingMonths = data.hasPendingMonths,
             error = config.error,
+            pageIndex = pageIndexForState(data),
             buckets = data.buckets,
             viewConfig = config.viewConfig,
             bannerError = config.bannerError,
@@ -3734,7 +3755,7 @@ class TimelineViewModel(
                 val assets = assetsForRender(bucket.timeBucket)
                 TimelinePageBucketKey(
                     timeBucket = bucket.timeBucket,
-                    count = assets?.size ?: bucket.count,
+                    count = bucket.count,
                     assetRevision = data.assetRevisionFor(bucket.timeBucket),
                     materializationRevision = data.materializationRevisionFor(bucket.timeBucket),
                     loaded = assets != null
@@ -3755,8 +3776,8 @@ class TimelineViewModel(
         var start = 0
         for (bucket in buckets) {
             starts.add(start)
-            val assets = assetsForRender(bucket.timeBucket)
-            val count = assets?.size ?: bucket.count
+            val count = bucket.count
+            val assets = assetsForRender(bucket.timeBucket)?.takeIf { it.size == count }
             counts.add(count)
             assets?.forEachIndexed { index, asset ->
                 assetIndexes[asset.id] = start + index
@@ -5056,21 +5077,22 @@ class TimelineViewModel(
             timelineGeometryReady = timelineGeometryReady.value,
             requiredBuckets = expectedSkeletonBuckets(_bucketData.value)
         )
-        if (skeletonFailed) failed = true
         _uiConfig.update {
             it.copy(
                 isSyncing = false,
-                bannerError = if (failed) ConnectionUiMessage.CannotConnectToServer else null,
-                bannerSuccess = if (!failed && hadBannerError) ConnectionUiMessage.ConnectedToServer else null
+                bannerError = if (failed) {
+                    ConnectionUiMessage.CannotConnectToServer
+                } else {
+                    it.bannerError as? TimelineUiMessage
+                },
+                bannerSuccess = if (!failed && !skeletonFailed && hadBannerError) ConnectionUiMessage.ConnectedToServer else null
             )
-        }
-        if (skeletonFailed && lastBuiltTimelineState == null) {
-            _buildError.value = ConnectionUiMessage.CannotConnectToServer
         }
     }
 
     private suspend fun publishColdSyncResult(
         result: TimelineMosaicPrecomputeResult,
+        verifiedEmptyCatalog: Boolean,
         primaryGroupSize: TimelineGroupSize,
         columnCount: Int,
         families: Set<MosaicTemplateFamily>,
@@ -5090,7 +5112,8 @@ class TimelineViewModel(
             primaryGroupSize = primaryGroupSize,
             columnCount = columnCount,
             families = families,
-            geometryRequest = geometryRequest
+            geometryRequest = geometryRequest,
+            verifiedEmptyCatalog = verifiedEmptyCatalog
         )
     }
 
@@ -5307,7 +5330,7 @@ class TimelineViewModel(
             assetRevisions = data.assetRevisions
         )
         if (restored) {
-            _buildError.value = null
+            clearMosaicLayoutError()
         }
         return restored
     }
@@ -5339,7 +5362,7 @@ class TimelineViewModel(
                         if (generation != skeletonLoadGeneration) return@mutateTimelineRuntime activeConfig to null
                         val identity = timelineSkeletonIdentity(activeConfig) ?: run {
                             timelineGeometryReady.value = true
-                            _buildError.value = null
+                            clearMosaicLayoutError()
                             handledCompletionLocked = true
                             return@mutateTimelineRuntime activeConfig to null
                         }
@@ -5355,7 +5378,7 @@ class TimelineViewModel(
                             generationSnapshot = currentGenerationSnapshot
                         )
                         if (origin == null) {
-                            _buildError.value = null
+                            clearMosaicLayoutError()
                             handledCompletionLocked = true
                         }
                         activeConfig to origin
@@ -5396,7 +5419,7 @@ class TimelineViewModel(
                     val repairOrigin = mutateTimelineRuntime {
                         if (generation != skeletonLoadGeneration) return@mutateTimelineRuntime null
                         val data = _bucketData.value
-                        if (!data.isSourceReady && persistedReadsEmpty) return@mutateTimelineRuntime null
+                        if (!data.hasVerifiedCatalog && persistedReadsEmpty) return@mutateTimelineRuntime null
                         val expectedBuckets = expectedSkeletonBuckets(data)
                         val missingBuckets = expectedBuckets.filterTo(linkedSetOf()) { bucket ->
                             primaryReadSkeletons?.containsKey(bucket) != true ||
@@ -5477,7 +5500,7 @@ class TimelineViewModel(
                         val data = _bucketData.value
                         val currentGenerationSnapshot = runtimeStateStore.generationSnapshot()
                         val activeIdentity = timelineSkeletonIdentity(_uiConfig.value)
-                        if (!data.isSourceReady && persistedReadsEmpty) {
+                        if (!data.hasVerifiedCatalog && persistedReadsEmpty) {
                             handledCompletionLocked = true
                             return@mutateTimelineRuntime
                         }
@@ -5496,7 +5519,7 @@ class TimelineViewModel(
                         )
                         handledCompletionLocked = true
                         if (completed) {
-                            _buildError.value = null
+                            clearMosaicLayoutError()
                         } else if (activeIdentity == identity &&
                             currentGenerationSnapshot.globalGeneration == origin.globalGeneration
                         ) {
@@ -5553,17 +5576,28 @@ class TimelineViewModel(
             return
         }
         if (lastBuiltTimelineState == null) {
-            _buildError.value = ConnectionUiMessage.CannotConnectToServer
+            _buildError.value = TimelineUiMessage.MosaicLayoutFailed
         } else {
             _uiConfig.update { config ->
                 if (config.bannerError != null) {
                     config
                 } else {
                     config.copy(
-                        bannerError = ConnectionUiMessage.CannotConnectToServer,
+                        bannerError = TimelineUiMessage.MosaicLayoutFailed,
                         bannerSuccess = null
                     )
                 }
+            }
+        }
+    }
+
+    private fun clearMosaicLayoutError() {
+        _buildError.value = null
+        _uiConfig.update { config ->
+            if (config.bannerError == TimelineUiMessage.MosaicLayoutFailed) {
+                config.copy(bannerError = null)
+            } else {
+                config
             }
         }
     }
@@ -5637,7 +5671,7 @@ class TimelineViewModel(
                         currentAssetRevisions = data.assetRevisions
                     )
                     if (completed) {
-                        _buildError.value = null
+                        clearMosaicLayoutError()
                     }
                     timelineSkeletonIdentity(_uiConfig.value) == identity &&
                         !timelineGeometryReady.value &&
@@ -5672,7 +5706,8 @@ class TimelineViewModel(
         originStamp: TimelineMosaicPublishStamp? = null,
         originConfig: ActiveMosaicConfig? = null,
         originAssetRevisions: Map<String, Int> = assetRevisions,
-        sessionStamp: SessionOperationStamp? = null
+        sessionStamp: SessionOperationStamp? = null,
+        verifiedEmptyCatalog: Boolean = false
     ) {
         val summariesByGroup = result.resolvedBucketGeometrySummariesByGroup(primaryGroupSize)
         val sectionSummariesByGroup = result.resolvedSectionGeometrySummariesByGroup(primaryGroupSize)
@@ -5703,7 +5738,10 @@ class TimelineViewModel(
                 }
                 val data = _bucketData.value
                 val requiredBuckets = expectedSkeletonBuckets(data)
-                if (emptyResult && !(data.isSourceReady && data.buckets.isEmpty() && requiredBuckets.isEmpty())) {
+                // A successful empty cold catalog can arrive before its Room observation.
+                if (emptyResult && !verifiedEmptyCatalog &&
+                    (!data.hasVerifiedCatalog || data.hasPendingMonths || data.buckets.isNotEmpty())
+                ) {
                     return@mutateTimelineRuntime emptySet()
                 }
                 val activeIdentity = timelineSkeletonIdentity(_uiConfig.value)
@@ -5720,7 +5758,7 @@ class TimelineViewModel(
                     isSourceReady = data.isSourceReady
                 )
                 if (timelineGeometryReady.value) {
-                    _buildError.value = null
+                    clearMosaicLayoutError()
                 }
                 if (activeIdentity != null &&
                     activeIdentity.columnCount == columnCount &&

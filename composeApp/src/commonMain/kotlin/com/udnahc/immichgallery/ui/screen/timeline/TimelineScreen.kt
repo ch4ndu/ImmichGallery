@@ -30,6 +30,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -84,6 +85,8 @@ import com.udnahc.immichgallery.ui.component.SuccessBanner
 import com.udnahc.immichgallery.ui.component.photoGridDisplayItemContentType
 import com.udnahc.immichgallery.ui.component.localizedMonthName
 import com.udnahc.immichgallery.ui.model.ConnectionUiMessage
+import com.udnahc.immichgallery.ui.model.TimelineUiMessage
+import com.udnahc.immichgallery.ui.model.UiMessage
 import com.udnahc.immichgallery.ui.model.asText
 import com.udnahc.immichgallery.ui.theme.Dimens
 import com.udnahc.immichgallery.ui.util.desktopGridZoom
@@ -95,13 +98,16 @@ import immichgallery.composeapp.generated.resources.Res
 import immichgallery.composeapp.generated.resources.date_group_day
 import immichgallery.composeapp.generated.resources.date_group_month
 import immichgallery.composeapp.generated.resources.loading_timeline
+import immichgallery.composeapp.generated.resources.timeline_empty
 import immichgallery.composeapp.generated.resources.timeline_failed_tap_retry
+import immichgallery.composeapp.generated.resources.timeline_unverified_months
 import immichgallery.composeapp.generated.resources.timeline_unknown_date
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.datetime.LocalDate
 import org.jetbrains.compose.resources.stringResource
@@ -147,6 +153,9 @@ fun TimelineScreen(
     val state by viewModel.state.collectAsState()
     val isBuilding by viewModel.isBuilding.collectAsState()
     val buildError by viewModel.buildError.collectAsState()
+    val skeletonStatus by remember(viewModel) {
+        viewModel.timelineSkeleton.map { it.status }.distinctUntilChanged()
+    }.collectAsState(initial = viewModel.timelineSkeleton.value.status)
     val listState = rememberLazyListState()
     val dismissScope = rememberCoroutineScope()
     val refresh = remember(viewModel) { viewModel::refreshAll }
@@ -185,7 +194,7 @@ fun TimelineScreen(
     }
 
     // First-launch building screen (bypasses debounced state pipeline)
-    if (isBuilding) {
+    if (isBuilding && !state.hasVerifiedCatalog) {
         TimelineColdSyncLoading(
             loadingText = stringResource(Res.string.loading_timeline),
             mosaicColumnCount = state.viewConfig.mosaicColumnCount,
@@ -193,13 +202,33 @@ fun TimelineScreen(
         )
         return
     }
-    if (buildError != null) {
+    val connectionError = buildError as? ConnectionUiMessage
+    val coldError = connectionError ?: buildError?.takeIf { it == TimelineUiMessage.CacheLoadFailed }
+    if (coldError != null && !state.hasVerifiedCatalog) {
         LoadingErrorContent(
             isLoading = false,
-            error = buildError?.asText(),
+            error = coldError.asText(),
             onRetry = refresh
         ) {}
         return
+    }
+    if (state.hasVerifiedCatalog && state.viewConfig.mosaicEnabled && state.viewConfig.cacheMosaicResults &&
+        skeletonStatus == TimelineSkeletonLoadStatus.Failed && state.pageIndex.totalPages > 0 &&
+        state.displayItems.none { it is RowItem || it is MosaicBandItem || it is PhotoItem }
+    ) {
+        LoadingErrorContent(
+            isLoading = false,
+            error = TimelineUiMessage.MosaicLayoutFailed.asText(),
+            onRetry = viewModel::retryMosaicLayout
+        ) {}
+        return
+    }
+
+    val coldBanner = when {
+        connectionError != null && state.hasVerifiedCatalog -> connectionError
+        state.bannerError is ConnectionUiMessage -> null
+        buildError == TimelineUiMessage.CacheLoadFailed -> buildError
+        else -> null
     }
 
     PhotoOverlayHost(
@@ -222,7 +251,7 @@ fun TimelineScreen(
             // composed behind the overlay so drag-to-dismiss reveals it.
             // Per-cell AVs in ThumbnailCell drive the shared-element animation.
             TimelineContent(
-                state = state,
+                state = if (coldBanner == null) state else state.copy(bannerError = coldBanner),
                 listState = listState,
                 showOverlay = showOverlay,
                 transitionAssetId = transitionAssetId,
@@ -240,7 +269,10 @@ fun TimelineScreen(
                 onRetryBucket = viewModel::retryBucket,
                 onPhotoClick = onPhotoClick,
                 onRetry = refresh,
-                onDismissBannerError = viewModel::dismissBannerError,
+                onDismissBannerError = {
+                    if (coldBanner != null) viewModel.dismissColdFailure(coldBanner)
+                    else state.bannerError?.let(viewModel::dismissBannerError)
+                },
                 onDismissBannerSuccess = viewModel::dismissBannerSuccess,
                 sharedTransitionScope = this,
             )
@@ -376,7 +408,7 @@ fun TimelineContent(
     }
 
     LoadingErrorContent(
-        isLoading = state.isLoading && displayItems.isEmpty(),
+        isLoading = state.isLoading && displayItems.isEmpty() && !state.hasPendingMonths,
         error = if (displayItems.isEmpty()) state.error else null,
         onRetry = onRetry
     ) {
@@ -549,6 +581,30 @@ fun TimelineContent(
                             onPhotoClick = onPhotoClick,
                             onRetryBucket = onRetryBucket,
                             sharedTransitionScope = sharedTransitionScope
+                        )
+                    }
+
+                    if (!showOverlay && state.hasPendingMonths) {
+                        Surface(
+                            modifier = Modifier.align(Alignment.BottomCenter).padding(
+                                bottom = Dimens.bottomBarHeight + navBarPadding + Dimens.largeSpacing
+                            ),
+                            shape = MaterialTheme.shapes.medium,
+                            color = MaterialTheme.colorScheme.surfaceContainer
+                        ) {
+                            Text(
+                                text = stringResource(Res.string.timeline_unverified_months),
+                                modifier = Modifier.padding(Dimens.largeSpacing),
+                                style = MaterialTheme.typography.bodyMedium
+                            )
+                        }
+                    } else if (!showOverlay && state.hasVerifiedCatalog && !state.isLoading &&
+                        state.pageIndex.totalPages == 0
+                    ) {
+                        Text(
+                            text = stringResource(Res.string.timeline_empty),
+                            modifier = Modifier.align(Alignment.Center),
+                            style = MaterialTheme.typography.bodyMedium
                         )
                     }
 
@@ -803,7 +859,7 @@ private fun TimelineOverlayChrome(
     displayIndex: TimelineDisplayIndex,
     sectionLabelsByKey: Map<String, AssetGroupDisplayLabel>,
     statusBarPadding: Dp,
-    bannerError: ConnectionUiMessage?,
+    bannerError: UiMessage?,
     bannerSuccess: ConnectionUiMessage?,
     lastSyncedAt: Long?,
     onDismissBannerError: () -> Unit,

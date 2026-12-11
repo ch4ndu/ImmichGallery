@@ -43,7 +43,7 @@ For a new persisted cache entity or schema change:
 - Add or update repository behavior in `data/repository/`; repositories wrap `ImmichApiService`, Room DAOs, and settings.
 - Add mapper functions in `domain/model/Mappers.kt` or the relevant domain model file for API to entity, entity to domain, and API to domain conversion.
 - Update `AppDatabase.kt` entities, DAO accessors, and version.
-- Because this database is cache-only, platform builders may keep `fallbackToDestructiveMigration(true)` unless the data becomes durable user data.
+- Register the shared migration in each platform builder and verify the upgrade with a populated cache. Follow the [Room cache rules](data-cache-time.md#room-cache) for the data each upgrade must preserve.
 - Register repositories in `di/AppModule.kt`.
 
 ## Domain And ViewModels
@@ -117,6 +117,10 @@ For a new persisted cache entity or schema change:
   up-to-date checks own that decision.
 
 ## Verification
+
+For changes to desktop image dependencies, check the JVM main and test runtime
+classpaths and the optimized package. Exercise a thumbnail and zoom in both
+directions using isolated synthetic media in that package.
 
 ### Delegated runtime visibility
 

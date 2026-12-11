@@ -41,6 +41,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -80,6 +81,7 @@ import coil3.request.crossfade
 import com.github.panpf.zoomimage.CoilZoomAsyncImage
 import com.github.panpf.zoomimage.rememberCoilZoomState
 import com.udnahc.immichgallery.LocalAppActive
+import com.udnahc.immichgallery.canDrawGalleryImages
 import com.udnahc.immichgallery.domain.model.Asset
 import com.udnahc.immichgallery.domain.model.AssetType
 import com.udnahc.immichgallery.domain.model.SlideshowMotion
@@ -369,7 +371,8 @@ private fun StillAssetPage(
     onZoomStateChanged: ((Boolean) -> Unit)?
 ) {
     val zoomState = rememberCoilZoomState()
-    var imageLoadState by remember(asset.originalUrl) {
+    val environment = thumbnailEnvironment()
+    var imageLoadState by remember(asset.id, asset.originalUrl, environment.ownerEpoch, environment.loader) {
         mutableStateOf(StillImageLoadState(url = asset.originalUrl))
     }
     val isZoomed by remember(zoomState) {
@@ -775,9 +778,18 @@ private fun ThumbnailImageLayer(
     drawImage: Boolean
 ) {
     Box(modifier = modifier.fillMaxSize()) {
-        if (drawImage && LocalAppActive.current) {
+        if (drawImage && canDrawGalleryImages) {
             val source = asset.thumbnailSource()
-            val displayed = LocalThumbnailPresentation.current?.presented(source)
+            val environment = thumbnailEnvironment()
+            val presentation = LocalThumbnailPresentation.current
+            var accepted by remember(source, environment.ownerEpoch, environment.loader, presentation) {
+                mutableStateOf<DisplayedThumbnail?>(null)
+            }
+            val presented = if (LocalAppActive.current && environment.loader != null) {
+                presentation?.presented(source)
+            } else null
+            if (presented != null) SideEffect { accepted = presented }
+            val displayed = presented ?: accepted
             if (displayed != null) {
                 ThumbnailBitmap(displayed.image, asset.fileName, ContentScale.Fit, Modifier.matchParentSize())
             } else {
@@ -1031,6 +1043,8 @@ private fun ImageContent(
     val environment = thumbnailEnvironment()
     val loader = environment.loader
     val presentation = LocalThumbnailPresentation.current
+    val canDraw = canDrawGalleryImages
+    val isActive = LocalAppActive.current
     val sizes = rememberUpdatedState(environment.sizes)
     val imageRequest = remember(context, url, thumbnailSource, presentation, loader, loadState.retryNonce) {
         loadState.imageRequest(context) {
@@ -1039,34 +1053,44 @@ private fun ImageContent(
         }
     }
 
+    var hasAcceptedImage by remember(thumbnailSource, imageRequest, environment.ownerEpoch, loader, canDraw) {
+        mutableStateOf(false)
+    }
+
     if (loadState.hasError) {
         ErrorState(
             message = stringResource(Res.string.detail_failed_image),
             onRetry = { onLoadStateChanged { current -> current.retry(url) } }
         )
-    } else if (LocalAppActive.current && loader != null) {
-        CoilZoomAsyncImage(
-            imageLoader = loader,
-            model = imageRequest,
-            contentDescription = null,
-            modifier = modifier.fillMaxSize(),
-            zoomState = zoomState,
-            scrollBar = null,
-            onLoading = {
-                onLoadStateChanged { current ->
-                    current.markLoadingOrSuccess(requestIdentity)
-                }
-            },
-            onSuccess = {
-                onLoadStateChanged { current ->
-                    current.markLoadingOrSuccess(requestIdentity)
-                }
-            },
-            onError = {
-                onLoadStateChanged { current -> current.markError(requestIdentity) }
-            },
-            onTap = { onTap() }
-        )
+    } else if (canDraw && loader != null && (isActive || hasAcceptedImage)) {
+        // Keep the successful painter and its zoom mounted across focus-only changes.
+        // An unfinished or replacement request still needs foreground admission.
+        key(thumbnailSource, url, environment.ownerEpoch, loader) {
+            CoilZoomAsyncImage(
+                imageLoader = loader,
+                model = imageRequest,
+                contentDescription = null,
+                modifier = modifier.fillMaxSize(),
+                zoomState = zoomState,
+                scrollBar = null,
+                onLoading = {
+                    hasAcceptedImage = false
+                    onLoadStateChanged { current ->
+                        current.markLoadingOrSuccess(requestIdentity)
+                    }
+                },
+                onSuccess = {
+                    hasAcceptedImage = true
+                    onLoadStateChanged { current ->
+                        current.markLoadingOrSuccess(requestIdentity)
+                    }
+                },
+                onError = {
+                    onLoadStateChanged { current -> current.markError(requestIdentity) }
+                },
+                onTap = { onTap() }
+            )
+        }
     } else {
         Box(
             modifier.fillMaxSize()

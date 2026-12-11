@@ -61,9 +61,10 @@ fun main() {
                         AppLifecycle.setForeground(window.isFocused)
                         onDispose { window.removeWindowFocusListener(listener) }
                     }
-                    DesktopWindowEnvironment(window, windowState) {
+                    DesktopWindowEnvironment(window, windowState) { fullscreen ->
                         CompositionLocalProvider(
                             LocalViewModelStoreOwner provides owner,
+                            LocalLibraryWindowVisible provides fullscreen.isWindowVisibleAndNotMinimized,
                             LocalSlideshowWindowHost provides host::launch
                         ) { App() }
                     }

@@ -1,5 +1,8 @@
 package com.udnahc.immichgallery.ui.screen.timeline
 
+import androidx.lifecycle.viewModelScope
+import androidx.room.execSQL
+import androidx.room.useWriterConnection
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.height
@@ -9,11 +12,14 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Button
 import androidx.compose.material3.Text
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.captureToImage
@@ -21,6 +27,11 @@ import androidx.compose.ui.test.isDialog
 import androidx.compose.ui.graphics.toAwtImage
 import java.io.File
 import javax.imageio.ImageIO
+import com.udnahc.immichgallery.LocalAppActive
+import com.udnahc.immichgallery.data.repository.ServerConfigRepository
+import com.udnahc.immichgallery.data.repository.TimelineRepository
+import com.udnahc.immichgallery.data.repository.TimelineUpgradeFixture
+import com.udnahc.immichgallery.ui.navigation.MainScreen
 import com.udnahc.immichgallery.ui.navigation.TopBarOverlay
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasText
@@ -30,11 +41,20 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.unit.dp
 import com.udnahc.immichgallery.domain.model.AssetGroupDisplayLabel
+import com.udnahc.immichgallery.domain.model.MosaicBandItem
+import com.udnahc.immichgallery.domain.model.RowItem
 import com.udnahc.immichgallery.domain.model.TimelineBucket
 import com.udnahc.immichgallery.domain.model.TimelineDateTarget
 import com.udnahc.immichgallery.domain.model.TimelineDisplayIndex
 import com.udnahc.immichgallery.domain.model.TimelinePageIndex
+import com.udnahc.immichgallery.domain.model.ViewConfig
+import com.udnahc.immichgallery.ui.model.ConnectionUiMessage
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.job
+import kotlinx.coroutines.runBlocking
+import org.koin.compose.KoinIsolatedContext
+import org.koin.compose.viewmodel.koinViewModel
 import kotlinx.datetime.LocalDate
 import org.junit.Rule
 import org.junit.Test
@@ -99,6 +119,379 @@ class TimelineDateNavigationUiTest {
                     }
                 }
             }
+        }
+    }
+
+    @Test
+    fun offlinePartialTimelineKeepsTheCachedAlbumReachableFromTheShell() {
+        TimelineUpgradeFixture().use { fixture ->
+            runBlocking { fixture.verifyPartialTimeline() }
+            fixture.online = false
+            fixture.reopen()
+            var mounted by mutableStateOf(true)
+            var openedAlbum: String? = null
+            compose.setContent {
+                if (mounted) {
+                    KoinIsolatedContext(fixture.graph) {
+                        CompositionLocalProvider(LocalAppActive provides false) {
+                            MaterialTheme {
+                                MainScreen(
+                                    onAlbumClick = { openedAlbum = it },
+                                    onPersonClick = { _, _ -> },
+                                    onFavoritesClick = {},
+                                    onMemoriesClick = {},
+                                    onLogout = {}
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            try {
+                val pendingText = "Some Timeline months are unavailable until they sync."
+                compose.waitUntil(timeoutMillis = 5_000) {
+                    compose.onAllNodes(hasText(pendingText)).fetchSemanticsNodes().isNotEmpty()
+                }
+                compose.onNodeWithText(pendingText).assertIsDisplayed()
+                val connectionError = hasText("No connection to server", substring = true)
+                compose.waitUntil(timeoutMillis = 5_000) {
+                    compose.onAllNodes(connectionError).fetchSemanticsNodes().isNotEmpty()
+                }
+                compose.onNode(connectionError).assertIsDisplayed()
+                compose.waitUntil(timeoutMillis = 5_000) {
+                    compose.onAllNodes(hasText("January 2026")).fetchSemanticsNodes().isNotEmpty()
+                }
+                compose.onNodeWithContentDescription("People").assertIsDisplayed()
+                val selectAlbums = assertNotNull(
+                    compose.onNodeWithContentDescription("Albums")
+                        .fetchSemanticsNode().config[SemanticsActions.OnClick].action
+                )
+                compose.runOnUiThread { assertTrue(selectAlbums()) }
+                compose.waitUntil(timeoutMillis = 5_000) {
+                    compose.onAllNodes(hasText("Cached album")).fetchSemanticsNodes().isNotEmpty()
+                }
+                val openAlbum = assertNotNull(
+                    compose.onNodeWithText("Cached album")
+                        .fetchSemanticsNode().config[SemanticsActions.OnClick].action
+                )
+                compose.runOnUiThread { assertTrue(openAlbum()) }
+                compose.runOnIdle { assertEquals("cached-album", openedAlbum) }
+            } finally {
+                compose.runOnIdle { mounted = false }
+                compose.waitForIdle()
+            }
+        }
+    }
+
+    @Test
+    fun firstMosaicLayoutFailureOffersRetryAndRecoversOffline() {
+        val month = "2026-01"
+        TimelineUpgradeFixture().use { fixture ->
+            fixture.catalog = """[{"timeBucket":"$month","count":2}]"""
+            runBlocking {
+                val timeline = fixture.graph.koin.get<TimelineRepository>()
+                timeline.syncBuckets().getOrThrow()
+                timeline.syncBucketAssets(month).getOrThrow()
+                timeline.markColdTimelineSyncComplete()
+            }
+            checkOfflineMosaicLayoutRetry(fixture, month)
+        }
+    }
+
+    @Test
+    fun verifiedEmptyMonthDoesNotHideMosaicRetryWhenPendingMonthVerifies() {
+        checkMosaicRetryAfterEmptyMonth()
+    }
+
+    @Test
+    fun localMosaicRetryPreservesServerRefreshError() {
+        checkMosaicRetryAfterEmptyMonth(preserveServerError = true)
+    }
+
+    private fun checkMosaicRetryAfterEmptyMonth(preserveServerError: Boolean = false) {
+        val emptyMonth = "2026-02"
+        val populatedMonth = "2026-01"
+        TimelineUpgradeFixture().use { fixture ->
+            fixture.catalog = """[{"timeBucket":"$emptyMonth","count":0}]"""
+            runBlocking {
+                val timeline = fixture.graph.koin.get<TimelineRepository>()
+                timeline.syncBuckets().getOrThrow()
+                timeline.syncBucketAssets(emptyMonth).getOrThrow()
+                timeline.markColdTimelineSyncComplete()
+            }
+
+            checkOfflineMosaicLayoutRetry(fixture, populatedMonth, preserveServerError) { model ->
+                val empty = "No photos or videos in Timeline"
+                val pending = "Some Timeline months are unavailable until they sync."
+                compose.waitUntil(timeoutMillis = 10_000) {
+                    val state = model.state.value
+                    state.lastSyncedAt != null && !state.isSyncing &&
+                        model.timelineSkeleton.value.status == TimelineSkeletonLoadStatus.Loaded &&
+                        compose.onAllNodes(hasText(empty)).fetchSemanticsNodes().isNotEmpty()
+                }
+                compose.onNodeWithText(empty).assertIsDisplayed()
+
+                if (preserveServerError) {
+                    val serverError = hasText("Cannot connect to server", substring = true)
+                    compose.runOnIdle { model.refreshAll() }
+                    compose.waitUntil(timeoutMillis = 10_000) {
+                        !model.state.value.isSyncing &&
+                            compose.onAllNodes(serverError).fetchSemanticsNodes().isNotEmpty()
+                    }
+                    compose.onNode(serverError).assertIsDisplayed()
+                    assertEquals(TimelineSkeletonLoadStatus.Loaded, model.timelineSkeleton.value.status)
+                }
+
+                fixture.online = true
+                try {
+                    val timeline = fixture.graph.koin.get<TimelineRepository>()
+                    fixture.catalog = """[
+                        {"timeBucket":"$emptyMonth","count":0},
+                        {"timeBucket":"$populatedMonth","count":2}
+                    ]"""
+                    runBlocking { timeline.syncBuckets().getOrThrow() }
+                    compose.waitUntil(timeoutMillis = 5_000) {
+                        val state = model.state.value
+                        state.hasPendingMonths && state.pageIndex.totalPages == 0 &&
+                            state.buckets.singleOrNull()?.timeBucket == emptyMonth &&
+                            compose.onAllNodes(hasText(pending)).fetchSemanticsNodes().isNotEmpty() &&
+                            compose.onAllNodes(hasText("February 2026")).fetchSemanticsNodes().isNotEmpty()
+                    }
+                    compose.onNodeWithText(pending).assertIsDisplayed()
+                    assertTrue(compose.onAllNodes(hasText(empty)).fetchSemanticsNodes().isEmpty())
+
+                    runBlocking { timeline.syncBucketAssets(populatedMonth).getOrThrow() }
+                } finally {
+                    fixture.online = false
+                }
+                compose.waitUntil(timeoutMillis = 10_000) {
+                    val state = model.state.value
+                    // The blocking screen can show the failure before the grid's debounced banner is published.
+                    !state.hasPendingMonths && state.bannerError != null &&
+                        model.timelineSkeleton.value.status == TimelineSkeletonLoadStatus.Failed
+                }
+            }
+        }
+    }
+
+    private fun checkOfflineMosaicLayoutRetry(
+        fixture: TimelineUpgradeFixture,
+        month: String,
+        preserveServerError: Boolean = false,
+        beforeFailure: (TimelineViewModel) -> Unit = {}
+    ) {
+        fixture.online = false
+        fixture.reopen()
+        fixture.graph.koin.get<ServerConfigRepository>().setViewConfig(ViewConfig())
+        runBlocking {
+            fixture.database.useWriterConnection { writer ->
+                writer.execSQL(
+                    """CREATE TRIGGER reject_first_mosaic_layout BEFORE INSERT ON timeline_bucket_geometry
+                        BEGIN SELECT RAISE(ABORT, 'test Mosaic write failure'); END"""
+                )
+            }
+        }
+
+        withMountedTimeline(fixture) { model ->
+            beforeFailure(model)
+
+            val error = "Failed to prepare Mosaic cache"
+            compose.waitUntil(timeoutMillis = 10_000) {
+                compose.onAllNodes(hasText(error)).fetchSemanticsNodes().isNotEmpty()
+            }
+            compose.onNodeWithText(error).assertIsDisplayed()
+            compose.onNodeWithText("Retry").assertIsDisplayed()
+            assertTrue(compose.onAllNodes(hasText("No photos or videos in Timeline")).fetchSemanticsNodes().isEmpty())
+            compose.runOnIdle {
+                assertEquals(2, model.state.value.pageIndex.totalPages)
+                assertEquals(TimelineSkeletonLoadStatus.Failed, model.timelineSkeleton.value.status)
+            }
+
+            runBlocking {
+                fixture.database.useWriterConnection { writer ->
+                    writer.execSQL("DROP TRIGGER reject_first_mosaic_layout")
+                }
+            }
+            compose.onNodeWithText("Retry").performClick()
+            compose.waitUntil(timeoutMillis = 10_000) {
+                model.state.value.displayItems.any { it is RowItem || it is MosaicBandItem }
+            }
+            compose.waitUntil(timeoutMillis = 5_000) {
+                compose.onAllNodes(hasText("January 2026")).fetchSemanticsNodes().isNotEmpty()
+            }
+            assertEquals(TimelineSkeletonLoadStatus.Loaded, model.timelineSkeleton.value.status)
+            assertEquals(setOf("after", "before"),
+                model.assetsForRender(month).orEmpty().map { it.id }.toSet())
+            val serverError = hasText("Cannot connect to server", substring = true)
+            compose.waitUntil(timeoutMillis = 5_000) {
+                val banner = model.state.value.bannerError
+                val bannerSettled = banner == ConnectionUiMessage.CannotConnectToServer ||
+                    (!preserveServerError && banner == null)
+                bannerSettled && compose.onAllNodes(hasText(error, substring = true)).fetchSemanticsNodes().isEmpty()
+            }
+            if (preserveServerError) {
+                compose.onNode(serverError).assertIsDisplayed()
+            } else {
+                assertTrue(
+                    compose.onAllNodes(serverError).fetchSemanticsNodes().isEmpty(),
+                    "The restored offline grid still displays a server connection failure after local Retry"
+                )
+            }
+            assertTrue(compose.onAllNodes(hasText("Connected to server")).fetchSemanticsNodes().isEmpty())
+        }
+    }
+
+    @Test
+    fun coldUnknownMonthVisibilityShowsCompatibilityErrorAlongsideVerifiedPhotos() {
+        val goodMonth = "2026-01"
+        val incompatibleMonth = "2026-03"
+        TimelineUpgradeFixture(incompatibleMonth = incompatibleMonth).use { fixture ->
+            fixture.catalog = """[
+                {"timeBucket":"$incompatibleMonth","count":1},
+                {"timeBucket":"$goodMonth","count":2}
+            ]"""
+            withMountedTimeline(fixture) { model ->
+                val pending = "Some Timeline months are unavailable until they sync."
+                val compatibilityError = hasText(
+                    "This Immich server returned an incompatible Timeline response",
+                    substring = true
+                )
+                compose.waitUntil(timeoutMillis = 10_000) {
+                    !model.isBuilding.value &&
+                        model.state.value.pageIndex.totalPages == 2 &&
+                        model.state.value.displayItems.any { it is RowItem } &&
+                        compose.onAllNodes(hasText(pending)).fetchSemanticsNodes().isNotEmpty()
+                }
+
+                compose.onNodeWithText(pending).assertIsDisplayed()
+                assertEquals(setOf("after", "before"), model.assetsForRender(goodMonth).orEmpty().map { it.id }.toSet())
+                compose.waitUntil(timeoutMillis = 5_000) {
+                    compose.onAllNodes(compatibilityError).fetchSemanticsNodes().isNotEmpty() ||
+                        compose.onAllNodes(hasText("No connection to server", substring = true))
+                            .fetchSemanticsNodes().isNotEmpty()
+                }
+                compose.onNode(compatibilityError).assertIsDisplayed()
+                compose.onNodeWithContentDescription("Dismiss").performClick()
+                compose.waitUntil(timeoutMillis = 5_000) {
+                    compose.onAllNodes(compatibilityError).fetchSemanticsNodes().isEmpty()
+                }
+                compose.onNodeWithText(pending).assertIsDisplayed()
+                assertEquals(2, model.state.value.pageIndex.totalPages)
+            }
+        }
+    }
+
+    @Test
+    fun coldInvalidCatalogShowsCompatibilityErrorAndKeepsVerifiedPhotos() {
+        TimelineUpgradeFixture().use { fixture ->
+            runBlocking { fixture.verifyPartialTimeline() }
+            fixture.catalog = """[{"timeBucket":"2026-13","count":2}]"""
+            fixture.reopen()
+
+            withMountedTimeline(fixture) { model ->
+                val compatibilityError = hasText(
+                    "This Immich server returned an incompatible Timeline response",
+                    substring = true
+                )
+                compose.waitUntil(timeoutMillis = 10_000) {
+                    model.state.value.displayItems.any { it is RowItem } &&
+                        (compose.onAllNodes(compatibilityError).fetchSemanticsNodes().isNotEmpty() ||
+                            compose.onAllNodes(hasText("No connection to server", substring = true))
+                                .fetchSemanticsNodes().isNotEmpty())
+                }
+                compose.onNode(compatibilityError).assertIsDisplayed()
+                compose.onNodeWithText("Some Timeline months are unavailable until they sync.").assertIsDisplayed()
+                assertEquals(2, model.state.value.pageIndex.totalPages)
+                assertEquals(setOf("after", "before"), model.assetsForRender("2026-01").orEmpty().map { it.id }.toSet())
+            }
+        }
+    }
+
+    @Test
+    fun coldCatalogMarkerWriteFailureShowsCacheErrorAndKeepsVerifiedPhotos() {
+        val month = "2026-01"
+        TimelineUpgradeFixture().use { fixture ->
+            runBlocking { fixture.verifyPartialTimeline() }
+            fixture.catalog = """[{"timeBucket":"2026-03","count":80}]"""
+            fixture.reopen()
+            runBlocking { fixture.rejectMarkerWrites(TimelineRepository.SYNC_SCOPE_TIMELINE_BUCKETS) }
+
+            withMountedTimeline(fixture) { model ->
+                val cacheError = hasText("Failed to load timeline", substring = true)
+                val pending = "Some Timeline months are unavailable until they sync."
+                compose.waitUntil(timeoutMillis = 10_000) {
+                    !model.isBuilding.value && model.state.value.pageIndex.totalPages == 2 &&
+                        model.state.value.displayItems.any { it is RowItem }
+                }
+                compose.waitUntil(timeoutMillis = 5_000) {
+                    compose.onAllNodes(cacheError).fetchSemanticsNodes().isNotEmpty()
+                }
+                compose.onNode(cacheError).assertIsDisplayed()
+                assertTrue(compose.onAllNodes(hasText("No connection to server", substring = true)).fetchSemanticsNodes().isEmpty())
+                compose.onNodeWithText(pending).assertIsDisplayed()
+                assertEquals(setOf("after", "before"), model.assetsForRender(month).orEmpty().map { it.id }.toSet())
+                compose.onNodeWithContentDescription("Dismiss").performClick()
+                compose.waitUntil(timeoutMillis = 5_000) {
+                    compose.onAllNodes(cacheError).fetchSemanticsNodes().isEmpty()
+                }
+                assertEquals(2, model.state.value.pageIndex.totalPages)
+            }
+        }
+    }
+
+    @Test
+    fun firstCatalogMarkerWriteFailureOffersColdRetry() {
+        val month = "2026-01"
+        TimelineUpgradeFixture().use { fixture ->
+            fixture.catalog = """[{"timeBucket":"$month","count":2}]"""
+            runBlocking { fixture.rejectMarkerWrites(TimelineRepository.SYNC_SCOPE_TIMELINE_BUCKETS) }
+
+            withMountedTimeline(fixture) { model ->
+                val cacheError = "Failed to load timeline"
+                compose.waitUntil(timeoutMillis = 10_000) {
+                    compose.onAllNodes(hasText(cacheError)).fetchSemanticsNodes().isNotEmpty()
+                }
+                compose.onNodeWithText(cacheError).assertIsDisplayed()
+                compose.onNodeWithText("Retry").assertIsDisplayed()
+                assertFalse(model.state.value.hasVerifiedCatalog)
+                assertTrue(compose.onAllNodes(hasText("No connection to server", substring = true)).fetchSemanticsNodes().isEmpty())
+
+                runBlocking { fixture.allowMarkerWrites() }
+                compose.onNodeWithText("Retry").performClick()
+                compose.waitUntil(timeoutMillis = 10_000) {
+                    val state = model.state.value
+                    state.hasVerifiedCatalog && state.pageIndex.totalPages == 2 &&
+                        !model.isBuilding.value && state.displayItems.any { it is RowItem }
+                }
+                assertEquals(setOf("after", "before"), model.assetsForRender(month).orEmpty().map { it.id }.toSet())
+                assertTrue(compose.onAllNodes(hasText(cacheError, substring = true)).fetchSemanticsNodes().isEmpty())
+            }
+        }
+    }
+
+    private fun withMountedTimeline(fixture: TimelineUpgradeFixture, exercise: (TimelineViewModel) -> Unit) {
+        var timelineViewModel: TimelineViewModel? = null
+        var mounted by mutableStateOf(true)
+        compose.setContent {
+            if (mounted) {
+                KoinIsolatedContext(fixture.graph) {
+                    CompositionLocalProvider(LocalAppActive provides false) {
+                        MaterialTheme {
+                            val viewModel: TimelineViewModel = koinViewModel()
+                            SideEffect { timelineViewModel = viewModel }
+                            TimelineScreen(viewModel = viewModel)
+                        }
+                    }
+                }
+            }
+        }
+        try {
+            val model = compose.runOnIdle { assertNotNull(timelineViewModel) }
+            exercise(model)
+        } finally {
+            compose.runOnIdle { mounted = false }
+            compose.waitForIdle()
+            runBlocking { timelineViewModel?.viewModelScope?.coroutineContext?.job?.cancelAndJoin() }
         }
     }
 

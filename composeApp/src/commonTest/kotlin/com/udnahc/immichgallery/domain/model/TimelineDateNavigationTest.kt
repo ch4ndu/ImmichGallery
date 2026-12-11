@@ -1,6 +1,10 @@
 package com.udnahc.immichgallery.domain.model
 
+import com.udnahc.immichgallery.data.model.AssetResponse
+import com.udnahc.immichgallery.data.model.ExifInfo
+import com.udnahc.immichgallery.data.model.TimelineBucketColumnarResponse
 import kotlinx.datetime.LocalDate
+import kotlinx.serialization.json.Json
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
@@ -48,6 +52,31 @@ class TimelineDateNavigationTest {
             listOf(bucket("1850-01"), bucket("2000-01")), LocalDate(2026, 10, 2)
         ))
         assertEquals(2026..2026, timelineDatePickerYearRange(emptyList(), LocalDate(2026, 10, 2)))
+    }
+
+    @Test
+    fun timelineUtcSpellingsSelectTheSameAssetWithoutChangingLocalExif() {
+        fun columnar(captureTime: String) = Json.decodeFromString<TimelineBucketColumnarResponse>(
+            """{"id":["midnight"],"createdAt":["$captureTime"],"fileCreatedAt":["$captureTime"],
+                "duration":[null],"isImage":[true],"isFavorite":[false],"isTrashed":[false],
+                "livePhotoVideoId":[null],"localOffsetHours":[-6.0],"ownerId":["owner"],
+                "projectionType":[null],"thumbhash":[null],"ratio":[1.5],"visibility":["timeline"]}"""
+        ).toAssetResponses().single().toDomain("")
+
+        val canonical = columnar("2026-01-15T05:45:00Z")
+        val localExif = "2026-01-15T00:15:00"
+        val selectedDate = LocalDate(2026, 1, 14)
+        for (spelling in listOf("2026-01-15T05:45:00", "2026-01-14T23:45:00-06:00")) {
+            val normalized = columnar(spelling)
+            assertEquals(canonical.createdAt, normalized.createdAt)
+            assertEquals("midnight", timelineAssetForDate("2026-01", listOf(normalized), selectedDate)?.id)
+        }
+        val detail = AssetResponse(
+            id = "midnight",
+            fileCreatedAt = canonical.createdAt,
+            exifInfo = ExifInfo(dateTimeOriginal = localExif)
+        )
+        assertEquals(localExif, detail.toDetail("").dateTime)
     }
 
     private fun bucket(month: String, count: Int = 3) =

@@ -8,6 +8,10 @@ import kotlinx.coroutines.flow.Flow
 class GetTimelineBucketsUseCase(private val repository: TimelineRepository) {
     fun observe(): Flow<List<TimelineBucket>> = repository.observeBuckets()
 
+    internal fun observeVerification() = repository.observeVerification()
+
+    internal suspend fun getVerifiedBuckets(): List<TimelineBucket> = repository.getVerifiedBuckets()
+
     suspend fun sync(): Result<TimelineBucketSyncResult> = repository.syncBuckets()
 
     suspend fun getLastSyncedAt(): Long? = repository.getLastSyncedAt()

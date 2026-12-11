@@ -11,5 +11,6 @@ import androidx.room.Index
 data class TimelineAssetCrossRef(
     val timeBucket: String,
     val assetId: String,
-    val sortOrder: Int
+    val sortOrder: Int,
+    val captureTime: String? = null
 )

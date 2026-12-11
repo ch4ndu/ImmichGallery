@@ -106,10 +106,9 @@ class PeopleRepository(
             while (true) {
                 val response = apiService.getPeople(page, PEOPLE_PAGE_SIZE)
                 val pageIds = response.people.map { it.id }
-                val initialEmptyTerminal = page == 1 &&
-                    response.total == 0 &&
-                    response.hasNextPage != true
-                if (pageIds.isEmpty() && !initialEmptyTerminal) {
+                val emptyTerminal = response.hasNextPage == false ||
+                    (response.hasNextPage == null && page == 1 && response.total == 0)
+                if (pageIds.isEmpty() && !emptyTerminal) {
                     peoplePaginationFailure()
                 }
                 val duplicateInPage = pageIds.toSet().size != pageIds.size
@@ -421,12 +420,8 @@ private fun PeopleResponse.shouldLoadNextPeoplePage(rawCount: Int): Boolean {
     }
     return when (hasNextPage) {
         true -> true
-        false -> {
-            if (rawCount != total) {
-                peoplePaginationFailure()
-            }
-            false
-        }
+        // The server can report a total before filtering the returned people.
+        false -> false
         null -> rawCount < total
     }
 }

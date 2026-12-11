@@ -18,6 +18,10 @@ For shared photo/video viewing, information sheets, slideshow, viewer gestures, 
 ## Layout
 
 - Bottom navigation and top app bars overlay content with translucent alpha. Screens must pad for them.
+- A visible desktop library window keeps accepted thumbnails and covers drawn
+  when focus moves elsewhere. New requests still require focus. Hiding the
+  window or replacing the session, asset or image request clears the held
+  image. Mobile uses foreground state for both drawing and loading.
 - For `MainScreen` tabs, account for status bar plus `Dimens.topBarHeight` and navigation bar plus `Dimens.bottomBarHeight`.
 - For scaffold-style screens, use `innerPadding.calculateTopPadding()` and `innerPadding.calculateBottomPadding()` when wiring scrollbars.
 - `ScrollbarOverlay` requires explicit `topPadding` and `bottomPadding`; do not rely on hidden defaults.

@@ -10,8 +10,8 @@ For cold sync, warm launch, manual refresh, and no-op bucket refresh rules, also
 read `docs/ai/timeline-sync.md`.
 
 Desktop **Start slideshow in new window** uses a separate window-owned loader
-and the existing Timeline overlay. It captures cached bucket membership, resolves
-the selected asset, then materializes subsequent cached buckets on demand without
+and the existing Timeline overlay. It reconciles captured counts with verified Room membership, resolves
+the selected asset by ID, then materializes subsequent cached buckets on demand without
 keeping this grid or its ViewModel alive. See `docs/ai/media-viewer.md` for window
 behavior and `docs/ai/timeline-sync.md` for its unchanged refresh boundary.
 
@@ -67,9 +67,12 @@ and cache-off Mosaic policy have a single source of truth.
 
 In short:
 
-- Cold sync is blocking and writes the cold-complete marker only after required
-  asset sync succeeds and, when cache results are enabled, Mosaic geometry is
-  prepared.
+- The Timeline shows its loading gate until a verified catalog is available.
+  Albums and People remain reachable. If a later month fails to load, the grid
+  keeps verified photos visible and shows the connection or compatibility error.
+  If the app cannot read its startup metadata or save an update, it shows a cache error.
+  Cold sync writes its completion marker after required asset sync succeeds and,
+  when cache results are enabled, Mosaic geometry is prepared.
 - Warm launch is cached-first: it keeps cached refs visible and materializes
   only visible or targeted bucket assets. Current cache-only warm policy skips
   non-manual server refresh; if that policy is disabled, warm launch may also
@@ -88,18 +91,15 @@ This section describes what the user sees and how the Timeline screen behaves
 during warm sync. The lower-level sync algorithm lives in
 `docs/ai/timeline-sync.md`.
 
-Warm launch starts when Room has cached bucket metadata and the Timeline cold-
-complete marker exists. The screen must become interactive from cached
-structure; it must not wait for every bucket's server refresh.
+The sync policy uses the verified catalog and the cold-complete marker. The
+screen can already display a partial cache offline while a rebuild is pending.
+Each verified month supplies its current membership count.
 
 1. `TimelineViewModel` observes cached `timeline_buckets`.
-2. It reads loaded bucket ids from `timeline_asset_refs` and records those ids
-   in `_bucketData.cachedBuckets`.
-3. `TimelineScreen` renders the normal interactive Timeline, not the blocking
-   cold-sync gate.
-4. Buckets with only metadata render headers and placeholders. They are not
-   considered loaded until their assets are materialized into
-   `bucketAssetsCache`.
+2. It reads the per-month verification markers into `_bucketData.cachedBuckets`.
+3. `TimelineScreen` renders verified membership, including a verified empty library.
+4. A pending-month message covers unverified catalog entries. Their estimates
+   contribute zero pages. Verified refs are materialized on demand.
 5. With cache results enabled, skeleton reads load every bucket's section
    manifest and section geometry ranges for both `MONTH` and `DAY` groupings,
    validated against `timeline_bucket_snapshots` without reading assets. Missing
@@ -117,8 +117,9 @@ structure; it must not wait for every bucket's server refresh.
    pending (`Loading`), and an authoritative successful empty library stores
    empty dual-group identities to open readiness.
    `timelineGeometryReady` opens only when dual-group skeleton coverage is
-   complete; if load/repair fails, the skeleton status is marked `Failed` and
-   the gate stays closed so estimated placeholders are not exposed.
+   complete. If repair fails, the skeleton becomes `Failed` and the gate stays
+   closed. With verified photos and no drawable layout, Retry rebuilds from
+   the local cache. A successful layout repair clears its own error.
 6. Under the current cache-only warm policy, no background server sync runs on
    warm launch. If warm server refresh is enabled, a background sync refreshes
    bucket metadata and records stale or removed buckets without fetching every
@@ -151,7 +152,7 @@ structure; it must not wait for every bucket's server refresh.
 ```mermaid
 graph TD
     start["Warm app launch"] --> buckets["Observe cached bucket metadata"]
-    buckets --> refs["Read cached bucket ids from refs"]
+    buckets --> refs["Read month verification and membership counts"]
     refs --> render["Render normal Timeline shell"]
     render --> placeholders["Show headers and placeholders"]
     render --> visible["Visible bucket callback"]
@@ -778,8 +779,8 @@ return policy.
 ## Performance Invariants
 
 - Warm launch must not read, sync, or pack every bucket before first render.
-- Cold launch without a cold-complete marker is the only blocking Timeline sync
-  path; warm launch and manual refresh keep cached UI available.
+- An initial load can block the Timeline tab before catalog verification.
+  A partial offline cache retains its verified months and the collection tabs.
 - Bucket metadata, cached refs, materialized assets, display items, and Mosaic
   assignments are distinct states; do not collapse them into one global loading
   flag or revision.

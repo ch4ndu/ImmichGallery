@@ -48,7 +48,7 @@ import com.udnahc.immichgallery.data.local.entity.TimelineMosaicGeometryEntity
         DetailMosaicSectionGeometryEntity::class,
         DetailMosaicAggregateGeometryEntity::class
     ],
-    version = 3
+    version = 4
 )
 @ConstructedBy(AppDatabaseConstructor::class)
 abstract class AppDatabase : RoomDatabase() {

@@ -9,6 +9,10 @@ import androidx.room.useWriterConnection
 import androidx.sqlite.driver.bundled.BundledSQLiteDriver
 import com.udnahc.immichgallery.data.local.AppDatabase
 import com.udnahc.immichgallery.data.local.MIGRATION_1_2
+import com.udnahc.immichgallery.data.local.MIGRATION_2_3
+import com.udnahc.immichgallery.data.local.MIGRATION_3_4
+import com.udnahc.immichgallery.data.local.dao.TIMELINE_MONTH_SCOPE_PREFIX
+import com.udnahc.immichgallery.data.local.entity.SyncMetadataEntity
 import com.udnahc.immichgallery.data.local.dao.TimelineDao
 import com.udnahc.immichgallery.data.local.entity.TimelineMosaicAssignmentEntity
 import com.udnahc.immichgallery.data.local.entity.AssetEntity
@@ -30,12 +34,14 @@ import com.udnahc.immichgallery.domain.model.timelineMosaicSections
 import com.udnahc.immichgallery.domain.model.toDomain
 import com.udnahc.immichgallery.domain.model.MosaicSectionGeometryRange
 import com.udnahc.immichgallery.domain.model.MosaicTemplateFamily
+import com.udnahc.immichgallery.domain.model.TimelineCacheException
 import com.udnahc.immichgallery.domain.model.TimelineGroupSize
 import com.udnahc.immichgallery.domain.model.TimelineMosaicBucketArtifacts
 import com.udnahc.immichgallery.domain.model.TimelineMosaicBucketGeometryArtifact
 import com.udnahc.immichgallery.domain.model.TimelineMosaicGeometryRequest
 import com.udnahc.immichgallery.domain.model.TimelineMosaicSectionGeometryArtifact
 import com.udnahc.immichgallery.domain.model.TimelineMosaicSectionManifestEntry
+import com.udnahc.immichgallery.domain.model.mergeRetryResult
 import com.udnahc.immichgallery.domain.model.normalizedMosaicFamilies
 import com.udnahc.immichgallery.domain.model.timelineMosaicFamiliesKey
 import com.udnahc.immichgallery.test.TestSettings
@@ -56,14 +62,15 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFails
 import kotlin.test.assertFalse
+import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -95,9 +102,10 @@ class TimelineMosaicSkeletonJvmTest {
         try {
             withDatabase(wrapTimelineDao = { dao ->
                 object : TimelineDao by dao {
-                    override suspend fun getBucketAssetCount(timeBucket: String): Int? {
+                    override suspend fun getVerifiedBucketCount(timeBucket: String, scopePrefix: String): Int? {
+                        val count = dao.getVerifiedBucketCount(timeBucket, scopePrefix)
                         if (countRequested.complete(Unit)) resume.await()
-                        return dao.getBucketAssetCount(timeBucket)
+                        return count
                     }
                 }
             }) {
@@ -112,6 +120,7 @@ class TimelineMosaicSkeletonJvmTest {
                         writer.immediateTransaction {
                             dao.replaceBuckets(listOf(TimelineBucketEntity(bucket, "January", 1, 0)))
                             dao.replaceBucketRefs(bucket, listOf(TimelineAssetCrossRef(bucket, "a", 0)))
+                            database.assetDao().refreshTimelineBucketSnapshots(listOf(bucket))
                         }
                     }
                 } finally {
@@ -127,6 +136,42 @@ class TimelineMosaicSkeletonJvmTest {
             }
         } finally {
             client.close()
+        }
+    }
+
+    @Test
+    fun monthMarkerWriteFailurePreservesSuccessfulSiblingAndRetryCause() = runTest {
+        val emptyMonth = "2026-02"
+        val populatedMonth = "2026-01"
+        TimelineUpgradeFixture().use { fixture ->
+            val timeline = fixture.graph.koin.get<TimelineRepository>()
+            fixture.catalog = """[
+                {"timeBucket":"$emptyMonth","count":0},
+                {"timeBucket":"$populatedMonth","count":2}
+            ]"""
+            val buckets = timeline.syncBuckets().getOrThrow().buckets
+            val emptyBucket = buckets.filter { it.timeBucket == emptyMonth }
+            fixture.rejectMarkerWrites(TIMELINE_MONTH_SCOPE_PREFIX + emptyMonth)
+
+            val first = timeline.syncAllBucketAssets(buckets).getOrThrow()
+            assertEquals(setOf(populatedMonth), first.successfulBucketIds)
+            assertEquals(setOf(emptyMonth), first.failedBucketIds)
+            assertEquals(setOf(emptyMonth), first.cacheFailedBucketIds)
+            assertNull(timeline.getVerifiedBucketSnapshot(emptyMonth))
+            assertEquals(listOf("after", "before"), timeline.getBucketSnapshot(populatedMonth).assets.map { it.id })
+
+            fixture.online = false
+            val offline = first.mergeRetryResult(timeline.syncAllBucketAssets(emptyBucket).getOrThrow())
+            assertEquals(setOf(emptyMonth), offline.failedBucketIds)
+            assertTrue(offline.cacheFailedBucketIds.isEmpty())
+
+            fixture.online = true
+            fixture.allowMarkerWrites()
+            val repaired = first.mergeRetryResult(timeline.syncAllBucketAssets(emptyBucket).getOrThrow())
+            assertEquals(setOf(emptyMonth, populatedMonth), repaired.successfulBucketIds)
+            assertTrue(repaired.failedBucketIds.isEmpty())
+            assertTrue(repaired.cacheFailedBucketIds.isEmpty())
+            assertEquals(0, timeline.getBucketSnapshot(emptyMonth).expectedCount)
         }
     }
 
@@ -182,15 +227,15 @@ class TimelineMosaicSkeletonJvmTest {
                     )
                 }
                 val failure = assertNotNull(timeline.syncBuckets().exceptionOrNull())
-                assertTrue(failure.message.orEmpty().contains("test rollback"), failure.message)
+                val cacheFailure = assertIs<TimelineCacheException>(failure)
+                assertTrue(cacheFailure.cause?.message.orEmpty().contains("test rollback"), cacheFailure.cause?.message)
                 assertEquals(originalSnapshot, timeline.getBucketSnapshot(removed))
                 assertEquals(allBuckets, dao.getAllBucketSnapshots().map { it.timeBucket }.toSet())
                 assertMosaicArtifactBuckets(allBuckets)
 
                 database.useWriterConnection { it.execSQL("DROP TRIGGER reject_metadata_write") }
                 assertEquals(setOf(removed), timeline.syncBuckets().getOrThrow().removedBucketIds)
-                assertNull(timeline.getBucketSnapshot(removed).expectedCount)
-                assertTrue(timeline.getBucketSnapshot(removed).assets.isEmpty())
+                assertNull(timeline.getVerifiedBucketSnapshot(removed))
                 assertEquals(listOf(retained), dao.getAllBucketSnapshots().map { it.timeBucket })
                 assertMosaicArtifactBuckets(setOf(retained))
 
@@ -242,7 +287,13 @@ class TimelineMosaicSkeletonJvmTest {
                 assertNotNull(skeleton.buckets["2026-01"]).sections.single().ranges
             )
 
-            database.assetDao().upsertAssetsRefreshingTimelineSnapshots(listOf(asset("a", aspectRatio = 2f)))
+            val detailWrite = asset("a").copy(createdAt = "2026-01-30T09:00:00")
+            database.assetDao().upsertAssetsRefreshingTimelineSnapshots(listOf(detailWrite))
+            assertEquals(skeleton, repository.getTimelineMosaicSkeleton(
+                TimelineGroupSize.MONTH, COLUMNS, families, request
+            ).getOrThrow())
+
+            database.assetDao().upsertAssetsRefreshingTimelineSnapshots(listOf(detailWrite.copy(aspectRatio = 2f)))
 
             val afterChange = repository.getTimelineMosaicSkeleton(
                 groupSize = TimelineGroupSize.MONTH,
@@ -409,12 +460,19 @@ class TimelineMosaicSkeletonJvmTest {
         }
 
         suspend fun seedBucket(timeBucket: String, assets: List<AssetEntity>) {
+            val dao = database.timelineDao()
+            if (dao.getBucketAssetCount(timeBucket) == null) {
+                dao.upsertBuckets(listOf(TimelineBucketEntity(timeBucket, timeBucket, assets.size, 0)))
+            }
             database.assetDao().upsertAssetsRefreshingTimelineSnapshots(assets)
-            database.timelineDao().replaceBucketRefs(
+            dao.replaceBucketRefs(
                 timeBucket,
-                assets.mapIndexed { index, asset -> TimelineAssetCrossRef(timeBucket, asset.id, index) }
+                assets.mapIndexed { index, asset ->
+                    TimelineAssetCrossRef(timeBucket, asset.id, index, asset.createdAt)
+                }
             )
             database.assetDao().refreshTimelineBucketSnapshots(listOf(timeBucket))
+            database.syncMetadataDao().upsert(SyncMetadataEntity(TIMELINE_MONTH_SCOPE_PREFIX + timeBucket, 1))
         }
     }
 
@@ -427,7 +485,7 @@ class TimelineMosaicSkeletonJvmTest {
             .setDriver(BundledSQLiteDriver())
             .setJournalMode(RoomDatabase.JournalMode.WRITE_AHEAD_LOGGING)
             .setQueryCoroutineContext(Dispatchers.IO)
-            .addMigrations(MIGRATION_1_2)
+            .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
             .build()
         val config = ServerConfigRepository(TestSettings()).apply {
             replaceSession("https://immich.example", "test-key")
@@ -525,11 +583,13 @@ class TimelineMosaicSkeletonJvmTest {
         withDatabase {
             val observations = Channel<List<TimelineBucketEntity>>()
             val reads = SkeletonReadGate()
+            val catalogVerification = MutableStateFlow(false)
             TimelineSkeletonStateTest().run {
                 withColdSyncViewModel(
                     database = database,
                     viewConfig = ViewConfig(),
                     bucketObservations = flow { for (buckets in observations) emit(buckets) },
+                    catalogVerification = catalogVerification,
                     wrapSessionRunner = reads::wrap
                 ) { viewModel, _, _, _, _ ->
                     viewModel.requestPersistedBucketGeometryForCachedBuckets().join()
@@ -538,10 +598,16 @@ class TimelineMosaicSkeletonJvmTest {
                     assertEquals(TimelineSkeletonLoadStatus.Loading, pending.status)
                     assertNull(viewModel.buildError.value)
 
-                    reads.paused.value = true
                     observations.send(emptyList())
+                    val unverified = viewModel.state.first { it.isSourceReady }
+                    assertFalse(unverified.hasVerifiedCatalog)
+                    viewModel.requestPersistedBucketGeometryForCachedBuckets().join()
+                    assertEquals(TimelineSkeletonLoadStatus.Loading, viewModel.timelineSkeleton.value.status)
+
+                    reads.paused.value = true
+                    catalogVerification.value = true
                     reads.entered.await()
-                    viewModel.state.first { it.isSourceReady }
+                    viewModel.state.first { it.hasVerifiedCatalog }
                     viewModel.publishPrecomputedMosaicResult(
                         result = groupedEmptyPrecompute(failedBucketIds = setOf("failed")),
                         primaryGroupSize = active.groupSize,
@@ -559,7 +625,7 @@ class TimelineMosaicSkeletonJvmTest {
     }
 
     @Test
-    fun successfulEmptyPrecomputeDoesNotOpenReadinessForPositiveCountUncachedBucket() = runTest {
+    fun catalogEstimateDoesNotCreateNavigablePagesOrRequireGeometry() = runTest {
         withDatabase {
             val observations = Channel<List<TimelineBucketEntity>>()
             val reads = SkeletonReadGate()
@@ -569,36 +635,20 @@ class TimelineMosaicSkeletonJvmTest {
                     database = database,
                     viewConfig = ViewConfig(),
                     bucketObservations = flow { for (buckets in observations) emit(buckets) },
+                    catalogVerification = flowOf(true),
                     wrapSessionRunner = reads::wrap
                 ) { viewModel, _, _, _, _ ->
                     viewModel.requestPersistedBucketGeometryForCachedBuckets().join()
                     reads.paused.value = true
                     observations.send(listOf(bucket))
                     reads.entered.await()
-                    val observed = viewModel.state.first { it.isSourceReady && it.buckets.isNotEmpty() }
-                    assertEquals(bucket.timeBucket, observed.buckets.single().timeBucket)
-                    assertEquals(bucket.count, observed.buckets.single().count)
+                    val observed = viewModel.state.first { it.isSourceReady && it.hasPendingMonths }
+                    assertTrue(observed.buckets.isEmpty())
+                    assertEquals(0, observed.pageIndex.totalPages)
                     assertNull(viewModel.assetsForRender(bucket.timeBucket))
-                    val beforePublish = viewModel.timelineSkeleton.value
-                    val active = assertNotNull(beforePublish.identity)
-                    assertEquals(TimelineSkeletonLoadStatus.Loading, beforePublish.status)
-
-                    // The runtime readiness flow is private to the ViewModel.
-                    val geometryReadyField = TimelineViewModel::class.java
-                        .getDeclaredField("timelineGeometryReady").apply { isAccessible = true }
-                    val geometryReady = geometryReadyField.get(viewModel) as StateFlow<*>
-                    assertFalse(geometryReady.value as Boolean)
-
-                    viewModel.publishPrecomputedMosaicResult(
-                        result = groupedEmptyPrecompute(),
-                        primaryGroupSize = active.groupSize,
-                        columnCount = active.columnCount,
-                        families = families,
-                        geometryRequest = active.geometryRequest
-                    )
-
-                    assertEquals(TimelineSkeletonLoadStatus.Loading, viewModel.timelineSkeleton.value.status)
-                    assertFalse(geometryReady.value as Boolean)
+                    reads.paused.value = false
+                    viewModel.timelineSkeleton.first { it.status == TimelineSkeletonLoadStatus.Loaded }
+                    assertEquals(0, viewModel.state.value.pageIndex.totalPages)
                 }
             }
         }

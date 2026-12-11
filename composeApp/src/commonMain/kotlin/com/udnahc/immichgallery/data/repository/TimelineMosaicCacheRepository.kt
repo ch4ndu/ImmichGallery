@@ -7,6 +7,7 @@ import androidx.room.useWriterConnection
 import com.udnahc.immichgallery.data.local.AppDatabase
 import com.udnahc.immichgallery.data.local.dao.SQLITE_IN_QUERY_CHUNK_SIZE
 import com.udnahc.immichgallery.data.local.dao.getTimelineSkeletonRowsForBuckets
+import com.udnahc.immichgallery.data.local.dao.TIMELINE_MONTH_SCOPE_PREFIX
 import com.udnahc.immichgallery.data.local.dao.AssetDao
 import com.udnahc.immichgallery.data.local.dao.TimelineDao
 import com.udnahc.immichgallery.data.local.dao.TimelineMosaicSkeletonRows
@@ -189,7 +190,10 @@ class TimelineMosaicCacheRepository(
                 sessionStateRepository.withCommit(token) {
                     withContext(Dispatchers.IO) {
                         val currentAssets = assetDao.getTimelineAssets(artifacts.timeBucket)
-                        if (!timelineMosaicArtifactFingerprintMatchesCurrentAssets(
+                        val verifiedCount = timelineDao.getVerifiedBucketCount(
+                            artifacts.timeBucket, TIMELINE_MONTH_SCOPE_PREFIX
+                        )
+                        if (verifiedCount != currentAssets.size || !timelineMosaicArtifactFingerprintMatchesCurrentAssets(
                                 currentAssets,
                                 bucketGeometry.assetFingerprint
                             )

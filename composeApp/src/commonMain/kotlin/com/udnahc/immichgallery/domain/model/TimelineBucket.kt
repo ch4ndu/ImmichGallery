@@ -47,8 +47,12 @@ data class TimelineBucketAssetSyncResult(
 data class TimelineAssetSyncResult(
     val successfulBucketIds: Set<String>,
     val failedBucketIds: Set<String>,
-    val changedBucketIds: Set<String> = emptySet()
+    val changedBucketIds: Set<String> = emptySet(),
+    val cacheFailedBucketIds: Set<String> = emptySet()
 )
+
+internal class TimelineCacheException(cause: Throwable) :
+    IllegalStateException("Timeline cache operation failed", cause)
 
 class TimelineAssetSyncCompatibilityException(
     val partialResult: TimelineAssetSyncResult,
@@ -70,7 +74,9 @@ internal fun TimelineAssetSyncResult.mergeRetryResult(
     return TimelineAssetSyncResult(
         successfulBucketIds = successfulBucketIds + retrySuccessful,
         failedBucketIds = (failedBucketIds - retrySuccessful) + retry.failedBucketIds,
-        changedBucketIds = changedBucketIds + retry.changedBucketIds
+        changedBucketIds = changedBucketIds + retry.changedBucketIds,
+        cacheFailedBucketIds = (cacheFailedBucketIds - retrySuccessful - retry.failedBucketIds) +
+            retry.cacheFailedBucketIds
     )
 }
 

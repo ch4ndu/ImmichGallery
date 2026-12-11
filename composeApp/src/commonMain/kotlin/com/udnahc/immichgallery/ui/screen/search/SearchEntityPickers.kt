@@ -34,7 +34,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.semantics
-import com.udnahc.immichgallery.LocalAppActive
+import com.udnahc.immichgallery.canDrawGalleryImages
 import com.udnahc.immichgallery.domain.model.Album
 import com.udnahc.immichgallery.domain.model.Person
 import com.udnahc.immichgallery.domain.model.SearchLoadState
@@ -426,7 +426,7 @@ private fun AuthenticatedPickerImage(
     val modifier = Modifier
         .size(Dimens.searchPickerThumbnailSize)
         .clip(if (circular) CircleShape else MaterialTheme.shapes.small)
-    if (LocalAppActive.current && !url.isNullOrBlank()) {
+    if (canDrawGalleryImages && !url.isNullOrBlank()) {
         AdaptiveThumbnail(
             source = ThumbnailSource(url),
             contentDescription = null,

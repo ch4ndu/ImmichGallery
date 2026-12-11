@@ -479,6 +479,40 @@ class PhotoGridDetailLayoutCoordinatorTest {
 
     @OptIn(ExperimentalCoroutinesApi::class)
     @Test
+    fun standardAlbumRowsFollowWarmMembershipThenPagingAndOrderOnlyRefresh() = runTest {
+        val early = asset("early", "2026-05-10")
+        val middle = asset("middle", "2026-05-11")
+        val late = asset("late", "2026-06-10")
+        var state = coordinatorState(assets = listOf(early, middle))
+        val coordinator = coordinator(
+            scope = this,
+            scheduler = testScheduler,
+            getState = { state },
+            updateState = { transform -> state = transform(state) },
+            cacheOwnerType = DetailMosaicCacheOwnerType.ALBUM
+        )
+        fun rowIds() = state.displayItems.filterIsInstance<RowItem>()
+            .flatMap { row -> row.photos.map { it.asset.id } }
+
+        coordinator.setGroupSize(GroupSize.DAY)
+        coordinator.setAvailableWidth(360f)
+        coordinator.handleAssetEmission(state.assets)
+        advanceUntilIdle()
+        assertEquals(listOf("early", "middle"), rowIds())
+
+        state = state.copy(assets = listOf(early, middle, late))
+        coordinator.handleSyncedContentChange(changed = true)
+        advanceUntilIdle()
+        assertEquals(listOf("early", "middle", "late"), rowIds())
+
+        state = state.copy(assets = listOf(late, middle, early))
+        coordinator.handleSyncedContentChange(changed = true)
+        advanceUntilIdle()
+        assertEquals(listOf("late", "middle", "early"), rowIds())
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
     fun persistentCacheIsReadWhenOwnerSnapshotIsComplete() = runTest {
         var readCount = 0
         var state = coordinatorState(

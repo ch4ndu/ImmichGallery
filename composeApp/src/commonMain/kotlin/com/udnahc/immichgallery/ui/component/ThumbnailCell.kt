@@ -25,7 +25,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.tooling.preview.Preview
-import com.udnahc.immichgallery.LocalAppActive
+import com.udnahc.immichgallery.canDrawGalleryImages
 import com.udnahc.immichgallery.domain.model.Asset
 import com.udnahc.immichgallery.domain.model.AssetType
 import com.udnahc.immichgallery.ui.theme.Dimens
@@ -109,8 +109,7 @@ private fun ThumbnailCellContent(
 ) {
     val source = remember(asset) { asset.thumbnailSource() }
     val presentation = LocalThumbnailPresentation.current
-    val active = LocalAppActive.current
-    val thumbnail = if (active) rememberGridThumbnail(source) else null
+    val thumbnail = if (canDrawGalleryImages) rememberGridThumbnail(source) else null
     Box(modifier = modifier.clickable {
         if (thumbnail != null) presentation?.capture(source, thumbnail.displayed)
         onClick()

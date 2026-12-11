@@ -136,6 +136,17 @@ Both ViewModels expose the same layout callbacks:
 
 ## Loading And Sync
 
+Album standard rows follow stored membership order from the first cached render.
+Day and month groups keep the order in which they appear, with unknown dates
+last. Opening a tile and stepping Next or Previous use the same sequence.
+Person grouping and Mosaic placement retain their own ordering rules.
+
+Album detail requests register before fetching metadata. If a newer committed
+album list excludes that ID, its earlier page or full refresh is cancelled
+before publishing detail writes. Both Album and Person detail require a valid
+`assets.items` array on every page. An explicit empty array can clear membership.
+A malformed page preserves the last successful cache.
+
 Detail screens are cached-first. Room emissions are the render source of truth; network sync updates Room and returns whether ordered visible content changed.
 
 Album Detail:

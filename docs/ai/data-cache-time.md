@@ -8,8 +8,11 @@ For Timeline cold sync, warm launch, manual refresh, and no-op bucket refresh de
 ## Room Cache
 
 - Room uses `BundledSQLiteDriver` and KSP code generation.
-- Current Room data is a re-fetchable cache. `fallbackToDestructiveMigration(true)` is acceptable while that remains true.
-- If the app starts storing durable user-authored data, add explicit migrations and remove destructive fallback for those tables.
+- `AppDatabase` uses schema version 4. Android, iOS and desktop register the
+  same explicit migrations. Version 1→2 preserves the schema. Version 2→3
+  upgrades Timeline geometry and adds bucket snapshots. Version 3→4 rebuilds
+  only the legacy Timeline data described below. These upgrades preserve the
+  other collections for offline use.
 - DAOs expose `Flow` for observed reads and `suspend` functions for writes and imperative reads.
 - Room builders set `setQueryCoroutineContext(Dispatchers.IO)` on every platform, and repositories still wrap imperative DAO reads/writes in `withContext(Dispatchers.IO)` at the call site. Do not rely on caller dispatcher for counts, sync metadata, cached asset reads, or cache clears.
 - iOS stores this re-fetchable database under
@@ -19,6 +22,16 @@ For Timeline cold sync, warm launch, manual refresh, and no-op bucket refresh de
   state, or backup-exclusion failure removes the known cache file sets and
   starts fresh or aborts before opening; this is filesystem cache migration,
   not a Room schema migration.
+- Room v4 replaces legacy Timeline membership, catalog, snapshots and Mosaic
+  layouts. The migration preserves shared assets, Album and People membership,
+  Detail Mosaic and other owners’ sync metadata. A successful filtered catalog
+  and each verified month have separate versioned entries in `sync_metadata`.
+  The month entry commits with the refs, including when the verified list is
+  empty, and disappears on catalog removal. Timeline refs own the capture time
+  used for date navigation and day layouts. Album and Person writes can update
+  the shared asset’s timestamp independently. A failed read of the startup
+  metadata or a rejected catalog or month transaction produces a local cache
+  error. Previously committed membership remains available when it can be read.
 - Cache replacement should be transactional where multiple tables or relationship rows must stay in sync.
 - Stale relationship data should be replaced atomically: delete or replace refs for the scoped owner, then insert current refs. Timeline bucket metadata is the exception: count-changed buckets keep old refs until that bucket's asset refresh succeeds so cached launch rows do not collapse during background work; removed buckets still clear refs immediately.
 - Relationship-removing writes capture their old asset IDs inside the writer
@@ -55,7 +68,10 @@ For Timeline cold sync, warm launch, manual refresh, and no-op bucket refresh de
   assets learned only through Album/Person. For cached known-edited assets,
   fetch full asset info and fresh edit actions before the writer transaction;
   full info with `isEdited = false` clears obsolete edit state/aspect, while
-  `true` requires successful fresh edit-dimension resolution. One
+  `true` normally requires fresh edit-dimension resolution. A previously
+  unresolved photo with a matching detail response and unusable pre-edit EXIF
+  can keep a valid provisional aspect. It stays unresolved and retries on the
+  next sync, including when membership is identical. One
   repository-wide eight-permit gate bounds these additional requests across
   all concurrent buckets. Any failed revalidation preserves the whole cached
   bucket. Before mutation, compare current incoming shared rows with the cache
@@ -66,7 +82,6 @@ For Timeline cold sync, warm launch, manual refresh, and no-op bucket refresh de
 - Mosaic cache lookup tables should have composite indices matching their config lookup paths, not only owner or bucket indices. Cached Mosaic config apply treats matching persisted rows as readiness; it should skip already prepared rows and compute only missing rows. Timeline manual sync with `ViewConfig.cacheMosaicResults = false` must not clear Timeline or Detail Mosaic artifacts before it knows content changed; no-op refreshes preserve runtime Mosaic state and Detail artifacts, while changed Timeline buckets use normal per-bucket invalidation and later runtime Mosaic rebuilds come only from visible/target render demand.
 - Mosaic cache readiness requires source-slice-valid assignments, contiguous positive section geometry ranges, and fingerprint/current-section-valid aggregate geometry. Assignment gaps are legal completed fallback ranges; overlap, wrong-slice ids, duplicate ids, bad visual order, unknown templates, malformed JSON, and height mismatches are cache misses. Mixed display rows are optional for renderability and must independently cover current ordered assets and match the section geometry ranges one-to-one by source slice and height. Timeline skeleton hydration does not read assets: it validates bucket and section geometry against `timeline_bucket_snapshots` in one Room read transaction (chunking `IN` lists by 500 and running validation on `Dispatchers.Default`); assignments/display rows remain visible-demand reads. Within-day sections sort by parsed `Instant` descending (raw timestamp tie-breaker) and bump Mosaic geometry/display cache versions when ordering changes. Repositories only persist, read, clear, and validate artifacts produced through the domain engine/builder.
 - Runtime exact geometry may be kept in memory for render safety even when `ViewConfig.cacheMosaicResults = false`; this is not a disk-cache read or readiness signal. Disk cache remains disabled in cache-off mode, but render paths still require in-memory exact geometry before publishing partial or ready Mosaic replacements.
-- `AppDatabase` is version 3. Every platform builder registers the explicit no-op `MIGRATION_1_2` for legacy v1-to-v2 upgrades (keeping the version-1 schema JSON and Android migration test validated) and uses `fallbackToDestructiveMigration(true)` for unsupported version gaps (including v2-to-v3) while Room contains only re-fetchable cache data.
 - `timeline_buckets.displayLabel` is a legacy schema column kept for migration
   compatibility. Timeline presentation derives typed `AssetGroupDisplayLabel`
   values from `timeBucket`; do not persist localized month or unknown-date text
@@ -125,15 +140,12 @@ For Timeline cold sync, warm launch, manual refresh, and no-op bucket refresh de
   this setting; TLS validation and redirect restrictions are unchanged.
 - Hidden assets should be filtered out before writing or presenting timeline bucket assets.
 - Immich v3 album detail returns metadata only. Fetch album assets through paged metadata search with `albumIds`, the album's server order, and the returned `nextPage` token.
-- People list sync requests `withHidden=true`, fetches every `/people` page into
-  memory, and replaces Room only after the complete paginated fetch succeeds.
-  Hidden rows remain cached so the response `total` is comparable with the raw
-  accumulated count; the existing DAO display query continues to hide them.
-  Treat `hasNextPage=true` as continuation, `false` as terminal only when the
-  raw count equals `total`, and an omitted flag as continuation while the raw
-  count is below `total`. Empty/no-new-ID progress, duplicate IDs, a count above
-  `total`, or an early explicit terminal flag is a compatibility failure and
-  must preserve the prior cache.
+- People list sync requests `withHidden=true`, accumulates the pages in memory,
+  and replaces Room after a complete fetch. The DAO hides hidden rows. An
+  explicit `hasNextPage=false` finishes a filtered result, including an empty
+  list, even when the reported total is larger. An omitted flag uses the raw
+  count and total to decide continuation. A duplicate ID, a count above the
+  total, or a continuation that makes no progress preserves the prior cache.
 - Album assets, Person assets, and search endpoints may paginate. Parse and
   follow the endpoint's returned `nextPage` value; never synthesize the next
   page by incrementing local state. A non-null token must be a positive numeric

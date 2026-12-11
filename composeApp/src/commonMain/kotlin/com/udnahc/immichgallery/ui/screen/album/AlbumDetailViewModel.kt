@@ -17,6 +17,8 @@ import com.udnahc.immichgallery.domain.model.GroupSize
 import com.udnahc.immichgallery.domain.model.PhotoGridDisplayItem
 import com.udnahc.immichgallery.domain.model.RowHeightBounds
 import com.udnahc.immichgallery.domain.model.RowHeightScope
+import com.udnahc.immichgallery.domain.model.RowItem
+import com.udnahc.immichgallery.domain.model.RowItemKind
 import com.udnahc.immichgallery.domain.model.TimelineDisplayIndex
 import com.udnahc.immichgallery.domain.model.ViewConfig
 import com.udnahc.immichgallery.domain.model.buildPhotoGridDisplayIndex
@@ -70,7 +72,8 @@ data class AlbumDetailState(
     val isSyncing: Boolean = false,
     val isLoadingMore: Boolean = false,
     val hasMore: Boolean = true,
-    val nextPage: Int? = 1
+    val nextPage: Int? = 1,
+    internal val standardViewerAssets: List<Asset>? = null
 )
 
 class AlbumDetailViewModel(
@@ -174,11 +177,7 @@ class AlbumDetailViewModel(
             getAlbumDetailUseCase.observeAssets(albumId).collect { assets ->
                 log.d { "Room emitted <redacted> assets for album <redacted>" }
                 _state.update {
-                    it.copy(
-                        assets = assets,
-                        assetIds = assets.map(Asset::id),
-                        isSourceReady = true
-                    )
+                    it.withAssets(assets)
                 }
                 handleAssetEmission(assets)
             }
@@ -235,15 +234,11 @@ class AlbumDetailViewModel(
                         val result = getAlbumDetailUseCase.syncAll(albumId)
                         val syncResult = result.getOrElse { return@run result }
                         val assets = checkNotNull(syncResult.completeAssets)
-                        val assetIds = assets.map(Asset::id)
                         val lastSync = getAlbumDetailUseCase.getLastSyncedAt(albumId)
                         albumOrder = syncResult.order
                         _state.update {
-                            it.copy(
+                            it.withAssets(assets).copy(
                                 albumName = syncResult.albumName.ifBlank { it.albumName },
-                                assets = assets,
-                                assetIds = assetIds,
-                                isSourceReady = true,
                                 hasMore = false,
                                 nextPage = null,
                                 lastSyncedAt = lastSync
@@ -290,7 +285,6 @@ class AlbumDetailViewModel(
                 getAlbumDetailUseCase.syncPage(albumId, page, albumOrder).fold(
                     onSuccess = { result ->
                         val assets = getAlbumDetailUseCase.getAlbumAssets(albumId)
-                        val assetIds = assets.map(Asset::id)
                         val lastSync = if (!result.hasMore) {
                             getAlbumDetailUseCase.getLastSyncedAt(albumId)
                         } else {
@@ -298,11 +292,8 @@ class AlbumDetailViewModel(
                         }
                         albumOrder = result.order
                         _state.update {
-                            it.copy(
+                            it.withAssets(assets).copy(
                                 albumName = result.albumName.ifBlank { it.albumName },
-                                assets = assets,
-                                assetIds = assetIds,
-                                isSourceReady = true,
                                 hasMore = result.hasMore,
                                 nextPage = result.nextPage,
                                 lastSyncedAt = lastSync ?: it.lastSyncedAt
@@ -352,73 +343,74 @@ class AlbumDetailViewModel(
                         _state.update { it.copy(isSyncing = true, bannerError = null) }
                     }
 
-                    val lastSync = getAlbumDetailUseCase.getLastSyncedAt(albumId)
-                    _state.update { it.copy(lastSyncedAt = lastSync) }
+                    try {
+                        val lastSync = getAlbumDetailUseCase.getLastSyncedAt(albumId)
+                        _state.update { it.copy(lastSyncedAt = lastSync) }
 
-                    getAlbumDetailUseCase.syncPage(albumId, page = 1).fold(
-                        onSuccess = { result ->
-                            val assets = getAlbumDetailUseCase.getAlbumAssets(albumId)
-                            val assetIds = assets.map(Asset::id)
-                            val completedAt = if (!result.hasMore) {
-                                getAlbumDetailUseCase.getLastSyncedAt(albumId)
-                            } else {
-                                null
-                            }
-                            log.d { "Synced album detail for <redacted>" }
-                            albumOrder = result.order
-                            // Network success and grid-visible content changes are
-                            // separate signals. Album-name-only refreshes update the
-                            // title while keeping the current packed rows/Mosaic work.
-                            _state.update {
-                                it.copy(
-                                    albumName = result.albumName,
-                                    assets = assets,
-                                    assetIds = assetIds,
-                                    isSourceReady = true,
-                                    hasMore = result.hasMore,
-                                    nextPage = result.nextPage,
-                                    isBuilding = false,
-                                    isSyncing = false,
-                                    error = null,
-                                    lastSyncedAt = completedAt ?: it.lastSyncedAt
-                                )
-                            }
-                            handleSyncedContentChange(result.changed)
-                        },
-                        onFailure = { e ->
-                            log.e { "Failed to sync album detail for <redacted>" }
-                            if (!hasCachedAssets) {
+                        getAlbumDetailUseCase.syncPage(albumId, page = 1).fold(
+                            onSuccess = { result ->
+                                val assets = getAlbumDetailUseCase.getAlbumAssets(albumId)
+                                val completedAt = if (!result.hasMore) {
+                                    getAlbumDetailUseCase.getLastSyncedAt(albumId)
+                                } else {
+                                    null
+                                }
+                                log.d { "Synced album detail for <redacted>" }
+                                albumOrder = result.order
+                                // Network success and grid-visible content changes are
+                                // separate signals. Album-name-only refreshes update the
+                                // title while keeping the current packed rows/Mosaic work.
                                 _state.update {
-                                    val cursor = detailPaginationCursorAfterFailure(
-                                        hasMore = it.hasMore,
-                                        nextPage = it.nextPage,
-                                        failure = e
-                                    )
-                                    it.copy(
+                                    it.withAssets(assets).copy(
+                                        albumName = result.albumName,
+                                        hasMore = result.hasMore,
+                                        nextPage = result.nextPage,
                                         isBuilding = false,
                                         isSyncing = false,
-                                        error = ConnectionUiMessage.NoConnectionToServer,
-                                        hasMore = cursor.hasMore,
-                                        nextPage = cursor.nextPage
+                                        error = null,
+                                        lastSyncedAt = completedAt ?: it.lastSyncedAt
                                     )
                                 }
-                            } else {
-                                _state.update {
-                                    val cursor = detailPaginationCursorAfterFailure(
-                                        hasMore = it.hasMore,
-                                        nextPage = it.nextPage,
-                                        failure = e
-                                    )
-                                    it.copy(
-                                        isSyncing = false,
-                                        bannerError = ConnectionUiMessage.CannotConnectToServer,
-                                        hasMore = cursor.hasMore,
-                                        nextPage = cursor.nextPage
-                                    )
+                                handleSyncedContentChange(result.changed)
+                            },
+                            onFailure = { e ->
+                                log.e { "Failed to sync album detail for <redacted>" }
+                                if (!hasCachedAssets) {
+                                    _state.update {
+                                        val cursor = detailPaginationCursorAfterFailure(
+                                            hasMore = it.hasMore,
+                                            nextPage = it.nextPage,
+                                            failure = e
+                                        )
+                                        it.copy(
+                                            isBuilding = false,
+                                            isSyncing = false,
+                                            error = ConnectionUiMessage.NoConnectionToServer,
+                                            hasMore = cursor.hasMore,
+                                            nextPage = cursor.nextPage
+                                        )
+                                    }
+                                } else {
+                                    _state.update {
+                                        val cursor = detailPaginationCursorAfterFailure(
+                                            hasMore = it.hasMore,
+                                            nextPage = it.nextPage,
+                                            failure = e
+                                        )
+                                        it.copy(
+                                            isSyncing = false,
+                                            bannerError = ConnectionUiMessage.CannotConnectToServer,
+                                            hasMore = cursor.hasMore,
+                                            nextPage = cursor.nextPage
+                                        )
+                                    }
                                 }
                             }
-                        }
-                    )
+                        )
+                    } finally {
+                        // Clear this operation's flags before another sync acquires the gate.
+                        _state.update { it.copy(isBuilding = false, isSyncing = false) }
+                    }
                 }
             }
         }
@@ -434,11 +426,35 @@ class AlbumDetailViewModel(
 
 }
 
-private fun AlbumDetailState.withDisplayItems(items: List<PhotoGridDisplayItem>): AlbumDetailState =
-    copy(
-        displayItems = items,
-        displayIndex = buildPhotoGridDisplayIndex(items)
+private fun AlbumDetailState.withAssets(assets: List<Asset>): AlbumDetailState {
+    if (isSourceReady && this.assets == assets) return this
+    val viewerAssets = standardViewerAssets?.let { ordered ->
+        // Room can replace or clear membership before the next layout publishes.
+        val currentById = assets.associateBy(Asset::id)
+        ordered.mapNotNull { currentById[it.id] }
+    }
+    return copy(
+        assets = assets,
+        assetIds = assets.map(Asset::id),
+        isSourceReady = true,
+        standardViewerAssets = viewerAssets
     )
+}
+
+private fun AlbumDetailState.withDisplayItems(items: List<PhotoGridDisplayItem>): AlbumDetailState {
+    // Publish traversal with the rows the user can tap. Date grouping can
+    // move old cached entries (for example unknown dates) out of ref order.
+    val standardRows = items.filterIsInstance<RowItem>().filter { it.kind == RowItemKind.STANDARD }
+    val viewerAssets = standardRows.takeIf { it.isNotEmpty() }?.let { rows ->
+        val currentById = assets.associateBy(Asset::id)
+        rows.flatMap { row -> row.photos.mapNotNull { currentById[it.asset.id] } }
+    }
+    return copy(
+        displayItems = items,
+        displayIndex = buildPhotoGridDisplayIndex(items),
+        standardViewerAssets = viewerAssets
+    )
+}
 
 private fun AlbumDetailState.layoutSnapshot(): PhotoGridDetailLayoutSnapshot =
     PhotoGridDetailLayoutSnapshot(

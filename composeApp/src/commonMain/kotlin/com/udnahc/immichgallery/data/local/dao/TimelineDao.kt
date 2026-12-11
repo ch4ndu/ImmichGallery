@@ -1,6 +1,7 @@
 package com.udnahc.immichgallery.data.local.dao
 
 import androidx.room.Dao
+import androidx.room.Embedded
 import androidx.room.Query
 import androidx.room.Transaction
 import androidx.room.Upsert
@@ -29,6 +30,23 @@ interface TimelineDao {
 
     @Query("SELECT count FROM timeline_buckets WHERE timeBucket = :timeBucket")
     suspend fun getBucketAssetCount(timeBucket: String): Int?
+
+    @Query(TIMELINE_VERIFICATION_QUERY)
+    fun observeVerification(scopePrefix: String): Flow<List<TimelineBucketVerificationRow>>
+
+    @Query(TIMELINE_VERIFICATION_QUERY)
+    suspend fun getVerification(scopePrefix: String): List<TimelineBucketVerificationRow>
+
+    @Query(
+        """
+        SELECT s.assetCount
+        FROM timeline_bucket_snapshots s
+        JOIN timeline_buckets b ON b.timeBucket = s.timeBucket
+        JOIN sync_metadata m ON m.scope = :scopePrefix || s.timeBucket
+        WHERE s.timeBucket = :timeBucket
+        """
+    )
+    suspend fun getVerifiedBucketCount(timeBucket: String, scopePrefix: String): Int?
 
     @Upsert
     suspend fun upsertTimelineRefs(refs: List<TimelineAssetCrossRef>)
@@ -178,6 +196,25 @@ interface TimelineDao {
     @Query("SELECT * FROM timeline_bucket_snapshots WHERE timeBucket IN (:timeBuckets)")
     suspend fun getBucketSnapshots(timeBuckets: List<String>): List<TimelineBucketSnapshotEntity>
 
+    @Query(
+        """
+        SELECT s.* FROM timeline_bucket_snapshots s
+        JOIN timeline_buckets b ON b.timeBucket = s.timeBucket
+        JOIN sync_metadata m ON m.scope = '$TIMELINE_MONTH_SCOPE_PREFIX' || s.timeBucket
+        """
+    )
+    suspend fun getAllVerifiedBucketSnapshots(): List<TimelineBucketSnapshotEntity>
+
+    @Query(
+        """
+        SELECT s.* FROM timeline_bucket_snapshots s
+        JOIN timeline_buckets b ON b.timeBucket = s.timeBucket
+        JOIN sync_metadata m ON m.scope = '$TIMELINE_MONTH_SCOPE_PREFIX' || s.timeBucket
+        WHERE s.timeBucket IN (:timeBuckets)
+        """
+    )
+    suspend fun getVerifiedBucketSnapshots(timeBuckets: List<String>): List<TimelineBucketSnapshotEntity>
+
     @Upsert
     suspend fun upsertBucketSnapshots(snapshots: List<TimelineBucketSnapshotEntity>)
 
@@ -320,6 +357,23 @@ interface TimelineDao {
     }
 }
 
+// The catalog subquery supplies one row even when there are no months.
+private const val TIMELINE_VERIFICATION_QUERY = """
+    SELECT catalog.catalogVerified, b.*, s.assetCount AS verifiedCount, s.fingerprintHash AS fingerprint
+    FROM (SELECT EXISTS(SELECT 1 FROM sync_metadata WHERE scope = '$TIMELINE_CATALOG_SCOPE') AS catalogVerified) catalog
+    LEFT JOIN timeline_buckets b ON 1
+    LEFT JOIN sync_metadata m ON m.scope = :scopePrefix || b.timeBucket
+    LEFT JOIN timeline_bucket_snapshots s ON s.timeBucket = b.timeBucket AND m.scope IS NOT NULL
+    ORDER BY b.sortOrder
+"""
+
+data class TimelineBucketVerificationRow(
+    @Embedded val bucket: TimelineBucketEntity?,
+    val verifiedCount: Int?,
+    val fingerprint: String?,
+    val catalogVerified: Boolean
+)
+
 data class TimelineMosaicSkeletonRows(
     val snapshots: List<TimelineBucketSnapshotEntity>,
     val bucketGeometry: List<TimelineBucketGeometryEntity>,
@@ -338,7 +392,7 @@ internal suspend fun AppDatabase.getTimelineSkeletonRowsForBuckets(
         val dao = timelineDao()
         if (timeBuckets == null) {
             TimelineMosaicSkeletonRows(
-                snapshots = dao.getAllBucketSnapshots(),
+                snapshots = dao.getAllVerifiedBucketSnapshots(),
                 bucketGeometry = dao.getAllBucketGeometryForConfig(
                     groupMode, columnCount, familiesKey, availableWidthKey, geometryVersion
                 ),
@@ -349,7 +403,7 @@ internal suspend fun AppDatabase.getTimelineSkeletonRowsForBuckets(
         } else {
             val chunks = timeBuckets.chunked(SQLITE_IN_QUERY_CHUNK_SIZE)
             TimelineMosaicSkeletonRows(
-                snapshots = chunks.flatMap { dao.getBucketSnapshots(it) },
+                snapshots = chunks.flatMap { dao.getVerifiedBucketSnapshots(it) },
                 bucketGeometry = chunks.flatMap {
                     dao.getBucketGeometry(it, groupMode, columnCount, familiesKey, availableWidthKey, geometryVersion)
                 },

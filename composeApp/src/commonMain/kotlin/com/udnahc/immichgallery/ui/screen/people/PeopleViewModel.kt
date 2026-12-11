@@ -83,49 +83,53 @@ class PeopleViewModel(
 
     private fun syncFromServer() {
         syncGate.launch(viewModelScope, Dispatchers.IO) {
-            syncActivityTracker.track(SyncActivityKey.People) {
-                val hasCachedPeople = getPeopleUseCase.hasCachedPeople()
+            try {
+                syncActivityTracker.track(SyncActivityKey.People) {
+                    val hasCachedPeople = getPeopleUseCase.hasCachedPeople()
 
-                if (!hasCachedPeople) {
-                    _state.update { it.copy(isBuilding = true, error = null) }
-                } else {
-                    _state.update { it.copy(isSyncing = true, bannerError = null) }
-                }
+                    if (!hasCachedPeople) {
+                        _state.update { it.copy(isBuilding = true, error = null) }
+                    } else {
+                        _state.update { it.copy(isSyncing = true, bannerError = null) }
+                    }
 
-                val lastSync = getPeopleUseCase.getLastSyncedAt()
-                _state.update { it.copy(lastSyncedAt = lastSync) }
+                    val lastSync = getPeopleUseCase.getLastSyncedAt()
+                    _state.update { it.copy(lastSyncedAt = lastSync) }
 
-                getPeopleUseCase.sync().fold(
-                    onSuccess = {
-                        log.d { "Synced people from server" }
-                        _state.update {
-                            it.copy(
-                                isBuilding = false,
-                                isSyncing = false,
-                                error = null
-                            )
-                        }
-                    },
-                    onFailure = {
-                        log.e { "Failed to sync people from server" }
-                        if (!hasCachedPeople) {
+                    getPeopleUseCase.sync().fold(
+                        onSuccess = {
+                            log.d { "Synced people from server" }
                             _state.update {
                                 it.copy(
                                     isBuilding = false,
                                     isSyncing = false,
-                                    error = ConnectionUiMessage.NoConnectionToServer
+                                    error = null
                                 )
                             }
-                        } else {
-                            _state.update {
-                                it.copy(
-                                    isSyncing = false,
-                                    bannerError = ConnectionUiMessage.CannotConnectToServer
-                                )
+                        },
+                        onFailure = {
+                            log.e { "Failed to sync people from server" }
+                            if (!hasCachedPeople) {
+                                _state.update {
+                                    it.copy(
+                                        isBuilding = false,
+                                        isSyncing = false,
+                                        error = ConnectionUiMessage.NoConnectionToServer
+                                    )
+                                }
+                            } else {
+                                _state.update {
+                                    it.copy(
+                                        isSyncing = false,
+                                        bannerError = ConnectionUiMessage.CannotConnectToServer
+                                    )
+                                }
                             }
                         }
-                    }
-                )
+                    )
+                }
+            } finally {
+                _state.update { it.copy(isBuilding = false, isSyncing = false) }
             }
         }
     }

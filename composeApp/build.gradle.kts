@@ -56,14 +56,14 @@ abstract class GenerateLocalLoginDefaultsTask : DefaultTask() {
     @TaskAction
     fun generate() {
         val props = Properties()
-        val localPropertiesFile = localProperties.asFile.get()
-        if (includeLocalDefaults.get() && localPropertiesFile.isFile) {
-            localPropertiesFile.inputStream().use(props::load)
+        val includeDefaults = includeLocalDefaults.get()
+        if (includeDefaults) {
+            localProperties.asFile.orNull?.inputStream()?.use(props::load)
         }
-        val serverUrl = if (includeLocalDefaults.get()) {
+        val serverUrl = if (includeDefaults) {
             props.getProperty("immichGallery.loginServerUrl") ?: loginServerUrl.get()
         } else ""
-        val apiKey = if (includeLocalDefaults.get()) {
+        val apiKey = if (includeDefaults) {
             props.getProperty("immichGallery.loginApiKey") ?: loginApiKey.get()
         } else ""
         val packageDir = outputDir.file("com/udnahc/immichgallery").get().asFile
@@ -119,7 +119,9 @@ abstract class VerifyDistributionLoginDefaultsTask : DefaultTask() {
 }
 
 val generateLocalLoginDefaults = tasks.register<GenerateLocalLoginDefaultsTask>("generateLocalLoginDefaults") {
-    localProperties.set(rootProject.layout.projectDirectory.file("local.properties"))
+    val localPropertiesFile = rootProject.layout.projectDirectory.file("local.properties")
+    // Gradle still validates a missing file if the optional input has a path.
+    localProperties.set(providers.provider { localPropertiesFile }.filter { it.asFile.isFile })
     loginServerUrl.set(
         providers.gradleProperty("immichGallery.loginServerUrl")
             .orElse(providers.environmentVariable("IMMICH_GALLERY_LOGIN_SERVER_URL"))

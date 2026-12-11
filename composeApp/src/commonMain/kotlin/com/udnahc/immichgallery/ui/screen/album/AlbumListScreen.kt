@@ -31,7 +31,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.tooling.preview.Preview
-import com.udnahc.immichgallery.LocalAppActive
+import com.udnahc.immichgallery.canDrawGalleryImages
 import com.udnahc.immichgallery.domain.model.Album
 import com.udnahc.immichgallery.domain.model.DEFAULT_GRID_COLUMN_COUNT
 import com.udnahc.immichgallery.ui.component.AdaptiveThumbnail
@@ -140,7 +140,7 @@ private fun AlbumCard(
         modifier = Modifier.clickable(onClick = onClick)
     ) {
         Column {
-            if (LocalAppActive.current) {
+            if (canDrawGalleryImages) {
                 AdaptiveThumbnail(
                     source = ThumbnailSource(album.thumbnailUrl.orEmpty()),
                     contentDescription = null,

@@ -4,16 +4,22 @@ import androidx.room.deferredTransaction
 import androidx.room.immediateTransaction
 import androidx.room.useReaderConnection
 import androidx.room.useWriterConnection
+import androidx.sqlite.SQLiteException
 import com.udnahc.immichgallery.data.local.AppDatabase
 import com.udnahc.immichgallery.data.local.dao.SQLITE_IN_QUERY_CHUNK_SIZE
 import com.udnahc.immichgallery.data.local.dao.AssetDao
 import com.udnahc.immichgallery.data.local.dao.SyncMetadataDao
 import com.udnahc.immichgallery.data.local.dao.TimelineDao
+import com.udnahc.immichgallery.data.local.dao.TimelineBucketVerificationRow
+import com.udnahc.immichgallery.data.local.dao.TIMELINE_CATALOG_SCOPE
+import com.udnahc.immichgallery.data.local.dao.TIMELINE_COLD_COMPLETE_SCOPE
+import com.udnahc.immichgallery.data.local.dao.TIMELINE_MONTH_SCOPE_PREFIX
 import com.udnahc.immichgallery.data.local.entity.AssetEntity
 import com.udnahc.immichgallery.data.local.entity.SyncMetadataEntity
 import com.udnahc.immichgallery.data.local.entity.TimelineAssetCrossRef
 import com.udnahc.immichgallery.data.local.entity.TimelineBucketEntity
 import com.udnahc.immichgallery.data.model.AssetResponse
+import com.udnahc.immichgallery.data.model.orientedDimensions
 import com.udnahc.immichgallery.data.remote.ImmichApiService
 import com.udnahc.immichgallery.data.remote.TimelineApiCompatibilityException
 import com.udnahc.immichgallery.domain.model.Asset
@@ -23,6 +29,7 @@ import com.udnahc.immichgallery.domain.model.TimelineBucket
 import com.udnahc.immichgallery.domain.model.TimelineBucketAssetSyncResult
 import com.udnahc.immichgallery.domain.model.TimelineBucketSnapshot
 import com.udnahc.immichgallery.domain.model.TimelineBucketSyncResult
+import com.udnahc.immichgallery.domain.model.TimelineCacheException
 import com.udnahc.immichgallery.domain.model.toAssetEntity
 import com.udnahc.immichgallery.domain.model.toDomain
 import com.udnahc.immichgallery.domain.model.toEntity
@@ -62,6 +69,7 @@ class TimelineRepository(
     private val removedAssetMetadata = mutableMapOf<String, RemovedAssetMetadata>()
     private var removalRevision = 0L
     private var metadataRevision = 0L
+    private var catalogRemovalRevision = 0L
     private var metadataRemovalWatermark = 0L
 
     private fun baseUrl(): String = serverConfigRepository.getServerUrl().trimEnd('/')
@@ -69,45 +77,51 @@ class TimelineRepository(
     // --- Reactive Room reads (UI observes these) ---
 
     fun observeBuckets(): Flow<List<TimelineBucket>> =
-        timelineDao.observeBuckets()
-            .map { entities -> entities.map { it.toDomain() } }
-            .distinctUntilChanged()
-            .flowOn(Dispatchers.Default)
+        observeVerification().map { it.buckets }.distinctUntilChanged()
 
-    // --- Suspend reads (for imperative access) ---
+    internal fun observeVerification(): Flow<TimelineVerification> =
+        timelineDao.observeVerification(TIMELINE_MONTH_SCOPE_PREFIX).map { rows ->
+            TimelineVerification(
+                buckets = rows.mapNotNull { it.toVerifiedBucket() },
+                catalogVerified = rows.firstOrNull()?.catalogVerified == true,
+                hasPendingMonths = rows.any { it.bucket != null && it.verifiedCount == null },
+                fingerprints = rows.mapNotNull { row ->
+                    val bucket = row.bucket ?: return@mapNotNull null
+                    row.fingerprint?.let { bucket.timeBucket to it }
+                }.toMap()
+            )
+        }.distinctUntilChanged().flowOn(Dispatchers.Default)
 
-    suspend fun getAssetsForBucket(timeBucket: String): List<Asset> {
+    suspend fun getAssetsForBucket(timeBucket: String): List<Asset> =
+        getVerifiedBucketSnapshot(timeBucket)?.assets.orEmpty()
+
+    suspend fun getBucketSnapshot(timeBucket: String): TimelineBucketSnapshot =
+        checkNotNull(getVerifiedBucketSnapshot(timeBucket)) { "Timeline month is not verified" }
+
+    internal suspend fun getVerifiedBucketSnapshot(timeBucket: String): TimelineBucketSnapshot? {
         val base = baseUrl()
         return withContext(Dispatchers.IO) {
-            assetDao.getTimelineAssets(timeBucket).map { it.toDomain(base) }
-        }
-    }
-
-    suspend fun getBucketSnapshot(timeBucket: String): TimelineBucketSnapshot {
-        val base = baseUrl()
-        val (assets, expectedCount) = withContext(Dispatchers.IO) {
             database.useReaderConnection { reader ->
                 reader.deferredTransaction {
-                    assetDao.getTimelineAssets(timeBucket) to timelineDao.getBucketAssetCount(timeBucket)
+                    val count = timelineDao.getVerifiedBucketCount(timeBucket, TIMELINE_MONTH_SCOPE_PREFIX)
+                        ?: return@deferredTransaction null
+                    val assets = assetDao.getTimelineAssets(timeBucket)
+                    if (assets.size != count) return@deferredTransaction null
+                    TimelineBucketSnapshot(timeBucket, assets.map { it.toDomain(base) }, count)
                 }
             }
         }
-        return TimelineBucketSnapshot(
-            timeBucket = timeBucket,
-            assets = assets.map { it.toDomain(base) },
-            expectedCount = expectedCount
-        )
+    }
+
+    internal suspend fun getVerifiedBuckets(): List<TimelineBucket> = withContext(Dispatchers.IO) {
+        timelineDao.getVerification(TIMELINE_MONTH_SCOPE_PREFIX).mapNotNull { it.toVerifiedBucket() }
     }
 
     suspend fun hasCachedBuckets(): Boolean =
-        withContext(Dispatchers.IO) {
-            timelineDao.getBucketCount() > 0
-        }
+        readTimelineSyncMetadata(TIMELINE_CATALOG_SCOPE) != null
 
     suspend fun hasCompletedColdTimelineSync(): Boolean =
-        withContext(Dispatchers.IO) {
-            syncMetadataDao.getLastSyncedAt(SYNC_SCOPE_TIMELINE_COLD_COMPLETE) != null
-        }
+        readTimelineSyncMetadata(SYNC_SCOPE_TIMELINE_COLD_COMPLETE) != null
 
     suspend fun markColdTimelineSyncComplete() {
         sessionStateRepository.withOperation { token ->
@@ -125,13 +139,16 @@ class TimelineRepository(
     }
 
     suspend fun getLoadedBucketIds(): Set<String> =
-        withContext(Dispatchers.IO) {
-            assetDao.getLoadedTimelineBuckets().toSet()
-        }
+        getVerifiedBuckets().mapTo(mutableSetOf()) { it.timeBucket }
 
-    suspend fun getLastSyncedAt(): Long? {
-        return withContext(Dispatchers.IO) {
-            syncMetadataDao.getLastSyncedAt(SYNC_SCOPE_TIMELINE_BUCKETS)
+    suspend fun getLastSyncedAt(): Long? =
+        readTimelineSyncMetadata(SYNC_SCOPE_TIMELINE_BUCKETS)
+
+    private suspend fun readTimelineSyncMetadata(scope: String): Long? = withContext(Dispatchers.IO) {
+        try {
+            syncMetadataDao.getLastSyncedAt(scope)
+        } catch (error: SQLiteException) {
+            throw TimelineCacheException(error)
         }
     }
 
@@ -164,6 +181,7 @@ class TimelineRepository(
                                     removedAssets += readAssetRows(removedAssetIds)
                                     timelineDao.clearTimelineRefsForBucket(timeBucket)
                                     timelineDao.deleteBucketSnapshot(timeBucket)
+                                    syncMetadataDao.clearScopes(listOf(TIMELINE_MONTH_SCOPE_PREFIX + timeBucket))
                                     assetDao.pruneRemovedAssetCandidates(removedAssetIds)
                                 }
                                 changes.removedBucketIds.chunked(SQLITE_IN_QUERY_CHUNK_SIZE)
@@ -179,6 +197,7 @@ class TimelineRepository(
                             changes to removedAssets
                         }
                         retainRemovedAssetMetadata(removedAssets)
+                        if (changes.removedBucketIds.isNotEmpty()) catalogRemovalRevision++
                         metadataRevision++
                         metadataRemovalWatermark = removalWatermark
                         changes
@@ -200,27 +219,29 @@ class TimelineRepository(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            Result.failure(e)
+            Result.failure(if (e is SQLiteException) TimelineCacheException(e) else e)
         } }
     }
 
     suspend fun syncBucketAssets(timeBucket: String): Result<TimelineBucketAssetSyncResult> {
         return sessionStateRepository.withOperation { token -> try {
             log.d { "Timeline bucket asset sync started bucket=<redacted>" }
-            val allAssets = apiService.getTimelineBucket(timeBucket)
-            val filtered = allAssets.filter { it.visibility != "hidden" }
-            log.d {
-                "Timeline bucket asset sync fetched bucket=<redacted> fetched=<redacted> " +
-                        "visible=<redacted> hidden=<redacted>"
-            }
+            val removalAtRequest = sessionStateRepository.withCommit(token) { catalogRemovalRevision }
+            val members = apiService.getTimelineBucket(timeBucket)
+            log.d { "Timeline bucket asset sync fetched bucket=<redacted> visible=<redacted>" }
             // A newly materialized bucket can contain rows already learned through Album/Person.
-            val incomingIds = filtered.map { it.id }
+            val incomingIds = members.map { it.id }
             val preparation = sessionStateRepository.withCommit(token) {
                 withContext(Dispatchers.IO) { readAssetPreparation(incomingIds) }
             }
-            val assetEntities = prepareTimelineAssets(filtered, preparation.knownAssets)
-            val crossRefs = filtered.mapIndexed { index, response ->
-                TimelineAssetCrossRef(timeBucket, response.id, index)
+            val knownAssets = if (preparation.retained.isEmpty()) {
+                preparation.persisted
+            } else {
+                preparation.retained.mapValues { it.value.asset } + preparation.persisted
+            }
+            val assetEntities = prepareTimelineAssets(members, knownAssets)
+            val crossRefs = members.mapIndexed { index, response ->
+                TimelineAssetCrossRef(timeBucket, response.id, index, response.fileCreatedAt)
             }
             val editedAssetIdsWithDimensions = assetEntities
                 .filter { it.isEdited }
@@ -230,26 +251,44 @@ class TimelineRepository(
                 withContext(NonCancellable + Dispatchers.IO) {
                     database.useWriterConnection { transactor ->
                         val (bucketChanged, removedAssets) = transactor.immediateTransaction<Pair<Boolean, List<AssetEntity>>?> {
-                            // A metadata refresh can retire this bucket while the network request is in flight.
-                            if (timelineDao.getBucketAssetCount(timeBucket) == null) return@immediateTransaction null
+                            if (timelineDao.getBucketAssetCount(timeBucket) == null) {
+                                return@immediateTransaction null
+                            }
+                            // Reject responses that may predate a removal/re-add. Count-only
+                            // metadata refreshes do not affect authoritative payload admission.
+                            check(catalogRemovalRevision == removalAtRequest) {
+                                "Timeline catalog changed during month preparation"
+                            }
                             val before = assetDao.getTimelineAssets(timeBucket)
                             val current = readAssetPreparation(incomingIds)
                             // Another owner may have learned richer metadata while these requests
                             // were in flight. Retry from that state instead of overwriting it.
                             check(current == preparation) { "Shared asset metadata changed during Timeline preparation" }
-                            if (preparation.retained.isEmpty() && shouldSkipTimelineBucketAssetWrite(
+                            val verifiedCount = timelineDao.getVerifiedBucketCount(
+                                timeBucket, TIMELINE_MONTH_SCOPE_PREFIX
+                            )
+                            if ((verifiedCount != null || assetEntities.isEmpty()) &&
+                                preparation.retained.isEmpty() && shouldSkipTimelineBucketAssetWrite(
                                     before, assetEntities, editedAssetIdsWithDimensions
                                 )
-                            ) return@immediateTransaction false to emptyList<AssetEntity>()
+                            ) {
+                                if (verifiedCount == null) verifyMonth(timeBucket)
+                                return@immediateTransaction false to emptyList<AssetEntity>()
+                            }
                             val changed = timelineBucketAssetsChanged(before, assetEntities)
                             val incomingIdSet = incomingIds.toSet()
                             val removedAssetCandidates = timelineDao.getTimelineAssetIds(timeBucket)
                                 .filterNot { it in incomingIdSet }
                             val removedAssets = readAssetRows(removedAssetCandidates)
-                            assetDao.upsertAssetsRefreshingTimelineSnapshots(assetEntities)
+                            // Timeline owns captureTime on the ref. Keep a shared detail timestamp intact.
+                            val sharedAssets = assetEntities.map { candidate ->
+                                val previous = knownAssets[candidate.id]
+                                candidate.copy(createdAt = previous?.createdAt ?: candidate.createdAt)
+                            }
+                            assetDao.upsertAssetsRefreshingTimelineSnapshots(sharedAssets)
                             timelineDao.replaceBucketRefs(timeBucket, crossRefs)
                             assetDao.pruneRemovedAssetCandidates(removedAssetCandidates)
-                            assetDao.refreshTimelineBucketSnapshots(listOf(timeBucket))
+                            verifyMonth(timeBucket)
                             if (changed) {
                                 clearTimelineMosaicArtifactsForBuckets(listOf(timeBucket))
                             }
@@ -275,8 +314,14 @@ class TimelineRepository(
             throw e
         } catch (e: Exception) {
             log.e { "Timeline bucket asset sync failed bucket=<redacted>" }
-            Result.failure(e)
+            Result.failure(if (e is SQLiteException) TimelineCacheException(e) else e)
         } }
+    }
+
+    // Called in the same transaction as membership replacement, even for a first verified empty month.
+    private suspend fun verifyMonth(timeBucket: String) {
+        assetDao.refreshTimelineBucketSnapshots(listOf(timeBucket))
+        syncMetadataDao.upsert(SyncMetadataEntity(TIMELINE_MONTH_SCOPE_PREFIX + timeBucket, currentEpochMillis()))
     }
 
     // Call under the session commit boundary, on IO, so DB pruning cannot race the fallback read.
@@ -305,9 +350,7 @@ class TimelineRepository(
     private data class AssetPreparation(
         val persisted: Map<String, AssetEntity>,
         val retained: Map<String, RemovedAssetMetadata>
-    ) {
-        val knownAssets: Map<String, AssetEntity> get() = retained.mapValues { it.value.asset } + persisted
-    }
+    )
 
     private data class RemovalCleanupSnapshot(
         val metadataRevision: Long,
@@ -329,14 +372,24 @@ class TimelineRepository(
                             // than overwriting them with false or retaining an obsolete crop forever.
                             val detail = apiService.getAssetInfo(response.id)
                             require(detail.id == response.id) { "Asset detail identity mismatch" }
-                            val detailEntity = detail.toAssetEntity()
-                            val aspect = if (detail.isEdited) {
-                                editsEnricher.resolve(listOf(detail))[detail.id]
-                                    ?: error("Known edited asset dimensions could not be refreshed")
-                            } else {
-                                detailEntity.aspectRatio
+                            check(!detail.isArchived && detail.visibility == "timeline") {
+                                "Asset detail no longer belongs to Timeline"
                             }
-                            detailEntity.copy(aspectRatio = aspect, editsResolved = detail.isEdited)
+                            val detailEntity = detail.toAssetEntity()
+                            when {
+                                !detail.isEdited -> detailEntity
+                                detail.exifInfo?.orientedDimensions() != null ->
+                                    detailEntity.copy(
+                                        aspectRatio = editsEnricher.resolveTimelineAspect(detail),
+                                        editsResolved = true
+                                    )
+                                cachedById[response.id]?.editsResolved == false -> {
+                                    val provisional = response.ratio?.takeIf { it.isFinite() && it > 0f }
+                                        ?: error("Missing valid provisional Timeline dimensions")
+                                    detailEntity.copy(aspectRatio = provisional)
+                                }
+                                else -> error("Missing dimensions for a previously resolved edit")
+                            }
                         }
                     }
                 }.awaitAll()
@@ -436,7 +489,7 @@ class TimelineRepository(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            Result.failure(e)
+            Result.failure(if (e is SQLiteException) TimelineCacheException(e) else e)
         } }
     }
 
@@ -452,10 +505,13 @@ class TimelineRepository(
                     timelineDao.clearBuckets()
                     timelineDao.clearAllTimelineRefs()
                     timelineDao.clearAllBucketSnapshots()
+                    syncMetadataDao.clearScopes(listOf(TIMELINE_CATALOG_SCOPE, TIMELINE_COLD_COMPLETE_SCOPE))
+                    syncMetadataDao.clearScopePrefix(TIMELINE_MONTH_SCOPE_PREFIX)
                 }
                 removedAssetMetadata.clear()
                 removalRevision = 0L
                 metadataRevision = 0L
+                catalogRemovalRevision = 0L
                 metadataRemovalWatermark = 0L
             }
         }
@@ -465,12 +521,22 @@ class TimelineRepository(
         kotlin.time.Clock.System.now().toEpochMilliseconds()
 
     companion object {
-        const val SYNC_SCOPE_TIMELINE_BUCKETS = "timeline_buckets"
-        const val SYNC_SCOPE_TIMELINE_COLD_COMPLETE = "timeline_cold_complete"
+        const val SYNC_SCOPE_TIMELINE_BUCKETS = TIMELINE_CATALOG_SCOPE
+        const val SYNC_SCOPE_TIMELINE_COLD_COMPLETE = TIMELINE_COLD_COMPLETE_SCOPE
         private const val FULL_SYNC_BUCKET_PARALLELISM = 4
         private const val EDITED_ASSET_REFRESH_PARALLELISM = 8
     }
 }
+
+internal data class TimelineVerification(
+    val buckets: List<TimelineBucket>,
+    val catalogVerified: Boolean,
+    val hasPendingMonths: Boolean,
+    val fingerprints: Map<String, String>
+)
+
+private fun TimelineBucketVerificationRow.toVerifiedBucket(): TimelineBucket? =
+    verifiedCount?.let { count -> bucket?.toDomain()?.copy(count = count) }
 
 internal suspend fun syncTimelineBucketAssetsConcurrently(
     buckets: List<TimelineBucket>,
@@ -480,7 +546,7 @@ internal suspend fun syncTimelineBucketAssetsConcurrently(
     data class BucketSyncOutcome(
         val timeBucket: String,
         val result: TimelineBucketAssetSyncResult?,
-        val compatibilityError: TimelineApiCompatibilityException?
+        val error: Throwable?
     )
 
     val outcomes = coroutineScope {
@@ -488,20 +554,13 @@ internal suspend fun syncTimelineBucketAssetsConcurrently(
             async(Dispatchers.IO) {
                 try {
                     val result = syncBucketAssets(bucket)
-                    val compatibilityError = result.exceptionOrNull() as? TimelineApiCompatibilityException
-                    if (compatibilityError != null) {
-                        onProgress(false)
-                        return@async BucketSyncOutcome(bucket.timeBucket, null, compatibilityError)
-                    }
-                    val bucketResult = result.getOrNull()
-                    onProgress(bucketResult != null)
-                    BucketSyncOutcome(bucket.timeBucket, bucketResult, null)
+                    onProgress(result.isSuccess)
+                    BucketSyncOutcome(bucket.timeBucket, result.getOrNull(), result.exceptionOrNull())
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
                     onProgress(false)
-                    val compatibilityError = e as? TimelineApiCompatibilityException
-                    BucketSyncOutcome(bucket.timeBucket, null, compatibilityError)
+                    BucketSyncOutcome(bucket.timeBucket, null, e)
                 }
             }
         }.awaitAll()
@@ -512,9 +571,10 @@ internal suspend fun syncTimelineBucketAssetsConcurrently(
         changedBucketIds = outcomes.mapNotNull { it.result }
             .filter { it.changed }
             .map { it.timeBucket }
-            .toSet()
+            .toSet(),
+        cacheFailedBucketIds = outcomes.filter { it.error is TimelineCacheException }.map { it.timeBucket }.toSet()
     )
-    outcomes.mapNotNull { it.compatibilityError }.firstOrNull()?.let { error ->
+    outcomes.firstNotNullOfOrNull { it.error as? TimelineApiCompatibilityException }?.let { error ->
         return Result.failure(TimelineAssetSyncCompatibilityException(partialResult, error))
     }
     return Result.success(partialResult)

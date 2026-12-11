@@ -225,7 +225,7 @@ fun MainScreen(
     )
 
     val barColor = MaterialTheme.colorScheme.background.copy(alpha = BAR_ALPHA)
-    val showShellOverlays = !overlayActive && !(isTimelineTab && activeTab?.coldSyncBlocking == true)
+    val showShellOverlays = !overlayActive
 
     Box(modifier = Modifier.fillMaxSize()) {
         MainTabNavHost(
@@ -295,7 +295,6 @@ fun MainScreen(
 internal class TabShellCallbacks {
     var refresh by mutableStateOf<(() -> Unit)?>(null)
     var syncing by mutableStateOf(false)
-    var coldSyncBlocking by mutableStateOf(false)
     var prepareMosaic by mutableStateOf<(suspend (ViewConfig) -> Result<Unit>)?>(null)
 }
 
@@ -336,7 +335,6 @@ private fun MainTabNavHost(
                 onPersonClick = onPersonClick,
                 onRefreshCallback = { callbacks.refresh = it },
                 onSyncingState = { callbacks.syncing = it },
-                onColdSyncBlockingState = { callbacks.coldSyncBlocking = it },
                 onMosaicPrepareCallback = { callbacks.prepareMosaic = it },
                 onDateNavigationActions = onDateNavigationActions,
                 onShowInTimeline = onShowInTimeline,

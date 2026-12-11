@@ -39,6 +39,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import com.udnahc.immichgallery.LocalAppActive
+import com.udnahc.immichgallery.canDrawGalleryImages
 import com.udnahc.immichgallery.domain.model.Asset
 import com.udnahc.immichgallery.domain.model.AssetType
 import com.udnahc.immichgallery.ui.theme.Dimens
@@ -77,7 +78,8 @@ internal fun ViewerFilmstrip(
     val latestTotalPages by rememberUpdatedState(totalPages)
     val latestOnPageSelected by rememberUpdatedState(onPageSelected)
     val latestOnVisiblePagesChanged by rememberUpdatedState(onVisiblePagesChanged)
-    val appActive = LocalAppActive.current
+    val canDraw = canDrawGalleryImages
+    val appActive = LocalAppActive.current && canDraw
     val latestAppActive by rememberUpdatedState(appActive)
     val visiblePages by remember(listState) {
         derivedStateOf {
@@ -131,7 +133,7 @@ internal fun ViewerFilmstrip(
         horizontalArrangement = Arrangement.spacedBy(Dimens.mediumSpacing)
     ) {
         items(count = totalPages, key = pageKey, contentType = { "viewer-thumbnail" }) { page ->
-            val asset = if (appActive && page in visiblePages) assetForPage(page) else null
+            val asset = if (canDraw && page in visiblePages) assetForPage(page) else null
             ViewerFilmstripThumbnail(
                 asset = asset,
                 page = page,

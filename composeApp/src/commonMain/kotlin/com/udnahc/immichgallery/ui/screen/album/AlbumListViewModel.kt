@@ -62,49 +62,53 @@ class AlbumListViewModel(
 
     private fun syncFromServer() {
         syncGate.launch(viewModelScope, Dispatchers.IO) {
-            syncActivityTracker.track(SyncActivityKey.Albums) {
-                val hasCachedAlbums = getAlbumsUseCase.hasCachedAlbums()
+            try {
+                syncActivityTracker.track(SyncActivityKey.Albums) {
+                    val hasCachedAlbums = getAlbumsUseCase.hasCachedAlbums()
 
-                if (!hasCachedAlbums) {
-                    _state.update { it.copy(isBuilding = true, error = null) }
-                } else {
-                    _state.update { it.copy(isSyncing = true, bannerError = null) }
-                }
+                    if (!hasCachedAlbums) {
+                        _state.update { it.copy(isBuilding = true, error = null) }
+                    } else {
+                        _state.update { it.copy(isSyncing = true, bannerError = null) }
+                    }
 
-                val lastSync = getAlbumsUseCase.getLastSyncedAt()
-                _state.update { it.copy(lastSyncedAt = lastSync) }
+                    val lastSync = getAlbumsUseCase.getLastSyncedAt()
+                    _state.update { it.copy(lastSyncedAt = lastSync) }
 
-                getAlbumsUseCase.sync().fold(
-                    onSuccess = {
-                        log.d { "Synced albums from server" }
-                        _state.update {
-                            it.copy(
-                                isBuilding = false,
-                                isSyncing = false,
-                                error = null
-                            )
-                        }
-                    },
-                    onFailure = {
-                        log.e { "Failed to sync albums from server" }
-                        if (!hasCachedAlbums) {
+                    getAlbumsUseCase.sync().fold(
+                        onSuccess = {
+                            log.d { "Synced albums from server" }
                             _state.update {
                                 it.copy(
                                     isBuilding = false,
                                     isSyncing = false,
-                                    error = ConnectionUiMessage.NoConnectionToServer
+                                    error = null
                                 )
                             }
-                        } else {
-                            _state.update {
-                                it.copy(
-                                    isSyncing = false,
-                                    bannerError = ConnectionUiMessage.CannotConnectToServer
-                                )
+                        },
+                        onFailure = {
+                            log.e { "Failed to sync albums from server" }
+                            if (!hasCachedAlbums) {
+                                _state.update {
+                                    it.copy(
+                                        isBuilding = false,
+                                        isSyncing = false,
+                                        error = ConnectionUiMessage.NoConnectionToServer
+                                    )
+                                }
+                            } else {
+                                _state.update {
+                                    it.copy(
+                                        isSyncing = false,
+                                        bannerError = ConnectionUiMessage.CannotConnectToServer
+                                    )
+                                }
                             }
                         }
-                    }
-                )
+                    )
+                }
+            } finally {
+                _state.update { it.copy(isBuilding = false, isSyncing = false) }
             }
         }
     }

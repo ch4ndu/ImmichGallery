@@ -25,7 +25,7 @@ For Timeline rendering, overlay, scrollbar, and Mosaic display behavior, also re
 ## Timeline API Contract
 
 - Both `/api/timeline/buckets` and `/api/timeline/bucket` send query parameters
-  through Ktor builders and request `withStacked=true`. `timeBucket` is never
+  through Ktor builders and request `withStacked=true` and `visibility=timeline`. `timeBucket` is never
   manually concatenated into a URL.
 - The columnar bucket response requires `createdAt`, `duration`, `id`,
   `isImage`, `fileCreatedAt`, `isFavorite`, `isTrashed`, `livePhotoVideoId`,
@@ -34,14 +34,18 @@ For Timeline rendering, overlay, scrollbar, and Mosaic display behavior, also re
   required non-null element types must also decode as non-null. `stack` alone
   may be absent, and when present it must be exactly `id.size` with valid stack
   tuples. Decode, tuple, and shape failures become the sanitized
-  Timeline compatibility result and cannot replace existing Room rows.
+  Timeline compatibility result and cannot replace existing Room rows. The API
+  returns only unarchived Timeline-visible photos and videos to the repository.
+  Each ref stores the canonical UTC `fileCreatedAt` from the columnar response,
+  including offsetless UTC.
+  Offsetless EXIF values retain their local-time semantics.
 
 ## Sync Mode Selection
 
 `TimelineViewModel.syncFromServer()` computes cold vs cached launch:
 
 ```text
-hasWarmTimelineCache = hasCachedBuckets && hasCompletedColdTimelineSync
+hasWarmTimelineCache = hasVerifiedCatalog && hasCompletedColdTimelineSync
 
 if !hasWarmTimelineCache:
   mode = Cold
@@ -49,14 +53,15 @@ else:
   mode = CachedLaunch
 ```
 
-- Cached bucket metadata alone is not enough for warm launch. A failed cold sync can write metadata before assets and geometry are complete.
-- The cold-complete marker lives in `sync_metadata`.
-- Warm launch is allowed only when bucket metadata exists and the cold-complete marker exists.
+- Room reads the filtered catalog marker and its months in one snapshot,
+  including a verified empty library. The cold-complete marker selects the sync
+  policy. Before removing a month, sync validates the full server month key.
+- The UI reads each month’s verification separately. After a partial refresh it immediately admits verified months, including empty ones. Unverified months contribute no pages to the grid, scrollbar, Mosaic or slideshow. A pending-month message and the collection tabs remain available while rebuilding.
 - Manual refresh is the explicit top-bar refresh path after warm cache exists and bypasses this mode function by building a `TimelineManualSyncRequest`.
 - `TimelineViewModel` can run a cache-only warm policy through `DISABLE_TIMELINE_NON_MANUAL_SERVER_SYNC`. When enabled, completed-cold-cache launch and bucket visibility changes do not hit the server; cold sync and manual refresh remain the only Timeline server refresh paths.
 
 Detached desktop slideshows preserve this policy. Their window-owned loader
-reads captured bucket membership from Room through `GetBucketAssetsUseCase`,
+reconciles captured counts and the opening ID with the active session’s verified Room membership through `GetBucketAssetsUseCase`,
 without retaining the Timeline screen or invoking refresh Actions. Missing or
 partial expected rows stay cache-unavailable and require manual refresh; a retry
 may reread the cache but cannot silently fetch from the server. Presentation and
@@ -64,30 +69,29 @@ window ownership are documented in `media-viewer.md`.
 
 ## Cold Sync
 
-Cold sync is the only blocking Timeline sync path. It runs when there is no warm Timeline cache or the previous cold sync did not mark completion.
+Cold sync runs until the filtered catalog and required content have completed. The initial Timeline loading gate applies until a verified catalog is available.
 
 ### UI State
 
-1. `TimelineViewModel` sets `_isBuilding = true` and clears `_buildError`.
-2. `TimelineScreen` renders the full-screen blocking loading state.
-3. The shell hides normal top and bottom controls while the blocking state is active.
-4. The normal grid, scrollbar, overlay host, banners, and visible-bucket effects are not composed.
-5. The loading gate still reports full Timeline width and height so later geometry requests use the same full-surface bounds.
+1. `TimelineViewModel` starts a cold-sync attempt and clears the previous build error.
+2. The loading gate reports Timeline width and height. The shell keeps Albums and People reachable.
+3. Once the catalog is verified, the Timeline displays verified content and reports pending months. If the cold asset request loses its connection or returns an incompatible response, show the specific error alongside the verified grid. Albums and People remain available.
 
 ### Algorithm
 
 1. Wait until `availableWidth > 0`.
 2. Read the previous `lastSyncedAt` value for display.
 3. Fetch `/api/timeline/buckets`.
-   Before the first Timeline request in a process, fetch stable `/api/server/version` for diagnostics. Timeline endpoints remain internal, so decode failures and mismatched column lengths are reported as a typed incompatibility error that includes the server version and endpoint. Do not reject a server solely because its version is unfamiliar.
-4. Write `TimelineBucketEntity` rows and metadata sync timestamp.
-5. Set `_bucketData.buckets` to the fetched bucket list.
-6. Sync every bucket asset through `SyncAllTimelineAssetsAction`.
+   Before the first Timeline request in a process, fetch stable `/api/server/version` for diagnostics. A malformed catalog or month response produces a typed incompatibility error with the server version and endpoint. This includes invalid month keys, inconsistent columns and unknown visibility values. An unfamiliar version alone is accepted.
+4. Commit the catalog rows and the filtered catalog’s sync timestamp together in Room.
+5. Use the fetched catalog to schedule each month’s asset sync. The Room
+   verification flow supplies `_bucketData.buckets` from verified membership.
+   A newly discovered month stays pending until its asset response commits.
+6. Sync the catalog’s months through `SyncAllTimelineAssetsAction`. A successful
+   empty month also receives a verification marker.
 7. Retry failed asset buckets once.
-8. If any bucket still fails:
-   - set `_isBuilding = false`;
-   - set `_buildError = NoConnectionToServer`;
-   - do not mark cold sync complete.
+8. If any month still fails, finish the attempt with an error. Leave the
+   cold-complete marker unset and keep previously verified months available.
 9. Removed-bucket Mosaic rows are already cleared atomically inside the
    metadata `immediateTransaction` in `TimelineRepository.syncBuckets()` (all
    four Timeline Mosaic artifact tables, chunked by `SQLITE_IN_QUERY_CHUNK_SIZE`)
@@ -132,8 +136,9 @@ For each bucket:
    boundary so they cannot race pruning and retained-copy publication.
    For previously known-edited assets, fetch full asset info and freshly resolve
    its edit actions. An authoritative `isEdited = false` removes obsolete edit
-   metadata and restores the full response's aspect. Any required fetch or edit
-   resolution failure fails this bucket before writing. One repository-wide
+   metadata and restores the full response's aspect. A matching detail response with unusable pre-edit EXIF may keep a valid
+   provisional aspect only for a previously unresolved edit. It retries on
+   later sync. Fetch, identity and geometry calculation failures preserve the bucket. One repository-wide
    semaphore bounds these requests to eight across all concurrent buckets.
    Unknown edits remain undiscovered until a full detail response learns them;
    Timeline does not fetch detail for every cold asset.
@@ -144,7 +149,7 @@ For each bucket:
    - every known-edited asset is already `editsResolved = true` in Room.
 6. If the skip predicate passes:
    - do not upsert assets;
-   - do not replace refs;
+   - preserve refs and record a missing month verification, including an empty list;
    - return `changed = false`.
 7. Otherwise:
    - verify inside the writer transaction that incoming persisted metadata and
@@ -191,18 +196,18 @@ expected positive-count cached/loaded buckets via
 `PrepareTimelineMosaicCacheAction` while keeping the skeleton gate closed, and
 hydrates in-memory skeletons, bucket geometry, and section geometry for both
 groupings under `timelineRuntimePublicationMutex` before marking the skeleton
-`Loaded` and opening `timelineGeometryReady` (authoritative cold-empty libraries store empty dual-group identities only when `failedBucketIds.isEmpty()` and `buckets.isEmpty()`; if either `MONTH` or `DAY` remains
-incomplete after repair, the skeleton load is marked `Failed`, `timelineGeometryReady`
-stays `false`, the skeleton gate remains closed so estimated placeholders are
-never exposed, a retryable error is surfaced via `_buildError` when no prior
-layout exists or `bannerError` when holding a prior layout, and manual refresh /
-retry re-runs dual-group skeleton repair even when zero server buckets changed).
+`Loaded` and opening `timelineGeometryReady`. A verified empty library stores
+empty dual-group identities when both `failedBucketIds` and `buckets` are empty.
+If either grouping remains incomplete, the skeleton becomes `Failed` and the
+gate stays closed. Available photos keep their usable layout. A verified grid
+without drawable photos offers local Retry. It repairs both groupings even
+when server membership is unchanged.
 
 ### Startup Shape
 
 1. Room bucket metadata is observed immediately.
-2. Cached bucket ids are read from existing `timeline_asset_refs`.
-3. `_bucketData.cachedBuckets` records buckets that have cached refs.
+2. Room projects the catalog and its per-month verification entries.
+3. `_bucketData.cachedBuckets` includes every verified month, including verified empty months.
 4. `_bucketData.loadedBuckets` means renderable assets are already in `bucketAssetsCache`; it is not a synonym for cached Room refs.
 5. Timeline display projection is in-memory only. `buildTimelineState()`, `buildDisplayItems()`, and bucket projection must never read Room. If cached refs exist but assets are not materialized, the grid renders headers/placeholders.
 6. Visible or targeted buckets materialize assets from Room first. For Mosaic buckets with matching aggregate geometry but no renderable section state yet, materialization must keep the exact aggregate placeholder height instead of replacing it with a count estimate. While lazy-list scrolling or scrollbar dragging is active, target changes are recorded but do not start materialization, Mosaic reads, or geometry work. At settle, the final scrollbar target is published first, followed by settled visible buckets. Current-radius neighbor prefetch begins only after `250ms` of continued idle time and publishes in bounded local chunks so launch or fast scroll does not trigger one RowPacking/display-index rebuild per bucket. If the cache-only warm policy is disabled, these buckets may then refresh from the server; if it is enabled, they stay cache-only until manual refresh.
@@ -337,10 +342,10 @@ Manual refresh loops through every current metadata bucket inside `TimelineManua
    in-memory assets, runtime Mosaic state, and layout revisions.
 5. Keep cached rows visible on failure by applying failure state only after the coordinator result returns.
 6. For unchanged buckets, suppress publication and Mosaic work.
-7. At the end, the ViewModel sets:
-   - `bannerError = CannotConnectToServer` if any bucket failed;
-   - `bannerSuccess = ConnectedToServer` only when recovering from a previous banner error;
-   - `isSyncing = false`.
+7. The ViewModel clears `isSyncing` when the refresh finishes. Its message
+   identifies whether the connection, server response, local cache access or
+   Mosaic preparation failed. A successful server refresh can report
+   reconnection after a previous connection error.
 
 ### Mosaic Policy
 
@@ -372,7 +377,18 @@ No-op refresh may:
 
 ## Failure Rules
 
-- Cold sync failure keeps the blocking retry state and does not mark cold sync complete.
+- A failed cold sync keeps its completion marker unset. Dismissing the error
+  leaves the next Refresh eligible to retry cold sync. Failed startup metadata
+  reads, local publication or marker writes report a cache error. Failed
+  Mosaic preparation requests local layout repair.
+- If the first cached Mosaic layout fails for verified photos and the grid has
+  no drawable photos, the Timeline shows the layout error and Retry. Retry
+  rebuilds the layout from the local cache, including offline. A usable layout
+  stays visible when another month is pending. When an empty Timeline gains
+  verified photos, its page count updates while the new layout is being prepared.
+- Local layout recovery clears its own Mosaic error. A connection error from a
+  failed server refresh stays visible until dismissed or resolved by a server
+  refresh.
 - Warm visible refresh failure can show a bucket error only when no cached rows are available.
 - Manual refresh failure keeps cached rows visible and reports a banner after the loop.
 - Removed buckets clear refs and Mosaic artifacts immediately.

@@ -1,6 +1,7 @@
 package com.udnahc.immichgallery.data.model
 
 import androidx.compose.runtime.Immutable
+import kotlinx.serialization.Required
 import kotlinx.serialization.Serializable
 
 @Immutable
@@ -12,7 +13,7 @@ data class SearchResponse(
 @Immutable
 @Serializable
 data class SearchResultAssets(
-    val items: List<AssetResponse> = emptyList(),
+    @Required val items: List<AssetResponse> = emptyList(),
     val nextPage: String? = null
 )
 

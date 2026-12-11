@@ -19,34 +19,37 @@ class TimelineRefreshQueueOrderingTest {
     @Test
     fun diskSyncLeavesBucketsForVisibleMaterializationAndPreservesNoOpIdentity() {
         val initial = BucketData(
-            cachedBuckets = setOf("changed", "unchanged", "failed"),
-            loadedBuckets = setOf("changed", "unchanged", "failed")
+            cachedBuckets = setOf("changed", "unchanged", "verified-failed"),
+            loadedBuckets = setOf("changed", "unchanged", "verified-failed"),
+            assetRevisions = mapOf("unchanged" to 2, "verified-failed" to 3)
         )
+        val failed = setOf("verified-failed", "unverified-failed")
         val diskSynced = initial.publishAssetSyncBuckets(
             successfulBucketIds = setOf("changed", "unchanged", "disk-only"),
-            failedBucketIds = setOf("failed"),
+            failedBucketIds = failed,
             changedSuccessfulBucketIds = setOf("changed")
         )
-        assertEquals(setOf("changed", "unchanged", "disk-only"), diskSynced.cachedBuckets)
-        assertEquals(setOf("unchanged"), diskSynced.loadedBuckets)
-        assertEquals(mapOf("changed" to 1), diskSynced.assetRevisions)
+        assertEquals(setOf("changed", "unchanged", "disk-only", "verified-failed"), diskSynced.cachedBuckets)
+        assertEquals(setOf("unchanged", "verified-failed"), diskSynced.loadedBuckets)
+        assertEquals(setOf("unverified-failed"), diskSynced.failedBuckets)
+        assertEquals(initial.assetRevisions + ("changed" to 1), diskSynced.assetRevisions)
         assertSame(diskSynced, diskSynced.publishAssetSyncBuckets(
             successfulBucketIds = setOf("changed", "unchanged", "disk-only"),
-            failedBucketIds = setOf("failed"),
+            failedBucketIds = failed,
             changedSuccessfulBucketIds = emptySet()
         ))
 
         val visible = timelineCachedMaterializationClaims(
-            requestedBuckets = listOf("disk-only", "changed", "unchanged"),
+            requestedBuckets = listOf("disk-only", "changed", "unchanged", "verified-failed", "unverified-failed"),
             cachedBuckets = diskSynced.cachedBuckets,
             loadedBuckets = diskSynced.loadedBuckets,
             materializingBuckets = emptySet(),
-            inMemoryBuckets = setOf("unchanged")
+            inMemoryBuckets = setOf("unchanged", "verified-failed")
         )
         assertEquals(listOf("disk-only", "changed"), visible)
         val stamp = TimelineRuntimeBucketGenerationStamp(bucketGeneration = 0L)
         val (materialized) = diskSynced.publishMaterializedBucketsWithStamps(visible.associateWith { stamp })
-        assertEquals(setOf("disk-only", "changed", "unchanged"), materialized.loadedBuckets)
+        assertEquals(setOf("disk-only", "changed", "unchanged", "verified-failed"), materialized.loadedBuckets)
     }
 
     @Test

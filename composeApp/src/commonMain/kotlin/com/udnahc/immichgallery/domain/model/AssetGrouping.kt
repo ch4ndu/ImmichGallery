@@ -27,6 +27,12 @@ enum class GroupSize { NONE, MONTH, DAY }
 fun groupAssets(
     assets: List<Asset>,
     groupSize: GroupSize
+): List<AssetGroup> = groupAssets(assets, groupSize, preserveSourceOrder = false)
+
+internal fun groupAssets(
+    assets: List<Asset>,
+    groupSize: GroupSize,
+    preserveSourceOrder: Boolean
 ): List<AssetGroup> {
     if (assets.isEmpty()) return emptyList()
     if (groupSize == GroupSize.NONE) return listOf(AssetGroup("", assets))
@@ -41,18 +47,24 @@ fun groupAssets(
             val date = localDate ?: LocalDate.parseOrNull(asset.createdAt.take(10))
             if (date != null && groupSize == GroupSize.MONTH) LocalDate(date.year, date.month, 1) else date
         }
-    val datedGroups = grouped.entries.sortedByDescending { it.key }.mapNotNull { (date, entries) ->
+    // Album refs already have the server's order. Keep the first occurrence of
+    // each date and the original asset order within it, with unknown dates last.
+    val groups = if (preserveSourceOrder) grouped.entries else grouped.entries.sortedByDescending { it.key }
+    val datedGroups = groups.mapNotNull { (date, entries) ->
         if (date == null) return@mapNotNull null
-        val ordered = entries.sortedWith(compareByDescending<Pair<Asset, Instant?>> { it.second }
-            .thenByDescending { it.first.createdAt }).map { it.first }
+        val ordered = if (preserveSourceOrder) entries else {
+            entries.sortedWith(compareByDescending<Pair<Asset, Instant?>> { it.second }
+                .thenByDescending { it.first.createdAt })
+        }
+        val groupAssets = ordered.map { it.first }
         if (groupSize == GroupSize.MONTH) {
             val monthNumber = date.month.ordinal + 1
             AssetGroup(
-                "month:${date.year}-${monthNumber.toString().padStart(2, '0')}", ordered,
+                "month:${date.year}-${monthNumber.toString().padStart(2, '0')}", groupAssets,
                 AssetGroupDisplayLabel.Month(date.year, monthNumber)
             )
         } else {
-            AssetGroup("day:$date", ordered, AssetGroupDisplayLabel.Day(date))
+            AssetGroup("day:$date", groupAssets, AssetGroupDisplayLabel.Day(date))
         }
     }
     val unknown = grouped[null]?.let { entries ->

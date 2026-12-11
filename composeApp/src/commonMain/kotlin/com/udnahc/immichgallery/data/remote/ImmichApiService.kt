@@ -31,6 +31,8 @@ import io.ktor.client.request.setBody
 import io.ktor.http.ContentType
 import io.ktor.http.contentType
 import io.ktor.serialization.JsonConvertException
+import kotlinx.datetime.LocalDate
+import kotlinx.datetime.parseOrNull
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.Serializable
@@ -38,7 +40,7 @@ import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.intOrNull
-import kotlinx.datetime.LocalDate
+import kotlin.time.Instant
 
 class ImmichApiService(
     private val httpClient: HttpClient,
@@ -84,11 +86,13 @@ class ImmichApiService(
         val endpoint = "/api/timeline/buckets"
         val session = requestSession()
         val version = timelineServerVersion(session.baseUrl)
-        return try {
-            httpClient.get("${session.baseUrl}$endpoint") {
-                header("x-api-key", session.apiKey)
-                parameter("withStacked", true)
-            }.body()
+        val response = httpClient.get("${session.baseUrl}$endpoint") {
+            header("x-api-key", session.apiKey)
+            parameter("withStacked", true)
+            parameter("visibility", "timeline")
+        }
+        val buckets = try {
+            response.body<List<TimeBucketResponse>>()
         } catch (_: SerializationException) {
             throw TimelineApiCompatibilityException(
                 version.toString(), endpoint, TimelineCompatibilityCategory.DECODING
@@ -98,6 +102,11 @@ class ImmichApiService(
                 version.toString(), endpoint, TimelineCompatibilityCategory.DECODING
             )
         }
+        val keys = mutableSetOf<String>()
+        if (!buckets.all { it.count >= 0 && isTimelineMonthKey(it.timeBucket) && keys.add(it.timeBucket) }) {
+            throw TimelineApiCompatibilityException(version.toString(), endpoint, TimelineCompatibilityCategory.SHAPE)
+        }
+        return buckets
     }
 
     suspend fun getTimelineBucket(
@@ -106,13 +115,14 @@ class ImmichApiService(
         val endpoint = "/api/timeline/bucket"
         val session = requestSession()
         val version = timelineServerVersion(session.baseUrl)
-        try {
-            val columnar = httpClient.get("${session.baseUrl}$endpoint") {
-                header("x-api-key", session.apiKey)
-                parameter("timeBucket", timeBucket)
-                parameter("withStacked", true)
-            }.body<TimelineBucketColumnarResponse>()
-            return columnar.toAssetResponses()
+        val response = httpClient.get("${session.baseUrl}$endpoint") {
+            header("x-api-key", session.apiKey)
+            parameter("timeBucket", timeBucket)
+            parameter("withStacked", true)
+            parameter("visibility", "timeline")
+        }
+        val columnar = try {
+            response.body<TimelineBucketColumnarResponse>()
         } catch (_: SerializationException) {
             throw TimelineApiCompatibilityException(
                 version.toString(), endpoint, TimelineCompatibilityCategory.DECODING
@@ -121,11 +131,28 @@ class ImmichApiService(
             throw TimelineApiCompatibilityException(
                 version.toString(), endpoint, TimelineCompatibilityCategory.DECODING
             )
-        } catch (_: IllegalArgumentException) {
-            throw TimelineApiCompatibilityException(
-                version.toString(), endpoint, TimelineCompatibilityCategory.SHAPE
-            )
         }
+        val assets = try {
+            columnar.toAssetResponses()
+        } catch (_: IllegalArgumentException) {
+            throw TimelineApiCompatibilityException(version.toString(), endpoint, TimelineCompatibilityCategory.SHAPE)
+        }
+
+        val visibilities = setOf("timeline", "archive", "hidden", "locked")
+        if (assets.any { it.visibility !in visibilities }) {
+            throw TimelineApiCompatibilityException(version.toString(), endpoint, TimelineCompatibilityCategory.SHAPE)
+        }
+        val members = assets.filter {
+            it.visibility == "timeline" && !it.isArchived && (it.type == "IMAGE" || it.type == "VIDEO")
+        }
+        val ids = mutableSetOf<String>()
+        for (member in members) {
+            val validDate = member.fileCreatedAt.isEmpty() || Instant.parseOrNull(member.fileCreatedAt) != null
+            if (member.id.isBlank() || !validDate || !ids.add(member.id)) {
+                throw TimelineApiCompatibilityException(version.toString(), endpoint, TimelineCompatibilityCategory.SHAPE)
+            }
+        }
+        return members
     }
 
     private suspend fun timelineServerVersion(baseUrl: String): ServerVersionResponse = versionMutex.withLock {
@@ -366,3 +393,12 @@ internal data class AlbumAssetsSearchRequest(
     val page: Int = 1,
     val size: Int = 250
 )
+
+private fun isTimelineMonthKey(key: String): Boolean {
+    if (key.length < 7 || key[4] != '-' || !key.take(4).all { it in '0'..'9' }) return false
+    if (key.length == 7) return LocalDate.parseOrNull("$key-01") != null
+    if (key.length < 19 || (key[10] != 'T' && key[10] != ' ')) return false
+    // Validate the full timestamp but keep the catalog key unchanged for Room and requests.
+    val timestamp = if (key[10] == ' ') key.replaceRange(10, 11, "T") else key
+    return Instant.parseOrNull(timestamp) != null || Instant.parseOrNull("${timestamp}Z") != null
+}

@@ -61,7 +61,9 @@ interface AssetDao {
     @Transaction
     @Query(
         """
-        SELECT a.* FROM assets a
+        SELECT a.id, a.type, a.fileName, COALESCE(r.captureTime, a.createdAt) AS createdAt,
+            a.isFavorite, a.stackCount, a.aspectRatio, a.isEdited, a.editsResolved
+        FROM assets a
         INNER JOIN timeline_asset_refs r ON a.id = r.assetId
         WHERE r.timeBucket = :timeBucket
         ORDER BY r.sortOrder ASC
@@ -72,7 +74,9 @@ interface AssetDao {
     @Transaction
     @Query(
         """
-        SELECT a.* FROM assets a
+        SELECT a.id, a.type, a.fileName, COALESCE(r.captureTime, a.createdAt) AS createdAt,
+            a.isFavorite, a.stackCount, a.aspectRatio, a.isEdited, a.editsResolved
+        FROM assets a
         INNER JOIN timeline_asset_refs r ON a.id = r.assetId
         WHERE r.timeBucket = :timeBucket
         ORDER BY r.sortOrder ASC
@@ -82,8 +86,12 @@ interface AssetDao {
 
     @Query(
         """
-        SELECT r.timeBucket, a.* FROM timeline_asset_refs r
+        SELECT r.timeBucket, a.id, a.type, a.fileName, COALESCE(r.captureTime, a.createdAt) AS createdAt,
+            a.isFavorite, a.stackCount, a.aspectRatio, a.isEdited, a.editsResolved
+        FROM timeline_asset_refs r
         JOIN assets a ON a.id = r.assetId
+        JOIN timeline_buckets b ON b.timeBucket = r.timeBucket
+        JOIN sync_metadata m ON m.scope = '$TIMELINE_MONTH_SCOPE_PREFIX' || r.timeBucket
         WHERE r.timeBucket IN (:timeBuckets)
         ORDER BY r.timeBucket, r.sortOrder
         """

@@ -198,8 +198,11 @@ internal fun PhotoGridDetailLayoutSnapshot.groupDisplayCacheKey(
         assets = assets.detailFingerprint()
     )
 
-internal fun List<Asset>.detailGroupFingerprints(groupSize: GroupSize): List<DetailGroupFingerprint> =
-    groupAssets(this, groupSize).map { group ->
+internal fun List<Asset>.detailGroupFingerprints(
+    groupSize: GroupSize,
+    preserveSourceOrder: Boolean
+): List<DetailGroupFingerprint> =
+    groupAssets(this, groupSize, preserveSourceOrder).map { group ->
         DetailGroupFingerprint(
             label = group.label,
             assets = group.assets.detailFingerprint()
