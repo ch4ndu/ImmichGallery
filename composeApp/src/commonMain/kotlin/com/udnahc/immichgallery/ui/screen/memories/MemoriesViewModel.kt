@@ -3,6 +3,8 @@ package com.udnahc.immichgallery.ui.screen.memories
 import androidx.compose.runtime.Immutable
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.udnahc.immichgallery.domain.model.AssetEditState
+import com.udnahc.immichgallery.domain.model.withEditGeometry
 import com.udnahc.immichgallery.domain.model.AssetDetail
 import com.udnahc.immichgallery.domain.model.AssetStackLookup
 import com.udnahc.immichgallery.domain.model.Memory
@@ -16,7 +18,11 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
@@ -73,6 +79,23 @@ class MemoriesViewModel internal constructor(
 
     private var requestGeneration = 0L
     private var loadJob: Job? = null
+
+    internal fun observeEdits(revisions: Flow<Map<String, AssetEditState>>) {
+        viewModelScope.launch(Dispatchers.Default) {
+            // Also reapply edits when an older page request completes after the save.
+            revisions.combine(_state.map { it.memories }.distinctUntilChanged()) { edits, _ -> edits }
+                .collect { edits ->
+                    if (edits.isEmpty()) return@collect
+                    _state.update { current ->
+                        val memories = current.memories.map { memory ->
+                            val assets = memory.assets.withEditGeometry(edits)
+                            if (assets === memory.assets) memory else memory.copy(assets = assets)
+                        }
+                        current.copy(memories = memories)
+                    }
+                }
+        }
+    }
 
     init {
         retry()

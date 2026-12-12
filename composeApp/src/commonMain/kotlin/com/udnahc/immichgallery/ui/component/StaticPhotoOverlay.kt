@@ -20,6 +20,10 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBarsPadding
+import com.udnahc.immichgallery.ui.screen.crop.CropEditor
+import com.udnahc.immichgallery.ui.screen.crop.CropRefreshBar
+import com.udnahc.immichgallery.ui.screen.crop.LocalCropTools
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
@@ -272,8 +276,6 @@ fun StaticPhotoOverlay(
             .collect { latestAssetChangedCallback(it) }
     }
 
-    ViewerImagePrefetch(assets = assets, settledPage = pagerState.settledPage, upcoming = playback.upcomingAsset)
-
     val slideshowTransition = BindSlideshowPager(slideshow, playback, pagerState, currentAsset)
     LaunchedEffect(Unit) {
         val config = autoStart
@@ -285,6 +287,24 @@ fun StaticPhotoOverlay(
         }
     }
 
+
+    val cropTools = LocalCropTools.current
+    val permissions = cropTools?.permissions
+    val environment = LocalThumbnailEnvironment.current
+    val normalPhoto = currentAsset?.type == AssetType.IMAGE && !isSlideshow && !autoStartPending &&
+        !isCoveredByStack && !showDetailSheet && !showSlideshowDialog
+    var editingId by remember(permissions) { mutableStateOf<String?>(null) }
+    val target = editingId
+    if (target != null && cropTools != null && permissions != null) {
+        // Keep the settled pager state, but remove its input handlers and image requests.
+        CropEditor(target, permissions, cropTools) {
+            editingId = null
+            chrome.show()
+        }
+        return
+    }
+
+    ViewerImagePrefetch(assets = assets, settledPage = pagerState.settledPage, upcoming = playback.upcomingAsset)
 
     PlatformBackHandler(enabled = !isCoveredByStack, onBack = {
         if (isSlideshow) slideshow.send { it.stop() }
@@ -444,10 +464,15 @@ fun StaticPhotoOverlay(
             }
         }
 
-        SlideshowFadeLayer(slideshowTransition)
+        ViewerFadeLayer(slideshowTransition)
 
         DetailTopBarOverlay(
             showTopBar = topBarVisible,
+            onCrop = if (normalPhoto && currentAsset != null && permissions != null &&
+                environment?.loader != null && !pagerState.isScrollInProgress
+            ) {
+                { editingId = currentAsset.id }
+            } else null,
             animate = !isNormalVideo,
             onMenuExpandedChange = { expanded -> chrome.setHold(ViewerChromeHold.Menu, expanded) },
             modifier = if (isNormalVideo) Modifier.viewerChromeHold(chrome, ViewerChromeHold.TopBar) else Modifier,
@@ -483,6 +508,15 @@ fun StaticPhotoOverlay(
                 { chrome.registerInteraction(); stackController.retryPreflight(currentAsset.id) }
             } else null
         )
+
+        if (!isCoveredByStack && currentAsset?.type == AssetType.IMAGE) {
+            environment?.edits?.get(currentAsset.id)?.image?.let { image ->
+                CropRefreshBar(
+                    image, showControls = normalPhoto && (topBarVisible || image.needsRefresh),
+                    modifier = Modifier.align(Alignment.TopCenter).statusBarsPadding().padding(top = Dimens.bottomBarHeight)
+                )
+            }
+        }
 
         if (normalFooterVisible) {
             Column(

@@ -6,6 +6,12 @@ For detailed asset-to-band assignment and projection behavior, load `docs/ai/mos
 For runtime queueing, pause/resume, progressive chunks, and scheduler behavior, load `docs/ai/mosaic-runtime.md`.
 For the broader Album Detail and Person Detail screen experience around cached-first loading, owner sync, pagination, shared layout coordination, and overlay return targeting, load `docs/ai/album-person-detail.md`.
 
+## Image revisions
+
+Keep per-photo image revisions out of Mosaic fingerprints. A recrop with
+the same layout inputs invalidates cached images only. A change to the
+ordered geometry uses the existing owner and fingerprint invalidation path.
+
 ## Ownership
 
 Timeline day layouts use the capture time on each verified Timeline ref.

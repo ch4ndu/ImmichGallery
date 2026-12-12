@@ -1,6 +1,6 @@
 # ImmichGallery Agent Instructions
 
-ImmichGallery is a Kotlin Multiplatform Compose read-only gallery client for self-hosted Immich photo servers. It uses the Immich API, authenticated Coil image loading, Room cache tables, Koin DI, and justified/Mosaic photo grids across Android, iOS, and JVM Desktop.
+ImmichGallery is a Kotlin Multiplatform Compose gallery client with permission-gated photo cropping for self-hosted Immich photo servers. It uses the Immich API, authenticated Coil image loading, Room cache tables, Koin DI, and justified/Mosaic photo grids across Android, iOS, and JVM Desktop.
 
 Read this file first. Do not eagerly load every AI instruction document. Load only the files below that match the task.
 

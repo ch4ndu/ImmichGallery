@@ -197,6 +197,7 @@ fun AlbumResponse.toDomain(baseUrl: String): Album {
         id = id,
         name = albumName,
         assetCount = assetCount,
+        thumbnailAssetId = albumThumbnailAssetId,
         thumbnailUrl = albumThumbnailAssetId?.let { "$baseUrl/api/assets/$it/thumbnail?size=thumbnail&edited=true" }
     )
 }
@@ -216,6 +217,7 @@ fun AlbumEntity.toDomain(baseUrl: String): Album {
         id = id,
         name = name,
         assetCount = assetCount,
+        thumbnailAssetId = thumbnailAssetId,
         thumbnailUrl = thumbnailAssetId?.let { "$baseUrl/api/assets/$it/thumbnail?size=thumbnail&edited=true" }
     )
 }

@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.width
 import androidx.compose.material3.Button
 import androidx.compose.material3.Text
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
@@ -22,6 +23,7 @@ import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performMouseInput
@@ -31,7 +33,13 @@ import androidx.compose.ui.test.performKeyInput
 import androidx.compose.ui.test.pressKey
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.unit.dp
+import com.udnahc.immichgallery.data.repository.SessionOperationStamp
 import com.udnahc.immichgallery.domain.model.Asset
+import com.udnahc.immichgallery.domain.model.CropPermissions
+import com.udnahc.immichgallery.domain.model.CropUnavailable
+import com.udnahc.immichgallery.domain.model.CropUnavailableException
+import com.udnahc.immichgallery.ui.screen.crop.CropTools
+import com.udnahc.immichgallery.ui.screen.crop.LocalCropTools
 import com.udnahc.immichgallery.domain.model.AssetStackLookup
 import com.udnahc.immichgallery.domain.model.SlideshowConfig
 import com.udnahc.immichgallery.domain.model.SlideshowMotion
@@ -426,30 +434,66 @@ class ViewerTimelinePlaybackUiTest {
         }
     }
 
-    private fun show(initialIndex: Int = 0, config: SlideshowConfig = slideshowConfig()) {
+    @Test
+    fun cropChecksTheSettledTimelinePhotoAndEscapeReturnsWithoutSaving() {
+        configureBuckets(count = 2)
+        repeat(2) { materializeBucket(it) }
+        val checks = CopyOnWriteArrayList<String>()
+        val tools = CropTools(
+            CropPermissions(SessionOperationStamp(1, 2), "owner", false),
+            load = { id, _ ->
+                checks.add(id)
+                Result.failure(CropUnavailableException(CropUnavailable.WRONG_OWNER))
+            },
+            save = { _, _ -> error("Unexpected save") },
+            refresh = { _, _ -> error("Unexpected refresh") }
+        )
+        show(initialIndex = 1, cropTools = tools)
+        compose.onNodeWithContentDescription("More options").performClick()
+        compose.onNodeWithText("Crop").performClick()
+        val message = "Only the owner can crop this photo."
+        compose.waitUntil { compose.onAllNodesWithText(message).fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText(message).assertIsDisplayed()
+        compose.onRoot().performKeyInput { pressKey(Key.Escape) }
+        compose.onNodeWithTag("media:timeline-1:selected").assertIsDisplayed()
+        assertEquals(listOf(assetId(1)), checks.toList())
+        assertTrue(returns.isEmpty())
+    }
+
+    private fun show(
+        initialIndex: Int = 0,
+        config: SlideshowConfig = slideshowConfig(),
+        cropTools: CropTools? = null
+    ) {
         fixture = ViewerOverlayUiFixture(config, fullscreenSupported = false)
         compose.mainClock.autoAdvance = true
         compose.setContent {
             fixture.Content {
                 if (visible) {
-                    Box(Modifier.width(480.dp).height(640.dp)) {
-                        TimelinePhotoOverlay(
-                            timelineState = timeline,
-                            initialIndex = initialIndex,
-                            apiKey = "fixture-key",
-                            getAssetFileName = { _, fallback -> Result.success(fallback) },
-                            getAssetDetail = { Result.success(viewerFixtureDetail(it)) },
-                            getAssetStack = { Result.success(AssetStackLookup.NoStack) },
-                            assetProvider = { assetsByBucket[it] },
-                            onBucketNeeded = { bucketRequests.add(it) },
-                            onRetryBucket = { retryRequests.add(it) },
-                            onPersonClick = { _, _ -> },
-                            onDismiss = { id, bucket ->
-                                returns.add(id to bucket)
-                                visible = false
-                            },
-                            onCurrentAssetChanged = { fixture.settledIds.add(it) }
-                        )
+                    val environment = if (cropTools == null) null else thumbnailEnvironment()
+                    CompositionLocalProvider(
+                        LocalCropTools provides cropTools,
+                        LocalThumbnailEnvironment provides environment
+                    ) {
+                        Box(Modifier.width(480.dp).height(640.dp)) {
+                            TimelinePhotoOverlay(
+                                timelineState = timeline,
+                                initialIndex = initialIndex,
+                                apiKey = "fixture-key",
+                                getAssetFileName = { _, fallback -> Result.success(fallback) },
+                                getAssetDetail = { Result.success(viewerFixtureDetail(it)) },
+                                getAssetStack = { Result.success(AssetStackLookup.NoStack) },
+                                assetProvider = { assetsByBucket[it] },
+                                onBucketNeeded = { bucketRequests.add(it) },
+                                onRetryBucket = { retryRequests.add(it) },
+                                onPersonClick = { _, _ -> },
+                                onDismiss = { id, bucket ->
+                                    returns.add(id to bucket)
+                                    visible = false
+                                },
+                                onCurrentAssetChanged = { fixture.settledIds.add(it) }
+                            )
+                        }
                     }
                 }
             }

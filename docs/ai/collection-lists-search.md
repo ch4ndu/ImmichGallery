@@ -5,6 +5,12 @@ Explore, Search modes/pagination/result layout, Favorites, or Memories.
 Album/Person detail is documented separately in
 `docs/ai/album-person-detail.md`.
 
+## Crop updates
+
+Search, Favorites and Memories apply current edit geometry to matching
+results, including pages delivered after a save. Preserve order and filters.
+Album covers and album pickers resolve image revisions by cover asset ID.
+
 ## Albums List
 
 - `AlbumListViewModel` observes `GetAlbumsUseCase.observe()` as the Room-backed

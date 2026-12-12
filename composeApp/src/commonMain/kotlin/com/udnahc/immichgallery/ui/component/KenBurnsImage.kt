@@ -1,6 +1,13 @@
 package com.udnahc.immichgallery.ui.component
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.key
+import androidx.compose.ui.graphics.Color
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
@@ -73,9 +80,14 @@ fun KenBurnsImage(
     // high-res image decodes. Same pattern as ImageContent in AssetPageContent.
     val context = LocalPlatformContext.current
     val url = request.mediaKey
-    val imageRequest = remember(context, url, thumbnailCacheKey) {
+    val environment = thumbnailEnvironment()
+    val loader = environment.loader ?: return
+    val revision = environment.edits[request.assetId]?.image
+    var active by remember(request, revision, loader) { mutableStateOf(true) }
+    DisposableEffect(request, revision, loader) { onDispose { active = false } }
+    val imageRequest = remember(context, url, thumbnailCacheKey, revision) {
         ImageRequest.Builder(context)
-            .data(url)
+            .editedOriginal(url, revision)
             .apply { if (thumbnailCacheKey != null) placeholderMemoryCacheKey(thumbnailCacheKey) }
             .crossfade(200)
             .build()
@@ -87,10 +99,11 @@ fun KenBurnsImage(
             .clipToBounds()
     ) {
         AsyncImage(
+            imageLoader = loader,
             model = imageRequest,
             contentDescription = null,
-            onSuccess = { onReady() },
-            onError = { onError() },
+            onSuccess = { if (active) onReady() },
+            onError = { if (active) onError() },
             contentScale = ContentScale.Fit,
             modifier = if (motionEnabled) {
                 Modifier.fillMaxSize().kenBurnsMotion(request, progress)
@@ -125,4 +138,31 @@ internal fun interpolateKenBurnsTransform(
         translationX = widthPx * (preset.startPanX + (preset.endPanX - preset.startPanX) * p),
         translationY = heightPx * (preset.startPanY + (preset.endPanY - preset.startPanY) * p)
     )
+}
+
+// A fade frame can outlive the page it came from. Still frames without
+// motion carry only the Immich original URL, not the request's asset ID.
+@Composable
+internal fun ViewerFadeLayer(transition: SlideshowPagerTransition) {
+    val frame = transition.outgoing ?: return
+    val environment = thumbnailEnvironment()
+    val loader = environment.loader ?: return
+    val id = frame.motion?.request?.assetId
+        ?: frame.url.substringBefore('?').removeSuffix("/original").substringAfterLast('/')
+    val revision = environment.edits[id]?.image ?: return SlideshowFadeLayer(transition)
+    val context = LocalPlatformContext.current
+    val model = remember(frame.url, revision, context) {
+        ImageRequest.Builder(context).editedOriginal(frame.url, revision).build()
+    }
+    key(revision) {
+        Box(Modifier.fillMaxSize().graphicsLayer { alpha = transition.outgoingAlpha.value }
+            .clipToBounds().background(Color.Black)) {
+            val motion = frame.motion
+            val image = Modifier.fillMaxSize()
+            AsyncImage(
+                model = model, imageLoader = loader, contentDescription = null, contentScale = ContentScale.Fit,
+                modifier = if (motion == null) image else image.kenBurnsMotion(motion.request) { motion.progress }
+            )
+        }
+    }
 }

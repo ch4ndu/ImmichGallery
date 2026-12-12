@@ -23,7 +23,10 @@ data class AssetResponse(
     val width: Int? = null,
     val height: Int? = null,
     val exifInfo: ExifInfo? = null,
-    val people: List<AssetPersonResponse> = emptyList()
+    val people: List<AssetPersonResponse> = emptyList(),
+    val originalMimeType: String? = null,
+    val livePhotoVideoId: String? = null,
+    val checksum: String? = null
 )
 
 @Immutable
@@ -54,7 +57,8 @@ data class ExifInfo(
     val exifImageHeight: Int? = null,
     val lensModel: String? = null,
     val description: String? = null,
-    val orientation: String? = null
+    val orientation: String? = null,
+    val projectionType: String? = null
 )
 
 internal fun ExifInfo.orientedDimensions(): Pair<Int, Int>? {

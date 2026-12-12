@@ -4,6 +4,13 @@ Load this when changing Timeline cold sync, warm launch sync, manual refresh, bu
 
 For Timeline rendering, overlay, scrollbar, and Mosaic display behavior, also read `docs/timeline.md`. For Room/cache rules, read `docs/ai/data-cache-time.md`. For RowPacking invalidation, read `docs/ai/row-packing.md`.
 
+## Local crop saves
+
+Compare edit revisions across page fetch and commit so a late response
+cannot overwrite a new crop. A local crop can change a bucket snapshot
+without a server sync. Rematerialize changed loaded buckets from Room
+without changing the warm-cache network policy.
+
 ## Sync Ownership
 
 - `TimelineViewModel.syncFromServer(...)` chooses cold-sync and cached-launch modes and owns their user-facing loading state.

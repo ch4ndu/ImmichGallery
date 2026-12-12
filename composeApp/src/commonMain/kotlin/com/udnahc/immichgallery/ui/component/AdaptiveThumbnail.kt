@@ -38,6 +38,10 @@ import coil3.size.Size
 import com.udnahc.immichgallery.LocalAppActive
 import com.udnahc.immichgallery.canDrawGalleryImages
 import com.udnahc.immichgallery.domain.model.Asset
+import com.udnahc.immichgallery.domain.model.AssetEditRevision
+import com.udnahc.immichgallery.domain.model.AssetEditState
+import com.udnahc.immichgallery.domain.model.withEditGeometry
+import com.udnahc.immichgallery.ui.screen.crop.ProvisionalThumbnail
 import com.udnahc.immichgallery.domain.model.ThumbnailSizes
 import com.udnahc.immichgallery.runSuspendCatching
 import kotlinx.coroutines.Dispatchers
@@ -64,7 +68,8 @@ internal data class ThumbnailSource(
     val url: String,
     val identity: String = url,
     val aspectRatio: Float? = null,
-    val assetId: String? = null
+    val assetId: String? = null,
+    val revision: AssetEditRevision? = null
 ) {
     private val hasRenditions = url.substringBefore('?').substringAfterLast("/api/assets/", "")
         .matches(AssetThumbnailPath) && url.substringAfter('?', "").split('&').contains("size=thumbnail")
@@ -75,6 +80,9 @@ internal data class ThumbnailSource(
         sizes: ThumbnailSizes,
         thumbnailOnly: Boolean = false
     ): ThumbnailVariant? {
+        // Rebinding cells must never issue a stream of uncached requests
+        // while the server is still generating derivatives.
+        if (revision?.needsRefresh == true) return null
         if (target.width <= 0 || target.height <= 0) return null
 
         val ratio = aspectRatio?.takeIf { it > 0f && it.isFinite() }?.toDouble()
@@ -154,12 +162,34 @@ internal data class ThumbnailSource(
     }
 }
 
-internal fun Asset.thumbnailSource() = ThumbnailSource(
-    url = thumbnailUrl,
-    identity = thumbnailCacheKey,
-    aspectRatio = aspectRatio,
-    assetId = id
-)
+internal fun Asset.thumbnailSource(edit: AssetEditState? = null): ThumbnailSource {
+    val current = withEditGeometry(edit)
+    val revision = edit?.image?.takeIf { it.assetId == id }
+    return ThumbnailSource(thumbnailUrl, current.thumbnailCacheKey(revision), current.aspectRatio, id, revision)
+}
+
+@Composable
+internal fun Asset.currentThumbnailSource(): ThumbnailSource {
+    val edit = LocalThumbnailEnvironment.current?.edits?.get(id)
+    return remember(this, edit) { thumbnailSource(edit) }
+}
+
+@Composable
+internal fun albumCoverSource(url: String, id: String?): ThumbnailSource {
+    val revision = if (id == null) null else LocalThumbnailEnvironment.current?.edits?.get(id)?.image
+    return ThumbnailSource(
+        url = url,
+        identity = if (revision == null) url else "$url|revision=${revision.revision}",
+        assetId = id,
+        revision = revision
+    )
+}
+
+@Composable
+internal fun photoTransitionKey(id: String): String {
+    val revision = LocalThumbnailEnvironment.current?.edits?.get(id)?.image
+    return if (revision == null) "thumb_$id" else "thumb_$id|${revision.revision}"
+}
 
 internal data class ThumbnailVariant(
     val url: String,
@@ -284,7 +314,8 @@ private fun DiskCache.responseCode(snapshot: DiskCache.Snapshot): Int? =
 internal data class ThumbnailEnvironment(
     val ownerEpoch: Long?,
     val loader: ImageLoader?,
-    val sizes: ThumbnailSizes = ThumbnailSizes()
+    val sizes: ThumbnailSizes = ThumbnailSizes(),
+    val edits: Map<String, AssetEditState> = emptyMap()
 )
 
 internal val LocalThumbnailEnvironment = compositionLocalOf<ThumbnailEnvironment?> { null }
@@ -421,7 +452,10 @@ internal fun AdaptiveThumbnail(
 
     val measure = if (viewerFallback) Modifier else Modifier.onSizeChanged { measured = it }
     Box(modifier.then(measure)) {
-        if (canDraw && hasSource && displayed != null) {
+        val provisional = source.revision?.takeIf { it.needsRefresh }
+        if (canDraw && hasSource && provisional != null) {
+            ProvisionalThumbnail(provisional, allowRefresh = !viewerFallback && source.aspectRatio == null && gridState == null)
+        } else if (canDraw && hasSource && displayed != null) {
             ThumbnailBitmap(displayed.image, contentDescription, contentScale, Modifier.matchParentSize())
         }
     }

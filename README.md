@@ -1,14 +1,22 @@
 # ImmichGallery
 
-ImmichGallery is a read-only gallery client for self-hosted
+ImmichGallery is a gallery client for self-hosted
 [Immich](https://immich.app/) servers. It is built with Kotlin Multiplatform and
 Compose Multiplatform for Android, iOS, and JVM Desktop.
 
 Current release: **1.2.0**.
 
-The app browses and plays existing Immich media. It does not upload, edit,
-favorite, delete, share, or download assets, and it does not change the library
-on the server.
+Browsing and playback work with read-only access. To crop a photo you own,
+open **More options → Crop**, adjust the selection and choose **Save**.
+Immich stores the crop as a reversible edit and keeps the original file.
+Use **Refresh image** if the old preview is still visible while Immich
+regenerates it. Refreshing does not submit another edit.
+
+Cropping requires a server with asset edit support and a key with
+`asset.edit.get` and `asset.edit.create` alongside the usual user, asset
+and preview read permissions. Removing a crop when it is the only edit
+also requires `asset.edit.delete`. Existing rotations and mirrors are preserved.
+Videos, Live Photos, panoramas, GIFs and SVGs cannot be cropped.
 
 ## Features
 

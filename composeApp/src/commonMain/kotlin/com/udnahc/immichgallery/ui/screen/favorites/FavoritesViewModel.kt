@@ -6,6 +6,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.udnahc.immichgallery.domain.model.AssetEditState
+import com.udnahc.immichgallery.domain.model.withEditGeometry
 import com.udnahc.immichgallery.domain.action.settings.SetTargetRowHeightAction
 import com.udnahc.immichgallery.domain.model.Asset
 import com.udnahc.immichgallery.domain.model.AssetDetail
@@ -36,7 +38,11 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
@@ -114,6 +120,22 @@ class FavoritesViewModel internal constructor(
     val state: StateFlow<FavoritesState> = _state.asStateFlow()
 
     var lastViewedAssetId: String? by mutableStateOf(null)
+
+    internal fun observeEdits(revisions: Flow<Map<String, AssetEditState>>) {
+        viewModelScope.launch(Dispatchers.Default) {
+            // Also reapply edits when an older page request completes after the save.
+            revisions.combine(_state.map { it.assets }.distinctUntilChanged()) { edits, _ -> edits }
+                .collect { edits ->
+                    var changed = false
+                    _state.update { current ->
+                        val assets = current.assets.withEditGeometry(edits)
+                        changed = assets !== current.assets
+                        if (changed) current.copy(assets = assets) else current
+                    }
+                    if (changed) scheduleRows()
+                }
+        }
+    }
 
     init {
         retry()

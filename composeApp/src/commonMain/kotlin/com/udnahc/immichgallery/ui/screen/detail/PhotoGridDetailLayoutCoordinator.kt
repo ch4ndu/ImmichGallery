@@ -451,7 +451,11 @@ class PhotoGridDetailLayoutCoordinator<S>(
         }
     }
 
-    fun handleAssetEmission(assets: List<Asset>) {
+    fun handleAssetEmission(assets: List<Asset>, previous: List<Asset> = emptyList()) {
+        // Edits can update cached geometry without a page sync. Membership
+        // changes still go through the sync and initial-load paths.
+        val geometryChanged = previous.size == assets.size && assets.indices.all { previous[it].id == assets[it].id } &&
+            assets.indices.any { previous[it].aspectRatio != assets[it].aspectRatio || previous[it].isEdited != assets[it].isEdited }
         enqueueLayoutInvalidation {
             val snapshot = snapshotOf(getState())
             val fingerprint = assets.detailGroupFingerprints(snapshot.groupSize, usesAlbumSourceOrder(snapshot))
@@ -461,7 +465,7 @@ class PhotoGridDetailLayoutCoordinator<S>(
                     true
                 }
 
-                pendingSyncedContentRevision && fingerprint != renderedGroupFingerprints -> {
+                (geometryChanged || pendingSyncedContentRevision) && fingerprint != renderedGroupFingerprints -> {
                     bumpAssetRevisionLocked(fingerprint)
                     true
                 }

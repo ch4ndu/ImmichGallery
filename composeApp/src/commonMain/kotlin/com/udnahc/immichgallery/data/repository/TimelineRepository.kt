@@ -227,6 +227,7 @@ class TimelineRepository(
         return sessionStateRepository.withOperation { token -> try {
             log.d { "Timeline bucket asset sync started bucket=<redacted>" }
             val removalAtRequest = sessionStateRepository.withCommit(token) { catalogRemovalRevision }
+            val revisions = assetDao.editRevisionSnapshot()
             val members = apiService.getTimelineBucket(timeBucket)
             log.d { "Timeline bucket asset sync fetched bucket=<redacted> visible=<redacted>" }
             // A newly materialized bucket can contain rows already learned through Album/Person.
@@ -239,7 +240,7 @@ class TimelineRepository(
             } else {
                 preparation.retained.mapValues { it.value.asset } + preparation.persisted
             }
-            val assetEntities = prepareTimelineAssets(members, knownAssets)
+            val assetEntities = prepareTimelineAssets(members, knownAssets, revisions.keys)
             val crossRefs = members.mapIndexed { index, response ->
                 TimelineAssetCrossRef(timeBucket, response.id, index, response.fileCreatedAt)
             }
@@ -260,6 +261,7 @@ class TimelineRepository(
                                 "Timeline catalog changed during month preparation"
                             }
                             val before = assetDao.getTimelineAssets(timeBucket)
+                            assetDao.checkEditRevisions(revisions, assetEntities)
                             val current = readAssetPreparation(incomingIds)
                             // Another owner may have learned richer metadata while these requests
                             // were in flight. Retry from that state instead of overwriting it.
@@ -360,9 +362,10 @@ class TimelineRepository(
 
     private suspend fun prepareTimelineAssets(
         responses: List<AssetResponse>,
-        cachedById: Map<String, AssetEntity>
+        cachedById: Map<String, AssetEntity>,
+        locallyEdited: Set<String>
     ): List<AssetEntity> {
-        val knownEdited = responses.filter { cachedById[it.id]?.isEdited == true }
+        val knownEdited = responses.filter { it.id in locallyEdited || cachedById[it.id]?.isEdited == true }
         val refreshedEdits = knownEdited.chunked(EDITED_ASSET_REFRESH_PARALLELISM).flatMap { chunk ->
             coroutineScope {
                 chunk.map { response ->
@@ -377,6 +380,7 @@ class TimelineRepository(
                             }
                             val detailEntity = detail.toAssetEntity()
                             when {
+                                response.id in locallyEdited -> editsEnricher.resolveLocalEdit(detail)
                                 !detail.isEdited -> detailEntity
                                 detail.exifInfo?.orientedDimensions() != null ->
                                     detailEntity.copy(

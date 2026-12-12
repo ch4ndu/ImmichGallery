@@ -1,12 +1,18 @@
 package com.udnahc.immichgallery.data.remote
 
+import com.udnahc.immichgallery.data.model.toRequest
+import com.udnahc.immichgallery.data.model.validatedEdits
 import com.udnahc.immichgallery.data.repository.ServerConfigRepository
+import com.udnahc.immichgallery.domain.model.AssetCrop
 import com.udnahc.immichgallery.domain.model.toDetail
 import com.udnahc.immichgallery.test.TestSettings
 import io.ktor.client.engine.mock.MockEngine
 import io.ktor.client.engine.mock.respond
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
+import io.ktor.http.HttpMethod
+import io.ktor.http.HttpStatusCode
+import io.ktor.http.content.OutgoingContent
 import io.ktor.http.headersOf
 import io.ktor.serialization.JsonConvertException
 import kotlinx.coroutines.CompletableDeferred
@@ -284,6 +290,57 @@ class ImmichApiServiceRequestTest {
         assertEquals("/api/timeline/bucket", error.endpoint)
         assertFalse(error.message.orEmpty().contains(secretBucket))
         assertFalse(error.message.orEmpty().contains("extra-secret"))
+    }
+
+    @Test
+    fun editorRequestsPreserveOrderAndWriteOnlyActionAndParameters() = runTest {
+        val transforms = """
+            {"id":"m1","action":"mirror","parameters":{"axis":"vertical"}},
+            {"id":"r","action":"rotate","parameters":{"angle":270}},
+            {"id":"m2","action":"mirror","parameters":{"axis":"horizontal"}}
+        """
+        val crop = """{"id":"c","action":"crop","parameters":{"x":4,"y":8,"width":30,"height":60}}"""
+        val requests = mutableListOf<String>()
+        val bodies = mutableListOf<JsonObject>()
+        val client = HttpClientFactory.create(MockEngine { request ->
+            assertEquals("api-key", request.headers["x-api-key"])
+            assertEquals("immich.example", request.url.host)
+            requests += "${request.method.value} ${request.url.encodedPath}"
+            if (request.method == HttpMethod.Put) {
+                val body = (request.body as OutgoingContent.ByteArrayContent).bytes().decodeToString()
+                bodies += Json.parseToJsonElement(body).jsonObject
+            }
+            when {
+                request.url.encodedPath == "/api/api-keys/me" ->
+                    respond("""{"permissions":["all"],"name":"unused"}""", headers = jsonHeaders)
+                request.method == HttpMethod.Delete -> respond("", HttpStatusCode.NoContent)
+                else -> respond("""{"assetId":"a","edits":[$crop,$transforms]}""", headers = jsonHeaders)
+            }
+        })
+        val service = ImmichApiService(client, configuration())
+        try {
+            assertEquals(setOf("all"), service.getKeyPermissions())
+            val original = service.getEditableEdits("a").validatedEdits("a", 100, 200)
+            val recrop = original.copy(crop = AssetCrop(14, 8, 30, 60))
+            service.putAssetEdits("a", recrop.toRequest())
+            service.putAssetEdits("a", original.copy(crop = null).toRequest())
+            service.deleteAssetEdits("a")
+        } finally {
+            client.close()
+        }
+        assertEquals(listOf(
+            "GET /api/api-keys/me", "GET /api/assets/a/edits", "PUT /api/assets/a/edits",
+            "PUT /api/assets/a/edits", "DELETE /api/assets/a/edits"
+        ), requests)
+        val remaining = """
+            {"action":"mirror","parameters":{"axis":"vertical"}},
+            {"action":"rotate","parameters":{"angle":270}},
+            {"action":"mirror","parameters":{"axis":"horizontal"}}
+        """
+        assertEquals(Json.parseToJsonElement("""{"edits":[
+            {"action":"crop","parameters":{"x":14,"y":8,"width":30,"height":60}},$remaining
+        ]}"""), bodies.first())
+        assertEquals(Json.parseToJsonElement("""{"edits":[$remaining]}"""), bodies.last())
     }
 
     private fun configuration(): ServerConfigRepository =

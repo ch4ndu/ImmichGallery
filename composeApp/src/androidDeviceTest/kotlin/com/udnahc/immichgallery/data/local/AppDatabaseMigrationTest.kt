@@ -57,6 +57,20 @@ class AppDatabaseMigrationTest {
         }
     }
 
+    @Test
+    fun migrationFourToFiveAddsIndependentRevisionsAndPreservesCache() {
+        helper.createDatabase(4).use { connection ->
+            connection.execSQL("INSERT INTO sync_metadata VALUES ('timeline_cold_complete', 42)")
+        }
+        helper.runMigrationsAndValidate(version = 5, migrations = listOf(MIGRATION_4_5)).use { connection ->
+            connection.execSQL("INSERT INTO asset_edit_revisions VALUES ('live', 'first', 1)")
+            connection.prepare("SELECT lastSyncedAt FROM sync_metadata WHERE scope = 'timeline_cold_complete'").use {
+                assertTrue(it.step())
+                assertEquals(42L, it.getLong(0))
+            }
+        }
+    }
+
     private companion object {
         const val TEST_DATABASE_NAME = "migration-test.db"
     }

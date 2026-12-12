@@ -6,6 +6,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.udnahc.immichgallery.domain.model.AssetEditState
+import com.udnahc.immichgallery.domain.model.withEditGeometry
 import com.udnahc.immichgallery.domain.action.settings.SetTargetRowHeightAction
 import com.udnahc.immichgallery.domain.model.Album
 import com.udnahc.immichgallery.domain.model.Asset
@@ -54,6 +56,9 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.flowOf
@@ -195,6 +200,22 @@ class SearchViewModel internal constructor(
     private var hasOpenedPeopleOptions = false
     private var hasOpenedAlbumOptions = false
     private var hasOpenedTagOptions = false
+
+    internal fun observeEdits(revisions: Flow<Map<String, AssetEditState>>) {
+        viewModelScope.launch(Dispatchers.Default) {
+            // Also reapply edits when an older page request completes after the save.
+            revisions.combine(_state.map { it.results }.distinctUntilChanged()) { edits, _ -> edits }
+                .collect { edits ->
+                    var changed = false
+                    _state.update { current ->
+                        val assets = current.results.withEditGeometry(edits)
+                        changed = assets !== current.results
+                        if (changed) current.copy(results = assets) else current
+                    }
+                    if (changed) scheduleRows()
+                }
+        }
+    }
 
     init {
         observeEntityOptions()

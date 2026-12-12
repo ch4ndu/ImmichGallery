@@ -9,6 +9,11 @@ For standard justified row packing, also read `docs/ai/row-packing.md`.
 For cold sync, warm launch, manual refresh, and no-op bucket refresh rules, also
 read `docs/ai/timeline-sync.md`.
 
+A crop in the normal viewer updates the matching asset and its affected
+bucket snapshots. Reload changed materialized buckets from Room. A recrop
+with unchanged layout inputs refreshes image identity only. See the
+[shared editor rules](ai/media-viewer.md#photo-cropping).
+
 Desktop **Start slideshow in new window** uses a separate window-owned loader
 and the existing Timeline overlay. It reconciles captured counts with verified Room membership, resolves
 the selected asset by ID, then materializes subsequent cached buckets on demand without

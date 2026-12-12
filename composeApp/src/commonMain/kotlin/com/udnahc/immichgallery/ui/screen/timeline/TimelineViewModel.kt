@@ -1363,6 +1363,9 @@ class TimelineViewModel(
                         )
                     }
                 }
+                // A local crop changes Room without a sync completion or a new viewport event.
+                val reload = changed intersect before.loadedBuckets
+                if (reload.isNotEmpty()) materializeCachedBucketsIfAvailable(reload.toList())
                 val catalogBecameVerified = verification.catalogVerified && !before.hasVerifiedCatalog
                 if (catalogBecameVerified || !before.isSourceReady ||
                     timelineBucketsChanged(before.buckets, buckets) || changed.isNotEmpty()

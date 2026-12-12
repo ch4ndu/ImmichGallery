@@ -42,7 +42,7 @@ import com.udnahc.immichgallery.domain.model.SearchTag
 import com.udnahc.immichgallery.domain.model.TagConstraint
 import com.udnahc.immichgallery.domain.model.valueOrNull
 import com.udnahc.immichgallery.ui.component.AdaptiveThumbnail
-import com.udnahc.immichgallery.ui.component.ThumbnailSource
+import com.udnahc.immichgallery.ui.component.albumCoverSource
 import com.udnahc.immichgallery.ui.theme.Dimens
 import immichgallery.composeapp.generated.resources.Res
 import immichgallery.composeapp.generated.resources.clear_search
@@ -372,7 +372,7 @@ private fun AlbumOptionRow(
         label = album.name,
         supporting = stringResource(Res.string.items_count, album.assetCount),
         selected = selected,
-        leading = { AuthenticatedPickerImage(album.thumbnailUrl, circular = false) },
+        leading = { AuthenticatedPickerImage(album.thumbnailUrl, circular = false, assetId = album.thumbnailAssetId) },
         onClick = onClick
     )
 }
@@ -421,14 +421,15 @@ internal fun SearchOptionRow(
 @Composable
 private fun AuthenticatedPickerImage(
     url: String?,
-    circular: Boolean
+    circular: Boolean,
+    assetId: String? = null
 ) {
     val modifier = Modifier
         .size(Dimens.searchPickerThumbnailSize)
         .clip(if (circular) CircleShape else MaterialTheme.shapes.small)
     if (canDrawGalleryImages && !url.isNullOrBlank()) {
         AdaptiveThumbnail(
-            source = ThumbnailSource(url),
+            source = albumCoverSource(url, assetId),
             contentDescription = null,
             contentScale = ContentScale.Crop,
             modifier = modifier

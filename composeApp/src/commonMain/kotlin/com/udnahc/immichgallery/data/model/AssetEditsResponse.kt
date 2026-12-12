@@ -3,6 +3,7 @@ package com.udnahc.immichgallery.data.model
 import androidx.compose.runtime.Immutable
 import kotlinx.serialization.Required
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonObject
 
 /**
  * Response from `GET /api/assets/{id}/edits`. Returns the sequence of edit
@@ -31,18 +32,36 @@ data class AssetEditActionItem(
 
 /**
  * Unified parameters bag — Immich's API returns different shapes per action,
- * but all fields we care about are numeric and present in only one action
+ * but the fields we use for dimensions are present in only one action
  * type. Unused fields are null for irrelevant actions.
  */
 @Immutable
 @Serializable
 data class AssetEditActionParameters(
-    // Crop (post-rotation image coordinates):
+    // Crop in oriented source coordinates, before mirror and rotation.
     val x: Int? = null,
     val y: Int? = null,
     val width: Int? = null,
     val height: Int? = null,
     // Rotate:
     val angle: Int? = null,
-    // Mirror has no parameters.
+    val axis: String? = null
 )
+
+// The gallery dimension reader above tolerates future parameters. A whole-list
+// replacement must see every key, including explicit nulls, before editing.
+@Serializable
+internal data class EditableAssetEditsResponse(
+    val assetId: String,
+    val edits: List<EditableActionResponse>
+)
+
+@Serializable
+internal data class EditableActionResponse(
+    val id: String,
+    val action: String,
+    val parameters: JsonObject
+)
+
+@Serializable
+internal data class ApiKeyPermissionsResponse(val permissions: List<String>)

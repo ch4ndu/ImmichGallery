@@ -1,10 +1,13 @@
 package com.udnahc.immichgallery.data.repository
 
+import com.udnahc.immichgallery.data.local.entity.AssetEntity
 import com.udnahc.immichgallery.data.model.AssetEditActionItem
 import com.udnahc.immichgallery.data.model.AssetResponse
 import com.udnahc.immichgallery.data.model.orientedDimensions
+import com.udnahc.immichgallery.data.model.validatedEdits
 import com.udnahc.immichgallery.data.remote.ImmichApiService
 import com.udnahc.immichgallery.domain.model.simulateEditDimensions
+import com.udnahc.immichgallery.domain.model.toAssetEntity
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
 import kotlinx.coroutines.CancellationException
@@ -48,6 +51,45 @@ class AssetEditsEnricher(
                 .mapNotNull { it }
                 .associate { it.assetId to it.aspectRatio }
         }
+    }
+
+    // Derivatives can still describe the previous crop. During explicit sync
+    // use the authoritative list, including a later removal by another client.
+    internal suspend fun resolveLocalEdits(assets: List<AssetResponse>): Map<String, AssetEntity> {
+        if (assets.isEmpty()) return emptyMap()
+        val permits = Semaphore(EDIT_FETCH_PARALLELISM)
+        return coroutineScope {
+            assets.map { asset ->
+                async(Dispatchers.IO) {
+                    permits.withPermit {
+                        try {
+                            // Search pages can omit EXIF. Only a locally edited
+                            // member needs a full source read when that happens.
+                            val source = if (asset.exifInfo?.orientedDimensions() != null) asset else {
+                                apiService.getAssetInfo(asset.id).also { require(it.id == asset.id) }
+                            }
+                            resolveLocalEdit(source)
+                        } catch (error: CancellationException) {
+                            throw error
+                        } catch (_: Exception) {
+                            // Detail preparation can reuse a matching resolved
+                            // row or keep this member unresolved for retry.
+                            null
+                        }
+                    }
+                }
+            }.awaitAll().filterNotNull().associateBy { it.id }
+        }
+    }
+
+    internal suspend fun resolveLocalEdit(asset: AssetResponse): AssetEntity {
+        val (width, height) = checkNotNull(asset.exifInfo?.orientedDimensions())
+        val edits = apiService.getEditableEdits(asset.id).validatedEdits(asset.id, width, height)
+        return asset.toAssetEntity().copy(
+            aspectRatio = edits.aspect(width, height),
+            isEdited = edits.isEdited,
+            editsResolved = edits.isEdited
+        )
     }
 
     private suspend fun resolveAspect(assetId: String, width: Int, height: Int): ResolvedEditAspect? {

@@ -3,6 +3,15 @@
 Load this when changing login, saved-session startup, local-network access,
 server-status monitoring, logout, or server-scoped cleanup.
 
+## Crop access
+
+Read `/api/api-keys/me` once per session for `all` or the individual
+`asset.read`, `asset.view`, `asset.edit.get` and `asset.edit.create` grants.
+Use the authenticated user ID to check ownership. Missing access or a failed
+capability check disables cropping without changing login. Require
+`asset.edit.delete` or `all` to remove the last edit. Never publish a save
+or preview reload into a different session.
+
 ## Ownership And Navigation
 
 - `AppNavigation` renders a blocking startup indicator until

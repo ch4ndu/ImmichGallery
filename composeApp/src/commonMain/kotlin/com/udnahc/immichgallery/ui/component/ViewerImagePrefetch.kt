@@ -8,20 +8,48 @@ import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.unit.IntSize
 import coil3.PlatformContext
 import coil3.compose.LocalPlatformContext
+import coil3.network.NetworkHeaders
+import coil3.network.httpHeaders
+import coil3.request.CachePolicy
 import coil3.request.ImageRequest
+import coil3.request.maxBitmapSize
+import coil3.size.Scale
 import coil3.size.Size
 import com.udnahc.immichgallery.LocalAppActive
 import com.udnahc.immichgallery.domain.model.Asset
+import com.udnahc.immichgallery.domain.model.AssetEditRevision
+import com.udnahc.immichgallery.domain.model.AssetEditState
 import com.udnahc.immichgallery.domain.model.AssetType
+
+private const val PREVIEW_EDGE = 1920
+
+internal fun ImageRequest.Builder.uncachedPreview(url: String): ImageRequest.Builder =
+    data(url)
+        .size(PREVIEW_EDGE, PREVIEW_EDGE)
+        .maxBitmapSize(Size(PREVIEW_EDGE, PREVIEW_EDGE))
+        .scale(Scale.FIT)
+        .memoryCachePolicy(CachePolicy.DISABLED)
+        .diskCachePolicy(CachePolicy.DISABLED)
+        .httpHeaders(NetworkHeaders.Builder().set("Cache-Control", "no-cache, no-store").build())
+
+internal fun ImageRequest.Builder.editedOriginal(url: String, revision: AssetEditRevision?): ImageRequest.Builder {
+    if (revision == null) return data(url)
+    if (revision.needsRefresh) {
+        return uncachedPreview(url.substringBeforeLast("/original") + "/thumbnail?size=preview&edited=true")
+    }
+    val identity = "$url|revision=${revision.revision}"
+    return data(url).diskCacheKey(identity).memoryCacheKey(identity)
+}
 
 internal data class ViewerImagePrefetchTarget(
     val assetId: String,
     val url: String,
     val width: Int,
-    val height: Int
+    val height: Int,
+    val revision: AssetEditRevision? = null
 ) {
     fun imageRequest(context: PlatformContext): ImageRequest = ImageRequest.Builder(context)
-        .data(url)
+        .editedOriginal(url, revision)
         .size(Size(width, height))
         .build()
 }
@@ -41,16 +69,19 @@ internal fun viewerImagePrefetchTargets(
 
 internal fun viewerImagePrefetchTargets(
     assets: List<Asset>,
-    viewportSize: IntSize
+    viewportSize: IntSize,
+    edits: Map<String, AssetEditState> = emptyMap()
 ): List<ViewerImagePrefetchTarget> {
     if (viewportSize.width <= 0 || viewportSize.height <= 0) return emptyList()
     return assets.mapNotNull { asset ->
-        if (asset.type != AssetType.IMAGE) return@mapNotNull null
+        val revision = edits[asset.id]?.image
+        if (asset.type != AssetType.IMAGE || revision?.needsRefresh == true) return@mapNotNull null
         ViewerImagePrefetchTarget(
             assetId = asset.id,
             url = asset.originalUrl,
             width = viewportSize.width,
-            height = viewportSize.height
+            height = viewportSize.height,
+            revision = revision
         )
     }.distinct()
 }
@@ -98,7 +129,8 @@ internal fun ViewerImagePrefetchCandidates(
     assets: List<Asset>
 ) {
     if (!LocalAppActive.current) return
-    val imageLoader = thumbnailEnvironment().loader ?: return
+    val environment = thumbnailEnvironment()
+    val imageLoader = environment.loader ?: return
     val context = LocalPlatformContext.current
     val viewportSize = LocalWindowInfo.current.containerSize
     val controller = remember(context, imageLoader) {
@@ -108,8 +140,8 @@ internal fun ViewerImagePrefetchCandidates(
         }
     }
 
-    LaunchedEffect(assets, viewportSize, controller) {
-        controller.update(viewerImagePrefetchTargets(assets, viewportSize))
+    LaunchedEffect(assets, viewportSize, controller, environment.edits) {
+        controller.update(viewerImagePrefetchTargets(assets, viewportSize, environment.edits))
     }
 
     DisposableEffect(controller) {

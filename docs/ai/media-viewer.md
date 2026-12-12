@@ -4,6 +4,23 @@ Load this when changing photo/video detail viewing, overlay paging, shared
 transitions, expanded asset information, slideshow, drag dismissal, platform
 video playback, or desktop viewer shortcuts.
 
+## Photo cropping
+
+- Offer **More options → Crop** for the settled still photo in the normal
+  Timeline and static viewers, including a stack member. Exclude playback
+  and detached slideshow windows. Check ownership and media support on entry.
+- Keep the editor bound to that asset and session. Suspend parent input.
+  Use the unedited authenticated preview and oriented source pixel dimensions.
+  Apply the existing mirror and rotation operations in order for display.
+  Map the selection back to source pixels before placing crop first in the PUT.
+- Reset restores the initial selection. Cancel, Back and Escape confirm dirty
+  dismissal. Save or Enter commits one changed selection. Remove crop needs
+  explicit Save. PUT any remaining transforms. Only DELETE a sole crop with
+  delete permission. Expanding to full frame cannot bypass removal checks.
+- Return to the same asset. Mark the preview provisional until **Refresh image**
+  decodes an uncached image. Keep refresh available for locally edited photos.
+  A successful decode cannot prove that Immich finished regenerating pixels.
+
 ## Viewer Owners
 
 - `PhotoOverlayHost` owns open/dismiss state, shared-transition lifecycle,

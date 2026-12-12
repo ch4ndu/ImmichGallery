@@ -84,6 +84,10 @@ import com.udnahc.immichgallery.LocalAppActive
 import com.udnahc.immichgallery.canDrawGalleryImages
 import com.udnahc.immichgallery.domain.model.Asset
 import com.udnahc.immichgallery.domain.model.AssetType
+import com.udnahc.immichgallery.domain.model.AssetEditRevision
+import com.udnahc.immichgallery.domain.model.withEditGeometry
+import immichgallery.composeapp.generated.resources.crop_photo
+import immichgallery.composeapp.generated.resources.ic_crop
 import com.udnahc.immichgallery.domain.model.SlideshowMotion
 import com.udnahc.immichgallery.domain.model.SlideshowVideoPolicy
 import com.udnahc.immichgallery.domain.model.SlideshowMediaRequest
@@ -159,10 +163,11 @@ private const val PHOTO_LAYER_HANDOFF_FADE_MS = 100
 internal data class StillImageLoadState(
     val url: String,
     val retryNonce: Int = 0,
-    val hasError: Boolean = false
+    val hasError: Boolean = false,
+    val revision: AssetEditRevision? = null
 ) {
     val requestIdentity: StillImageRequestIdentity
-        get() = StillImageRequestIdentity(url = url, retryNonce = retryNonce)
+        get() = StillImageRequestIdentity(url = url, retryNonce = retryNonce, revision = revision)
 }
 
 internal fun StillImageLoadState.imageRequest(
@@ -170,8 +175,8 @@ internal fun StillImageLoadState.imageRequest(
     placeholder: (ImageRequest) -> Image?
 ): ImageRequest =
     ImageRequest.Builder(context)
-        .data(url)
-        .placeholder(placeholder)
+        .editedOriginal(url, revision)
+        .apply { if (revision?.needsRefresh != true) this.placeholder(placeholder) }
         .apply {
             if (retryNonce > 0) memoryCacheKeyExtra("detailRetryNonce", retryNonce.toString())
         }
@@ -180,7 +185,8 @@ internal fun StillImageLoadState.imageRequest(
 
 internal data class StillImageRequestIdentity(
     val url: String,
-    val retryNonce: Int
+    val retryNonce: Int,
+    val revision: AssetEditRevision? = null
 )
 
 internal fun stillImageLoadStateForUrl(
@@ -318,18 +324,21 @@ internal fun AssetPage(
             contentAlignment = Alignment.Center
         ) {
             if (!isSlideshow && asset.type != AssetType.VIDEO) {
-                StillAssetPage(
-                    asset = asset,
-                    isCurrentPage = isCurrentPage,
-                    onTap = onTap,
-                    sharedTransitionScope = sharedTransitionScope,
-                    animatedVisibilityScope = animatedVisibilityScope,
-                    dragTransform = dragTransform,
-                    effectiveCoverThumbnail = effectiveCoverThumbnail,
-                    fullImageAlpha = fullImageAlpha.asState(),
-                    isTransitionActive = isTransitionActive,
-                    onZoomStateChanged = onZoomStateChanged
-                )
+                val edit = LocalThumbnailEnvironment.current?.edits?.get(asset.id)
+                key(asset.id, edit?.image) {
+                    StillAssetPage(
+                        asset = asset.withEditGeometry(edit),
+                        isCurrentPage = isCurrentPage,
+                        onTap = onTap,
+                        sharedTransitionScope = sharedTransitionScope,
+                        animatedVisibilityScope = animatedVisibilityScope,
+                        dragTransform = dragTransform,
+                        effectiveCoverThumbnail = effectiveCoverThumbnail,
+                        fullImageAlpha = fullImageAlpha.asState(),
+                        isTransitionActive = isTransitionActive,
+                        onZoomStateChanged = onZoomStateChanged
+                    )
+                }
             } else {
                 VideoOrSlideshowAssetPage(
                     asset = asset,
@@ -372,8 +381,9 @@ private fun StillAssetPage(
 ) {
     val zoomState = rememberCoilZoomState()
     val environment = thumbnailEnvironment()
-    var imageLoadState by remember(asset.id, asset.originalUrl, environment.ownerEpoch, environment.loader) {
-        mutableStateOf(StillImageLoadState(url = asset.originalUrl))
+    val revision = environment.edits[asset.id]?.image
+    var imageLoadState by remember(asset.id, asset.originalUrl, environment.ownerEpoch, environment.loader, revision) {
+        mutableStateOf(StillImageLoadState(url = asset.originalUrl, revision = revision))
     }
     val isZoomed by remember(zoomState) {
         derivedStateOf {
@@ -383,6 +393,27 @@ private fun StillAssetPage(
     }
     LaunchedEffect(isZoomed, isCurrentPage) {
         if (isCurrentPage) onZoomStateChanged?.invoke(isZoomed)
+    }
+
+    if (revision?.needsRefresh == true) {
+        // Admit only a settled preview. Keep one painter across drag and
+        // chrome changes so a gesture cannot issue another uncached request.
+        var admitted by remember { mutableStateOf(false) }
+        if (!admitted && !isCurrentPage) return
+        if (!admitted) SideEffect { admitted = true }
+        PaddedTransformableMediaLayer(asset, dragTransform, useDragBounds = dragTransform.active) { mediaModifier ->
+            Box(mediaModifier) {
+                ImageContent(
+                    url = asset.originalUrl,
+                    thumbnailSource = asset.currentThumbnailSource(),
+                    loadState = imageLoadState,
+                    onLoadStateChanged = { update -> imageLoadState = update(imageLoadState) },
+                    onTap = onTap,
+                    zoomState = zoomState
+                )
+            }
+        }
+        return
     }
 
     if (!dragTransform.active) {
@@ -419,7 +450,7 @@ private fun StillAssetPage(
                 )
                 ImageContent(
                     url = asset.originalUrl,
-                    thumbnailSource = asset.thumbnailSource(),
+                    thumbnailSource = asset.currentThumbnailSource(),
                     loadState = imageLoadState,
                     onLoadStateChanged = { update ->
                         imageLoadState = update(imageLoadState)
@@ -447,7 +478,7 @@ private fun StillAssetPage(
         ) {
             ImageContent(
                 url = asset.originalUrl,
-                thumbnailSource = asset.thumbnailSource(),
+                thumbnailSource = asset.currentThumbnailSource(),
                 loadState = imageLoadState,
                 onLoadStateChanged = { update ->
                     imageLoadState = update(imageLoadState)
@@ -542,6 +573,10 @@ internal fun SlideshowAssetPage(
     val request = playback?.request?.takeIf { it.assetId == asset.id }
     val outgoing = playback?.outgoingStill?.takeIf { it.request.assetId == asset.id }
     val stillRequest = request ?: outgoing?.request
+    val environment = thumbnailEnvironment()
+    if (environment.loader == null) return
+    val edit = environment.edits[asset.id]
+    val revision = edit?.image
     val imageUrl = if (asset.type == AssetType.VIDEO) asset.thumbnailUrl else asset.originalUrl
     Box(Modifier.fillMaxSize().pointerInput(onTap) { detectTapGestures { onTap() } }) {
         if (request != null && asset.type == AssetType.VIDEO && slideshowConfig?.videoPolicy == SlideshowVideoPolicy.PLAY) {
@@ -552,10 +587,11 @@ internal fun SlideshowAssetPage(
                     slideshowRequest = request, muted = slideshowConfig.muted, onSlideshowEvent = onEvent)
             }
         } else if (stillRequest != null) {
-            key(stillRequest) {
+            key(stillRequest, revision) {
                 val presentation = LocalThumbnailPresentation.current
-                val placeholderKey = remember(presentation, asset) {
-                    presentation?.presented(asset.thumbnailSource())?.key?.key ?: asset.thumbnailCacheKey
+                val placeholderKey = remember(presentation, asset, edit) {
+                    if (revision?.needsRefresh == true) null else
+                        presentation?.presented(asset.thumbnailSource(edit))?.key?.key ?: asset.thumbnailCacheKey(revision)
                 }
                 KenBurnsImage(request = stillRequest,
                     progress = { if (request != null) progress() else outgoing?.progress ?: 0f },
@@ -565,7 +601,15 @@ internal fun SlideshowAssetPage(
                     onError = { request?.let { onEvent(it, SlideshowMediaEvent.Failed) } })
             }
         } else {
-            AsyncImage(model = imageUrl, contentDescription = null, contentScale = ContentScale.Fit, modifier = Modifier.fillMaxSize())
+            if (revision?.needsRefresh == true && !isCurrentPage) return@Box
+            val context = LocalPlatformContext.current
+            val model = remember(context, imageUrl, revision) {
+                ImageRequest.Builder(context).editedOriginal(imageUrl, revision).build()
+            }
+            key(revision) {
+                AsyncImage(model = model, imageLoader = environment.loader, contentDescription = null,
+                    contentScale = ContentScale.Fit, modifier = Modifier.fillMaxSize())
+            }
         }
     }
 }
@@ -757,7 +801,7 @@ private fun SharedPhotoThumbnailLayer(
     val sharedModifier = with(sharedTransitionScope) {
         modifier.sharedElement(
             sharedTransitionScope.rememberSharedContentState(
-                key = "thumb_${LocalSharedElementAssetId.current ?: asset.id}"
+                key = photoTransitionKey(LocalSharedElementAssetId.current ?: asset.id)
             ),
             animatedVisibilityScope = animatedVisibilityScope,
             boundsTransform = boundsTransform,
@@ -779,7 +823,7 @@ private fun ThumbnailImageLayer(
 ) {
     Box(modifier = modifier.fillMaxSize()) {
         if (drawImage && canDrawGalleryImages) {
-            val source = asset.thumbnailSource()
+            val source = asset.currentThumbnailSource()
             val environment = thumbnailEnvironment()
             val presentation = LocalThumbnailPresentation.current
             var accepted by remember(source, environment.ownerEpoch, environment.loader, presentation) {
@@ -817,6 +861,7 @@ internal fun DetailTopBarOverlay(
     onSlideshowInNewWindow: (() -> Unit)? = null,
     stackCount: Int = 0,
     stackAvailability: StackAvailability = StackAvailability.Unknown,
+    onCrop: (() -> Unit)? = null,
     onStackMenuOpened: (() -> Unit)? = null,
     onViewStack: (() -> Unit)? = null,
     onRetryStackCheck: (() -> Unit)? = null,
@@ -952,6 +997,17 @@ internal fun DetailTopBarOverlay(
 
                             StackMenuPresentation.Hidden -> Unit
                         }
+                        if (onCrop != null) {
+                            DropdownMenuItem(
+                                modifier = Modifier.padding(horizontal = Dimens.smallSpacing),
+                                text = { Text(stringResource(Res.string.crop_photo)) },
+                                leadingIcon = { Icon(painterResource(Res.drawable.ic_crop), contentDescription = null) },
+                                onClick = {
+                                    menuExpanded = false
+                                    onCrop()
+                                }
+                            )
+                        }
                         if (onSlideshowInNewWindow != null) {
                             DropdownMenuItem(
                                 modifier = Modifier.padding(horizontal = Dimens.smallSpacing),
@@ -1066,7 +1122,18 @@ private fun ImageContent(
         // Keep the successful painter and its zoom mounted across focus-only changes.
         // An unfinished or replacement request still needs foreground admission.
         key(thumbnailSource, url, environment.ownerEpoch, loader) {
-            CoilZoomAsyncImage(
+            if (loadState.revision?.needsRefresh == true) {
+                // Keep ZoomImage's original/subsampling path out of the provisional request.
+                AsyncImage(
+                    model = imageRequest,
+                    imageLoader = loader,
+                    contentDescription = null,
+                    modifier = modifier.fillMaxSize().clickable(onClick = onTap),
+                    contentScale = ContentScale.Fit,
+                    onSuccess = { hasAcceptedImage = true },
+                    onError = { onLoadStateChanged { it.markError(requestIdentity) } }
+                )
+            } else CoilZoomAsyncImage(
                 imageLoader = loader,
                 model = imageRequest,
                 contentDescription = null,

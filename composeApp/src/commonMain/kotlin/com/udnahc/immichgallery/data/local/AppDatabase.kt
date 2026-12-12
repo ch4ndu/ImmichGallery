@@ -12,6 +12,7 @@ import com.udnahc.immichgallery.data.local.dao.SyncMetadataDao
 import com.udnahc.immichgallery.data.local.dao.TimelineDao
 import com.udnahc.immichgallery.data.local.entity.AlbumAssetCrossRef
 import com.udnahc.immichgallery.data.local.entity.AlbumEntity
+import com.udnahc.immichgallery.data.local.entity.AssetEditRevisionEntity
 import com.udnahc.immichgallery.data.local.entity.AssetEntity
 import com.udnahc.immichgallery.data.local.entity.DetailMosaicAggregateGeometryEntity
 import com.udnahc.immichgallery.data.local.entity.DetailMosaicAssignmentEntity
@@ -32,6 +33,7 @@ import com.udnahc.immichgallery.data.local.entity.TimelineMosaicGeometryEntity
     entities = [
         TimelineBucketEntity::class,
         AssetEntity::class,
+        AssetEditRevisionEntity::class,
         TimelineAssetCrossRef::class,
         SyncMetadataEntity::class,
         AlbumEntity::class,
@@ -48,7 +50,7 @@ import com.udnahc.immichgallery.data.local.entity.TimelineMosaicGeometryEntity
         DetailMosaicSectionGeometryEntity::class,
         DetailMosaicAggregateGeometryEntity::class
     ],
-    version = 4
+    version = 5
 )
 @ConstructedBy(AppDatabaseConstructor::class)
 abstract class AppDatabase : RoomDatabase() {

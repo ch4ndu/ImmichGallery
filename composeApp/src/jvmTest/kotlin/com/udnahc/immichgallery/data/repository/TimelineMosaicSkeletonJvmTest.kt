@@ -11,6 +11,7 @@ import com.udnahc.immichgallery.data.local.AppDatabase
 import com.udnahc.immichgallery.data.local.MIGRATION_1_2
 import com.udnahc.immichgallery.data.local.MIGRATION_2_3
 import com.udnahc.immichgallery.data.local.MIGRATION_3_4
+import com.udnahc.immichgallery.data.local.MIGRATION_4_5
 import com.udnahc.immichgallery.data.local.dao.TIMELINE_MONTH_SCOPE_PREFIX
 import com.udnahc.immichgallery.data.local.entity.SyncMetadataEntity
 import com.udnahc.immichgallery.data.local.dao.TimelineDao
@@ -22,6 +23,11 @@ import com.udnahc.immichgallery.data.remote.HttpClientFactory
 import com.udnahc.immichgallery.data.remote.ImmichApiService
 import com.udnahc.immichgallery.domain.action.auth.SessionOperationRunner
 import com.udnahc.immichgallery.domain.model.GRID_SPACING_DP
+import com.udnahc.immichgallery.domain.model.DEFAULT_TARGET_ROW_HEIGHT
+import com.udnahc.immichgallery.domain.model.GroupSize
+import com.udnahc.immichgallery.domain.model.RowHeightScope
+import com.udnahc.immichgallery.domain.model.RowItem
+import com.udnahc.immichgallery.domain.model.rowHeightBoundsForViewport
 import com.udnahc.immichgallery.domain.model.MosaicDisplayItemRecord
 import com.udnahc.immichgallery.domain.model.MosaicDisplayItemRecordKind
 import com.udnahc.immichgallery.domain.model.TimelineMosaicAssignmentArtifact
@@ -45,6 +51,11 @@ import com.udnahc.immichgallery.domain.model.mergeRetryResult
 import com.udnahc.immichgallery.domain.model.normalizedMosaicFamilies
 import com.udnahc.immichgallery.domain.model.timelineMosaicFamiliesKey
 import com.udnahc.immichgallery.test.TestSettings
+import com.udnahc.immichgallery.ui.screen.detail.PhotoGridDetailLayoutCoordinator
+import com.udnahc.immichgallery.ui.screen.detail.PhotoGridDetailLayoutSnapshot
+import com.udnahc.immichgallery.ui.util.MosaicConfigPreparationCoordinator
+import com.udnahc.immichgallery.ui.util.MosaicWorkScheduler
+import com.udnahc.immichgallery.ui.util.PhotoGridLayoutRunner
 import com.udnahc.immichgallery.ui.screen.timeline.TimelineSkeletonLoadStatus
 import com.udnahc.immichgallery.ui.screen.timeline.TimelineSkeletonStateTest
 import com.udnahc.immichgallery.ui.screen.timeline.TimelineViewModel
@@ -60,11 +71,13 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.IO
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -267,6 +280,59 @@ class TimelineMosaicSkeletonJvmTest {
             )
             assertEquals(true, after.fingerprintHash != before.fingerprintHash)
             assertEquals(listOf("2026-01"), database.timelineDao().getAllBucketSnapshots().map { it.timeBucket })
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun detailRowsRepackForChangedGeometryWithoutSyncOrMembershipChanges() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val original = asset("a").copy(isEdited = true).toDomain("https://immich.example")
+        var snapshot = PhotoGridDetailLayoutSnapshot(
+            assets = listOf(original), availableWidth = 400f, targetRowHeight = DEFAULT_TARGET_ROW_HEIGHT,
+            rowHeightBounds = rowHeightBoundsForViewport(600f), groupSize = GroupSize.MONTH,
+            viewConfig = ViewConfig(mosaicEnabled = false), displayItems = emptyList()
+        )
+        var publications = 0
+        val coordinator = PhotoGridDetailLayoutCoordinator(
+            scope = this, hasSavedTargetRowHeight = true, savedTargetRowHeight = DEFAULT_TARGET_ROW_HEIGHT,
+            targetRowHeightScope = RowHeightScope.ALBUM_DETAIL, ownerKey = "album:test", logTag = "DetailCropTest",
+            mosaicConfigPreparationCoordinator = MosaicConfigPreparationCoordinator(),
+            mosaicWorkScheduler = MosaicWorkScheduler(scope = this),
+            getState = { snapshot }, updateState = { snapshot = it(snapshot) }, snapshotOf = { it },
+            withAvailableWidth = { state, width, height -> state.copy(availableWidth = width, targetRowHeight = height) },
+            withViewportHeight = { state, height, bounds -> state.copy(targetRowHeight = height, rowHeightBounds = bounds) },
+            withTargetRowHeight = { state, height -> state.copy(targetRowHeight = height) },
+            withGroupSize = { state, size -> state.copy(groupSize = size) },
+            withViewConfig = { state, config -> state.copy(viewConfig = config) },
+            withDisplayItems = { state, items ->
+                publications++
+                state.copy(displayItems = items)
+            },
+            persistTargetRowHeight = { _, _ -> }, persistViewConfig = {},
+            backgroundDispatcher = dispatcher, layoutRunner = PhotoGridLayoutRunner(this, dispatcher)
+        )
+        try {
+            coordinator.handleAssetEmission(snapshot.assets)
+            testScheduler.runCurrent()
+            assertEquals(1, publications)
+            val initialRow = snapshot.displayItems.filterIsInstance<RowItem>().single()
+            // A same-aspect recrop changes only the separate image revision.
+            val previous = snapshot.assets
+            snapshot = snapshot.copy(assets = listOf(original))
+            coordinator.handleAssetEmission(snapshot.assets, previous)
+            testScheduler.runCurrent()
+            assertEquals(1, publications)
+
+            snapshot = snapshot.copy(assets = listOf(original.copy(aspectRatio = 2f)))
+            coordinator.handleAssetEmission(snapshot.assets, previous)
+            testScheduler.runCurrent()
+            assertEquals(2, publications)
+            val row = snapshot.displayItems.filterIsInstance<RowItem>().single()
+            assertTrue(row.rowHeight != initialRow.rowHeight)
+            assertEquals(snapshot.assets.single(), row.photos.single().asset)
+        } finally {
+            coordinator.onCleared()
         }
     }
 
@@ -485,7 +551,7 @@ class TimelineMosaicSkeletonJvmTest {
             .setDriver(BundledSQLiteDriver())
             .setJournalMode(RoomDatabase.JournalMode.WRITE_AHEAD_LOGGING)
             .setQueryCoroutineContext(Dispatchers.IO)
-            .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
+            .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
             .build()
         val config = ServerConfigRepository(TestSettings()).apply {
             replaceSession("https://immich.example", "test-key")

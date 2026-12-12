@@ -7,7 +7,8 @@ data class Album(
     val id: String,
     val name: String,
     val assetCount: Int,
-    val thumbnailUrl: String?
+    val thumbnailUrl: String?,
+    val thumbnailAssetId: String? = null
 )
 
 @Immutable

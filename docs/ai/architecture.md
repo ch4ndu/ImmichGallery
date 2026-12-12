@@ -16,7 +16,10 @@ For the shared photo/video viewer, information sheet, slideshow, and return tran
 ## Stack
 
 - Kotlin Multiplatform Compose targeting Android, iOS, and JVM Desktop.
-- Immich API client for a read-only authenticated gallery. Normal API auth uses
+- The gallery supports read-only access. The sole server write is the shared
+  [crop editor](media-viewer.md#photo-cropping) through `SaveAssetCropAction`.
+  `AssetRepository` owns the edit and session-scoped revision map.
+  Normal API auth uses
   an explicitly attached `x-api-key` header; automatic redirects are disabled.
 - Ktor 3 HTTP client with per-platform engines: OkHttp, Darwin, and Java.
   The JVM Java engine explicitly uses HTTP/1.1 for compatibility with

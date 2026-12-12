@@ -5,6 +5,7 @@ import androidx.room.MapColumn
 import androidx.room.Query
 import androidx.room.Transaction
 import androidx.room.Upsert
+import com.udnahc.immichgallery.data.local.entity.AssetEditRevisionEntity
 import com.udnahc.immichgallery.data.local.entity.AssetEntity
 import com.udnahc.immichgallery.data.local.entity.TimelineBucketSnapshotEntity
 import com.udnahc.immichgallery.data.repository.orderedAssetFingerprintChanged
@@ -13,6 +14,27 @@ import kotlinx.coroutines.flow.Flow
 
 @Dao
 interface AssetDao {
+    @Query("SELECT * FROM asset_edit_revisions")
+    suspend fun getEditRevisions(): List<AssetEditRevisionEntity>
+
+    @Query(
+        """
+        SELECT r.assetId, r.revision, a.aspectRatio, a.isEdited
+        FROM asset_edit_revisions r JOIN assets a ON a.id = r.assetId
+        WHERE a.isEdited = 0 OR a.editsResolved = 1
+        """
+    )
+    fun observeCachedEditGeometry(): Flow<List<CachedEditGeometry>>
+
+    @Query("SELECT * FROM asset_edit_revisions WHERE assetId = :assetId")
+    suspend fun getEditRevision(assetId: String): AssetEditRevisionEntity?
+
+    @Upsert
+    suspend fun upsertEditRevision(revision: AssetEditRevisionEntity)
+
+    @Query("DELETE FROM asset_edit_revisions")
+    suspend fun clearEditRevisions()
+
     @Upsert
     suspend fun upsertAssets(assets: List<AssetEntity>)
 
@@ -129,11 +151,23 @@ interface AssetDao {
     @Query("SELECT * FROM assets WHERE id IN (:ids)")
     suspend fun getAssetsByIds(ids: List<String>): List<AssetEntity>
 
-    @Query("UPDATE assets SET editsResolved = 0 WHERE isEdited = 1 AND editsResolved = 1")
+    // A crop may be the first operation after an upgrade, before detail sync
+    // has had a chance to invalidate legacy edit geometry.
+    @Query(
+        """UPDATE assets SET editsResolved = 0 WHERE isEdited = 1 AND editsResolved = 1
+           AND id NOT IN (SELECT assetId FROM asset_edit_revisions)"""
+    )
     suspend fun clearLegacyEditsResolved()
 
     @Query("UPDATE assets SET editsResolved = 1 WHERE id IN (:assetIds)")
     suspend fun markEditsResolved(assetIds: List<String>)
 }
+
+data class CachedEditGeometry(
+    val assetId: String,
+    val revision: String,
+    val aspectRatio: Float,
+    val isEdited: Boolean
+)
 
 internal const val SQLITE_IN_QUERY_CHUNK_SIZE = 500

@@ -7,10 +7,16 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import coil3.SingletonImageLoader
+import coil3.compose.LocalPlatformContext
 import com.udnahc.immichgallery.LocalAppActive
+import com.udnahc.immichgallery.domain.model.AssetEditState
+import com.udnahc.immichgallery.domain.usecase.asset.ObserveAssetEditsUseCase
+import org.koin.compose.koinInject
 import com.udnahc.immichgallery.domain.model.SlideshowWindowRequest
 import com.udnahc.immichgallery.domain.model.SlideshowWindowSource
 import com.udnahc.immichgallery.ui.component.*
+import com.udnahc.immichgallery.ui.screen.crop.LocalCropTools
 import com.udnahc.immichgallery.ui.screen.timeline.TimelinePhotoOverlay
 import com.udnahc.immichgallery.ui.theme.Dimens
 import com.udnahc.immichgallery.ui.util.PlatformBackHandler
@@ -26,7 +32,16 @@ fun SlideshowWindowContent(
 ) {
     val state by viewModel.state.collectAsState()
     val windowLaunch = rememberSlideshowWindowLauncher(viewModel, request.stamp)
+    val observe: ObserveAssetEditsUseCase = koinInject()
+    val edits: Map<String, AssetEditState>? = key(request.stamp) {
+        remember(request.stamp) { observe(request.stamp.ownerEpoch) }.collectAsState(initial = null).value
+    }
+    val environment = if (edits == null) ThumbnailEnvironment(null, null) else ThumbnailEnvironment(
+        request.stamp.ownerEpoch, SingletonImageLoader.get(LocalPlatformContext.current), edits = edits
+    )
     CompositionLocalProvider(
+        LocalThumbnailEnvironment provides environment,
+        LocalCropTools provides null,
         LocalAppActive provides (eligible && state != SlideshowWindowState.Closed),
         LocalSlideshowUsesAppForeground provides false
     ) {

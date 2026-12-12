@@ -155,6 +155,7 @@ class AlbumRepository(
         size: Int = ALBUM_PAGE_SIZE
     ): Result<AlbumDetailSyncResult> {
         return withDetailRequest(albumId) { token, request -> runSuspendCatching {
+            val revisions = assetDao.editRevisionSnapshot()
             val pageWindow = detailRawPageWindow(page, size)
             val baseRawOffset = pageWindow.startSortOrder
             val detail = if (page == 1) apiService.getAlbumDetail(albumId) else null
@@ -178,7 +179,8 @@ class AlbumRepository(
             val assetEntities = prepareDetailAssetEntities(
                 supportedAssets.map { it.response },
                 assetDao,
-                editsEnricher
+                editsEnricher,
+                revisions.keys
             )
             val fetchedRefs = detailRawAssetRefs(supportedAssets)
             val crossRefs = albumRawCrossRefs(albumId, supportedAssets)
@@ -189,6 +191,7 @@ class AlbumRepository(
                 withContext(Dispatchers.IO) {
                     database.useWriterConnection { transactor ->
                         transactor.immediateTransaction {
+                        assetDao.checkEditRevisions(revisions, assetEntities)
                         val before = albumDao.getAlbumAssets(albumId)
                         val cachedAlbum = albumDao.getAlbum(albumId)
                         albumName = detail?.albumName ?: cachedAlbum?.name.orEmpty()
@@ -295,6 +298,7 @@ class AlbumRepository(
 
     suspend fun syncAllAlbumAssets(albumId: String): Result<AlbumDetailSyncResult> {
         return withDetailRequest(albumId) { token, request -> runSuspendCatching {
+            val revisions = assetDao.editRevisionSnapshot()
             val detail = apiService.getAlbumDetail(albumId)
             val order = normalizeAlbumOrder(detail.order)
             val allItems = mutableListOf<DetailRawAssetResponse>()
@@ -322,7 +326,8 @@ class AlbumRepository(
             val assetEntities = prepareDetailAssetEntities(
                 allItems.map { it.response },
                 assetDao,
-                editsEnricher
+                editsEnricher,
+                revisions.keys
             )
             val fetchedRefs = detailRawAssetRefs(allItems)
             val crossRefs = albumRawCrossRefs(albumId, allItems)
@@ -333,6 +338,7 @@ class AlbumRepository(
                 withContext(Dispatchers.IO) {
                     database.useWriterConnection { transactor ->
                         transactor.immediateTransaction {
+                        assetDao.checkEditRevisions(revisions, assetEntities)
                         val before = albumDao.getAlbumAssets(albumId)
                         val beforeRefs = albumDao.getAlbumAssetRefOrders(albumId).toDetailRawAssetRefs()
                         albumDao.upsertAlbums(listOf(detail.withCachedMetadata(albumDao.getAlbum(albumId))))

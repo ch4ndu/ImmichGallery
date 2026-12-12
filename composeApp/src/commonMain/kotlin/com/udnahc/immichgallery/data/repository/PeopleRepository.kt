@@ -166,6 +166,7 @@ class PeopleRepository(
         size: Int = 250
     ): Result<PersonAssetsSyncResult> {
         return sessionStateRepository.withOperation { token -> runSuspendCatching {
+            val revisions = assetDao.editRevisionSnapshot()
             val pageWindow = peoplePaginationContract { detailRawPageWindow(page, size) }
             val baseRawOffset = pageWindow.startSortOrder
             val response = apiService.getPersonAssets(personId, page, size)
@@ -188,7 +189,8 @@ class PeopleRepository(
             val assetEntities = prepareDetailAssetEntities(
                 supportedAssets.map { it.response },
                 assetDao,
-                editsEnricher
+                editsEnricher,
+                revisions.keys
             )
             val fetchedRefs = detailRawAssetRefs(supportedAssets)
             val crossRefs = personRawCrossRefs(personId, supportedAssets)
@@ -197,6 +199,7 @@ class PeopleRepository(
                 withContext(Dispatchers.IO) {
                     database.useWriterConnection { transactor ->
                         transactor.immediateTransaction {
+                        assetDao.checkEditRevisions(revisions, assetEntities)
                         val before = personDao.getPersonAssets(personId)
                         val existingWindowRefs = personDao.getPersonAssetRefOrdersInSortRange(
                             personId = personId,
@@ -300,6 +303,7 @@ class PeopleRepository(
      */
     suspend fun syncAllPersonAssets(personId: String): Result<PersonAssetsSyncResult> {
         return sessionStateRepository.withOperation { token -> runSuspendCatching {
+            val revisions = assetDao.editRevisionSnapshot()
             val pageSize = 250
             val allItems = mutableListOf<DetailRawAssetResponse>()
             val consumedPages = mutableSetOf<Int>()
@@ -325,7 +329,8 @@ class PeopleRepository(
             val assetEntities = prepareDetailAssetEntities(
                 allItems.map { it.response },
                 assetDao,
-                editsEnricher
+                editsEnricher,
+                revisions.keys
             )
             val fetchedRefs = detailRawAssetRefs(allItems)
             val crossRefs = personRawCrossRefs(personId, allItems)
@@ -335,6 +340,7 @@ class PeopleRepository(
                 withContext(Dispatchers.IO) {
                     database.useWriterConnection { transactor ->
                         transactor.immediateTransaction {
+                        assetDao.checkEditRevisions(revisions, assetEntities)
                         val before = personDao.getPersonAssets(personId)
                         val beforeRefs = personDao.getPersonAssetRefOrders(personId).personRefOrdersToDetailRefs()
                         val existingAssetsById = before.associateBy { it.id }

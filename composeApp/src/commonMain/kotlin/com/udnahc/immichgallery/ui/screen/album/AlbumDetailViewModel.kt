@@ -176,10 +176,11 @@ class AlbumDetailViewModel(
 
             getAlbumDetailUseCase.observeAssets(albumId).collect { assets ->
                 log.d { "Room emitted <redacted> assets for album <redacted>" }
+                val previous = _state.value.assets
                 _state.update {
                     it.withAssets(assets)
                 }
-                handleAssetEmission(assets)
+                layoutCoordinator.handleAssetEmission(assets, previous)
             }
         }
 
@@ -414,10 +415,6 @@ class AlbumDetailViewModel(
                 }
             }
         }
-    }
-
-    private fun handleAssetEmission(assets: List<Asset>) {
-        layoutCoordinator.handleAssetEmission(assets)
     }
 
     private fun handleSyncedContentChange(changed: Boolean) {

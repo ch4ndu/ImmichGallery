@@ -4,6 +4,13 @@ Load this when changing Album Detail or Person Detail screen behavior, cached-fi
 
 For Mosaic assignment internals, use `docs/ai/mosaic-assignment.md`. For Mosaic scheduler/chunk policy, use `docs/ai/mosaic-runtime.md`. For standard justified rows, use `docs/ai/row-packing.md`. For persisted cache rules, use `docs/ai/data-cache-time.md`.
 
+## Crop updates
+
+Compare edit revisions before committing fetched pages. Pass previous and
+current assets to the layout coordinator on Room emissions. A local crop
+can change geometry with identical membership and no sync completion.
+Rebuild only when the layout fingerprint changes.
+
 ## Purpose
 
 Album Detail and Person Detail are direct photo-grid screens backed by Room, Immich detail sync, shared row/Mosaic layout orchestration, and `StaticPhotoOverlay`.

@@ -8,10 +8,11 @@ proposed redesign.
 ## 1. Project Classification
 
 ImmichGallery is a shared-first Kotlin Multiplatform client application with
-native Android and iOS hosts and a first-class JVM Desktop target. It is a
-read-only companion for self-hosted Immich servers: users can authenticate,
-browse cached and live library views, inspect media, and play videos, but the
-app does not mutate the Immich library.
+native Android and iOS hosts and a first-class JVM Desktop target. Users can
+browse cached and live media with read access. The only library mutation is
+[photo cropping](ai/media-viewer.md#photo-cropping). The shared editor calls
+`SaveAssetCropAction` and `AssetRepository` publishes the result to Room and
+active image consumers under the current session.
 
 The repository contains two Gradle modules and one Xcode host:
 

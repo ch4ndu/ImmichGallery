@@ -2,6 +2,15 @@ package com.udnahc.immichgallery.ui.component
 
 import androidx.compose.ui.unit.IntSize
 import coil3.size.Scale
+import com.udnahc.immichgallery.data.repository.SessionOperationStamp
+import com.udnahc.immichgallery.domain.model.Asset
+import com.udnahc.immichgallery.domain.model.AssetEditRevision
+import com.udnahc.immichgallery.domain.model.AssetEditState
+import com.udnahc.immichgallery.domain.model.AssetType
+import com.udnahc.immichgallery.domain.model.SavedCropGeometry
+import com.udnahc.immichgallery.domain.model.withEditGeometry
+import kotlin.test.assertNull
+import kotlin.test.assertSame
 import com.udnahc.immichgallery.domain.model.ThumbnailSizes
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -10,6 +19,36 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
 class AdaptiveThumbnailTest {
+    @Test
+    fun pendingRevisionCannotRefetchOnRepeatedCellFilmstripOrCoverBinds() {
+        val asset = Asset("a", AssetType.IMAGE, "a.jpg", "", "https://server/api/assets/a/thumbnail?size=thumbnail", "original")
+        val pending = AssetEditRevision("a", "saved", true, SessionOperationStamp(1, 2))
+        val state = AssetEditState(pending, SavedCropGeometry(1f, true, emptyList()))
+        val sizes = ThumbnailSizes()
+        val target = IntSize(600, 600)
+        repeat(3) {
+            val source = asset.thumbnailSource(state)
+            assertNull(source.select(target, true, sizes))
+            assertNull(source.select(target, false, sizes, thumbnailOnly = true))
+            assertNull(source.copy(aspectRatio = null).select(target, true, sizes))
+            assertNull(source.viewerFallback(sizes))
+            assertTrue(viewerImagePrefetchTargets(listOf(asset), target, mapOf("a" to state)).isEmpty())
+        }
+        val refreshed = state.copy(image = pending.copy(revision = "first", needsRefresh = false))
+        val next = refreshed.copy(image = refreshed.image.copy(revision = "second"))
+        val before = assertNotNull(asset.thumbnailSource(refreshed).select(target, true, sizes))
+        val after = assertNotNull(asset.thumbnailSource(next).select(target, true, sizes))
+        assertNotEquals(before.diskKey, after.diskKey)
+        assertNotEquals(before.memoryKey, after.memoryKey)
+        val assets = listOf(asset.copy(id = "other"), asset)
+        val projected = assets.withEditGeometry(mapOf("a" to refreshed))
+        assertSame(assets.first(), projected.first())
+        assertTrue(projected.last().isEdited)
+        assertSame(projected, projected.withEditGeometry(mapOf("a" to next)))
+        val changed = next.copy(geometry = SavedCropGeometry(2f, true, emptyList()))
+        assertEquals(listOf(1f, 2f), projected.withEditGeometry(mapOf("a" to changed)).map { it.aspectRatio })
+    }
+
     @Test
     fun measuredDemandSelectsRenditionBeforeBucketingAndSeparatesEncodedVariants() {
         val source = ThumbnailSource(

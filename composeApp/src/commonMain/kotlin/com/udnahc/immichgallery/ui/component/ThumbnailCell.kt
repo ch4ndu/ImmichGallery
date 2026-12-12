@@ -19,7 +19,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -82,7 +81,7 @@ fun ThumbnailCell(
             val hoistInOverlay = LocalPhotoBoundsTween.current
             val boxModifier = with(transitionScope) {
                 Modifier.fillMaxSize().sharedElement(
-                    transitionScope.rememberSharedContentState(key = "thumb_${asset.id}"),
+                    transitionScope.rememberSharedContentState(key = photoTransitionKey(asset.id)),
                     animatedVisibilityScope = this@AnimatedVisibility,
                     boundsTransform = boundsTransform,
                     renderInOverlayDuringTransition = hoistInOverlay,
@@ -107,7 +106,7 @@ private fun ThumbnailCellContent(
     modifier: Modifier = Modifier,
     contentScale: ContentScale = ContentScale.Fit
 ) {
-    val source = remember(asset) { asset.thumbnailSource() }
+    val source = asset.currentThumbnailSource()
     val presentation = LocalThumbnailPresentation.current
     val thumbnail = if (canDrawGalleryImages) rememberGridThumbnail(source) else null
     Box(modifier = modifier.clickable {

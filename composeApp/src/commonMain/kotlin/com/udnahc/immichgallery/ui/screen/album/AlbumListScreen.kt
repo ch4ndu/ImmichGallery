@@ -40,7 +40,7 @@ import com.udnahc.immichgallery.ui.component.LoadingErrorContent
 import com.udnahc.immichgallery.ui.component.ScrollbarOverlay
 import com.udnahc.immichgallery.ui.model.asText
 import com.udnahc.immichgallery.ui.model.asTextOrNull
-import com.udnahc.immichgallery.ui.component.ThumbnailSource
+import com.udnahc.immichgallery.ui.component.albumCoverSource
 import com.udnahc.immichgallery.ui.theme.Dimens
 import immichgallery.composeapp.generated.resources.Res
 import immichgallery.composeapp.generated.resources.items_count
@@ -142,7 +142,7 @@ private fun AlbumCard(
         Column {
             if (canDrawGalleryImages) {
                 AdaptiveThumbnail(
-                    source = ThumbnailSource(album.thumbnailUrl.orEmpty()),
+                    source = albumCoverSource(album.thumbnailUrl.orEmpty(), album.thumbnailAssetId),
                     contentDescription = null,
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.fillMaxWidth().aspectRatio(1f)

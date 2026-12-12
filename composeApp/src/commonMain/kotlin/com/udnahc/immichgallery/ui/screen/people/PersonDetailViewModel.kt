@@ -170,6 +170,7 @@ class PersonDetailViewModel(
         viewModelScope.launch(ioDispatcher) {
             getPersonAssetsUseCase.observe(personId).collect { assets ->
                 log.d { "Room emitted <redacted> assets for person <redacted>" }
+                val previous = _state.value.assets
                 _state.update {
                     it.copy(
                         assets = assets,
@@ -177,7 +178,7 @@ class PersonDetailViewModel(
                         isSourceReady = true
                     )
                 }
-                handleAssetEmission(assets)
+                layoutCoordinator.handleAssetEmission(assets, previous)
             }
         }
 
@@ -416,10 +417,6 @@ class PersonDetailViewModel(
                 }
             }
         }
-    }
-
-    private fun handleAssetEmission(assets: List<Asset>) {
-        layoutCoordinator.handleAssetEmission(assets)
     }
 
     private fun handleSyncedContentChange(changed: Boolean) {

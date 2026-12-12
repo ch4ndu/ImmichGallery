@@ -17,6 +17,7 @@ import com.udnahc.immichgallery.data.local.AppDatabase
 import com.udnahc.immichgallery.data.local.MIGRATION_1_2
 import com.udnahc.immichgallery.data.local.MIGRATION_2_3
 import com.udnahc.immichgallery.data.local.MIGRATION_3_4
+import com.udnahc.immichgallery.data.local.MIGRATION_4_5
 import com.udnahc.immichgallery.data.remote.HttpClientFactory
 import com.udnahc.immichgallery.data.remote.TimelineApiCompatibilityException
 import com.udnahc.immichgallery.data.remote.TimelineCompatibilityCategory
@@ -76,6 +77,27 @@ import org.koin.dsl.module
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class TimelineMigrationJvmTest {
+    @Test
+    fun additiveUpgradePreservesPopulatedVersionFour() = runTest {
+        TimelineUpgradeFixture(version = 4).use { fixture ->
+            val database = fixture.database
+            assertTrue(database.assetDao().getEditRevisions().isEmpty())
+            assertEquals("legacy", database.assetDao().getTimelineAssets(VERIFIED_MONTH).single().id)
+            assertEquals("legacy", database.albumDao().getAlbumAssets("cached-album").single().id)
+            assertEquals("legacy", database.personDao().getPersonAssets("cached-person").single().id)
+            assertEquals("old", database.timelineDao().getAllBucketSnapshots().single().fingerprintHash)
+            assertEquals(2L, database.syncMetadataDao().getLastSyncedAt("timeline_cold_complete"))
+            database.useReaderConnection { reader ->
+                for (table in TIMELINE_TABLES + "detail_mosaic_assignments") {
+                    reader.usePrepared("SELECT COUNT(*) FROM $table") {
+                        assertTrue(it.step())
+                        assertTrue(it.getLong(0) > 0, table)
+                    }
+                }
+            }
+        }
+    }
+
     @Test
     fun legacySchemasUpgradeWithoutDeletingOtherCollections() = runTest {
         for (version in 1..3) {
@@ -155,6 +177,7 @@ class TimelineMigrationJvmTest {
                     assertEquals(read.assets.map { it.createdAt },
                         fixture.database.assetDao().getTimelineAssetsForBuckets(listOf(VERIFIED_MONTH))
                             .getValue(VERIFIED_MONTH).map { it.createdAt })
+                    assertLoadedBucketTracksGeometry(vm, fixture)
                     assertDetachedSlideshow(fixture.graph)
                 } finally {
                     store.clear()
@@ -302,6 +325,28 @@ class TimelineMigrationJvmTest {
         }
     }
 
+    private suspend fun assertLoadedBucketTracksGeometry(vm: TimelineViewModel, fixture: TimelineUpgradeFixture) {
+        val dao = fixture.database.assetDao()
+        val asset = dao.getAssetsByIds(listOf("before")).single()
+        val requests = fixture.bucketRequests
+        vm.loadBucketAssets(VERIFIED_MONTH)
+        val loaded = vm.overlayState.first { (it.materializationRevisions[VERIFIED_MONTH] ?: 0) > 0 }
+        val initial = requireNotNull(vm.assetsForRender(VERIFIED_MONTH))
+        assertEquals(asset.aspectRatio, initial.single { it.id == asset.id }.aspectRatio)
+
+        // No viewport, sync completion or second load request follows this Room write.
+        dao.upsertAssetsRefreshingTimelineSnapshots(
+            listOf(asset.copy(aspectRatio = 2f, isEdited = true, editsResolved = true))
+        )
+        vm.overlayState.first {
+            (it.materializationRevisions[VERIFIED_MONTH] ?: 0) > loaded.materializationRevisions.getValue(VERIFIED_MONTH)
+        }
+        val updated = requireNotNull(vm.assetsForRender(VERIFIED_MONTH))
+        assertEquals(initial.map { it.id }, updated.map { it.id })
+        assertEquals(2f, updated.single { it.id == asset.id }.aspectRatio)
+        assertEquals(requests, fixture.bucketRequests)
+    }
+
     private suspend fun assertDetachedSlideshow(graph: KoinApplication) {
         val runner = graph.koin.get<SessionOperationRunner>()
         val stamp = runner.awaitAdmittedStamp()
@@ -375,7 +420,8 @@ private val TIMELINE_TABLES = listOf(
 internal class TimelineUpgradeFixture(
     version: Int = 3,
     private val verifiedMonthKey: String = VERIFIED_MONTH,
-    private val incompatibleMonth: String? = null
+    private val incompatibleMonth: String? = null,
+    engine: MockEngine? = null
 ) : AutoCloseable {
     private val directory = Files.createTempDirectory("timeline-upgrade").toFile()
     private val file = directory.resolve("gallery.db")
@@ -385,7 +431,7 @@ internal class TimelineUpgradeFixture(
         {"timeBucket":"$EMPTY_MONTH","count":70},
         {"timeBucket":"$verifiedMonthKey","count":20}
     ]"""
-    private val client = HttpClientFactory.create(MockEngine { request ->
+    private val mockEngine = engine ?: MockEngine { request ->
         val body = if (online) when (request.url.encodedPath) {
             "/api/server/version" -> """{"major":3,"minor":4,"patch":0}"""
             "/api/timeline/buckets" -> catalog
@@ -410,7 +456,9 @@ internal class TimelineUpgradeFixture(
         } else {
             respond(body, headers = headersOf(HttpHeaders.ContentType, ContentType.Application.Json.toString()))
         }
-    })
+    }
+    private val client = HttpClientFactory.create(mockEngine)
+    val bucketRequests get() = mockEngine.requestHistory.count { it.url.encodedPath == "/api/timeline/bucket" }
     var database: AppDatabase
         private set
     var graph: KoinApplication
@@ -466,7 +514,7 @@ internal class TimelineUpgradeFixture(
         Room.databaseBuilder<AppDatabase>(name = file.absolutePath)
             .setDriver(BundledSQLiteDriver())
             .setQueryCoroutineContext(Dispatchers.IO)
-            .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
+            .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
             .build()
 
     private fun openGraph() = koinApplication {
@@ -514,7 +562,7 @@ internal class TimelineUpgradeFixture(
                 "INSERT INTO person_asset_refs VALUES ('cached-person','legacy',0)",
                 "INSERT INTO sync_metadata VALUES ('timeline_buckets',1), ('timeline_cold_complete',2), ('albums',12)",
                 "INSERT INTO timeline_buckets VALUES ('$PENDING_MONTH','March',1,0), ('$EMPTY_MONTH','February',1,1), ('$VERIFIED_MONTH','January',2,2)",
-                "INSERT INTO timeline_asset_refs VALUES ('$VERIFIED_MONTH','legacy',0), ('$PENDING_MONTH','legacy',0)",
+                "INSERT INTO timeline_asset_refs (timeBucket,assetId,sortOrder) VALUES ('$VERIFIED_MONTH','legacy',0), ('$PENDING_MONTH','legacy',0)",
                 "INSERT INTO timeline_mosaic_assignments VALUES ('$VERIFIED_MONTH','day','legacy-day',4,'','old','[]',1)",
                 "INSERT INTO timeline_mosaic_display_cache VALUES ('$VERIFIED_MONTH','day','legacy-day',4,'','old',400,1,'[]',1,10,100,0,1)",
                 "INSERT INTO timeline_mosaic_geometry VALUES ('$VERIFIED_MONTH','day','legacy-day',4,'','old',400,1,10,1,100,0,'[]',1)",
@@ -522,7 +570,7 @@ internal class TimelineUpgradeFixture(
             )
             seeds.forEach { connection.execSQL(it) }
             val geometryValues = "'$VERIFIED_MONTH','day',4,'','old',400,1,10,1,100,0"
-            if (version == 3) {
+            if (version >= 3) {
                 connection.execSQL("INSERT INTO timeline_bucket_geometry VALUES ($geometryValues,'[]','America/Chicago',1)")
                 connection.execSQL("INSERT INTO timeline_bucket_snapshots VALUES ('$VERIFIED_MONTH',1,'old',1)")
             } else {

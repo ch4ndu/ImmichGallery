@@ -7,6 +7,15 @@ For standard justified row packing and `RowItem` behavior, load `docs/ai/row-pac
 For Compose performance or correctness audits, also load `docs/ai/compose-performance-audit.md`.
 For shared photo/video viewing, information sheets, slideshow, viewer gestures, and desktop viewer shortcuts, load `docs/ai/media-viewer.md`.
 
+## Edited images
+
+Restore the session's image revisions before rendering gallery images.
+Use the current per-asset revision in Coil memory and disk keys, prefetch
+and displayed-image identity, including covers, pickers and playback.
+While refresh is pending, avoid repeated grid requests and prefetch.
+The viewer uses a bounded uncached preview. Keep the editor's unedited
+preview separate from every edited request.
+
 ## Theme And Resources
 
 - Use Material3 with the custom theme in `ui/theme/`.

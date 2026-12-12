@@ -14,6 +14,23 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
 import kotlinx.coroutines.withContext
 
+// Capture before requesting membership, when the affected IDs are still unknown.
+// A late page or month must not replace a newer local crop, even if the asset
+// was live-only or the new crop has the same aspect as the previous one.
+internal suspend fun AssetDao.editRevisionSnapshot(): Map<String, String> =
+    getEditRevisions().associate { it.assetId to it.revision }
+
+internal suspend fun AssetDao.checkEditRevisions(
+    snapshot: Map<String, String>,
+    candidates: List<AssetEntity>
+) {
+    if (candidates.isEmpty()) return
+    val current = editRevisionSnapshot()
+    check(candidates.all { snapshot[it.id] == current[it.id] }) {
+        "Local edits changed during asset preparation"
+    }
+}
+
 internal data class DetailRawAssetResponse(
     val response: AssetResponse,
     val sortOrder: Int
@@ -56,7 +73,8 @@ internal suspend fun AppDatabase.ensureEditsResolutionVersion() {
 internal suspend fun prepareDetailAssetEntities(
     responses: List<AssetResponse>,
     assetDao: AssetDao,
-    editsEnricher: AssetEditsEnricher
+    editsEnricher: AssetEditsEnricher,
+    locallyEdited: Set<String> = emptySet()
 ): List<AssetEntity> {
     val candidates = responses.mapNotNull { response ->
         response.toAssetEntityOrNull()?.let { response to it }
@@ -69,12 +87,18 @@ internal suspend fun prepareDetailAssetEntities(
             .flatMap { chunk -> assetDao.getAssetsByIds(chunk.map { (_, entity) -> entity.id }) }
             .associateBy { it.id }
     }
+    val localEdits = editsEnricher.resolveLocalEdits(
+        candidates.filter { (_, asset) -> asset.id in locallyEdited }.map { it.first }
+    )
     val aspectsById = editsEnricher.resolve(
         candidates
-            .filterNot { (_, candidate) -> canReuseResolvedEdit(candidate, cachedById[candidate.id]) }
+            .filterNot { (_, candidate) ->
+                candidate.id in locallyEdited || canReuseResolvedEdit(candidate, cachedById[candidate.id])
+            }
             .map { (response) -> response }
     )
     return candidates.map { (_, candidate) ->
+        localEdits[candidate.id]?.let { return@map it }
         val cached = cachedById[candidate.id]
         val reusableAspect = cached
             ?.takeIf { canReuseResolvedEdit(candidate, it) }

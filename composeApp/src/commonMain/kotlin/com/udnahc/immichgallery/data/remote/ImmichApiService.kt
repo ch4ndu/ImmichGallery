@@ -2,8 +2,11 @@ package com.udnahc.immichgallery.data.remote
 
 import com.udnahc.immichgallery.data.model.AlbumDetailResponse
 import com.udnahc.immichgallery.data.model.AlbumResponse
+import com.udnahc.immichgallery.data.model.ApiKeyPermissionsResponse
+import com.udnahc.immichgallery.data.model.AssetEditsRequest
 import com.udnahc.immichgallery.data.model.AssetEditsResponse
 import com.udnahc.immichgallery.data.model.AssetResponse
+import com.udnahc.immichgallery.data.model.EditableAssetEditsResponse
 import com.udnahc.immichgallery.data.model.MemoryResponse
 import com.udnahc.immichgallery.data.model.PeopleResponse
 import com.udnahc.immichgallery.data.model.SearchResponse
@@ -23,12 +26,16 @@ import com.udnahc.immichgallery.domain.model.SearchSuggestionType
 import com.udnahc.immichgallery.domain.model.ThumbnailSizes
 import io.ktor.client.HttpClient
 import io.ktor.client.call.body
+import io.ktor.client.request.delete
 import io.ktor.client.request.get
 import io.ktor.client.request.header
-import io.ktor.client.request.post
 import io.ktor.client.request.parameter
+import io.ktor.client.request.post
+import io.ktor.client.request.put
 import io.ktor.client.request.setBody
+import io.ktor.client.statement.bodyAsText
 import io.ktor.http.ContentType
+import io.ktor.http.HttpStatusCode
 import io.ktor.http.contentType
 import io.ktor.serialization.JsonConvertException
 import kotlinx.datetime.LocalDate
@@ -37,8 +44,10 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerializationException
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.intOrNull
 import kotlin.time.Instant
 
@@ -332,6 +341,50 @@ class ImmichApiService(
         }.body()
     }
 
+    internal suspend fun getKeyPermissions(): Set<String> {
+        val session = requestSession()
+        return httpClient.get("${session.baseUrl}/api/api-keys/me") {
+            header("x-api-key", session.apiKey)
+        }.body<ApiKeyPermissionsResponse>().permissions.toSet()
+    }
+
+    internal suspend fun getCropAssetInfo(id: String): AssetResponse {
+        val session = requestSession()
+        val response = httpClient.get("${session.baseUrl}/api/assets/$id") {
+            header("x-api-key", session.apiKey)
+        }.body<JsonObject>()
+        // The gallery defaults missing fields to IMAGE and unedited. Neither
+        // default is sufficient evidence for replacing the whole edit list.
+        require("type" in response && "isEdited" in response)
+        return cropSourceJson.decodeFromJsonElement(response)
+    }
+
+    internal suspend fun getEditableEdits(id: String): EditableAssetEditsResponse {
+        val session = requestSession()
+        val response = httpClient.get("${session.baseUrl}/api/assets/$id/edits") {
+            header("x-api-key", session.apiKey)
+        }
+        return Json.decodeFromString(response.bodyAsText())
+    }
+
+    internal suspend fun putAssetEdits(id: String, request: AssetEditsRequest): EditableAssetEditsResponse {
+        val session = requestSession()
+        val response = httpClient.put("${session.baseUrl}/api/assets/$id/edits") {
+            header("x-api-key", session.apiKey)
+            contentType(ContentType.Application.Json)
+            setBody(request)
+        }
+        return Json.decodeFromString(response.bodyAsText())
+    }
+
+    internal suspend fun deleteAssetEdits(id: String) {
+        val session = requestSession()
+        val response = httpClient.delete("${session.baseUrl}/api/assets/$id/edits") {
+            header("x-api-key", session.apiKey)
+        }
+        check(response.status == HttpStatusCode.NoContent)
+    }
+
     suspend fun getAssetEdits(id: String): AssetEditsResponse {
         val session = requestSession()
         return httpClient.get("${session.baseUrl}/api/assets/$id/edits") {
@@ -340,6 +393,8 @@ class ImmichApiService(
     }
 
 }
+
+private val cropSourceJson = Json { ignoreUnknownKeys = true }
 
 private data class RequestSession(
     val baseUrl: String,

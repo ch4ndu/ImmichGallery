@@ -28,6 +28,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import com.udnahc.immichgallery.domain.model.Asset
+import com.udnahc.immichgallery.domain.model.withEditGeometry
 import com.udnahc.immichgallery.domain.model.AssetDetail
 import com.udnahc.immichgallery.domain.model.AssetStack
 import com.udnahc.immichgallery.domain.model.AssetStackAccessException
@@ -325,21 +326,25 @@ internal fun StackSessionOverlay(
             onRetry = onRetry
         )
 
-        is StackSession.Ready -> StaticPhotoOverlay(
-            assets = session.stack.assets,
-            slideshowWindowSource = SlideshowWindowSource.Snapshot(session.stack.assets.toList()),
-            windowLaunch = windowLaunch,
-            initialIndex = session.stack.initialIndex(session.originAssetId),
-            apiKey = apiKey,
-            getAssetDetail = getAssetDetail,
-            getAssetStack = getAssetStack,
-            stackBrowsingEnabled = false,
-            onPersonClick = onPersonClick,
-            onShowInTimeline = onShowInTimeline?.let { showDate ->
-                { date, _ -> showDate(date) }
-            },
-            onDismiss = { onDismiss() }
-        )
+        is StackSession.Ready -> {
+            val edits = LocalThumbnailEnvironment.current?.edits.orEmpty()
+            val assets = remember(session.stack.assets, edits) { session.stack.assets.withEditGeometry(edits) }
+            StaticPhotoOverlay(
+                assets = assets,
+                slideshowWindowSource = SlideshowWindowSource.Snapshot(assets.toList()),
+                windowLaunch = windowLaunch,
+                initialIndex = session.stack.initialIndex(session.originAssetId),
+                apiKey = apiKey,
+                getAssetDetail = getAssetDetail,
+                getAssetStack = getAssetStack,
+                stackBrowsingEnabled = false,
+                onPersonClick = onPersonClick,
+                onShowInTimeline = onShowInTimeline?.let { showDate ->
+                    { date, _ -> showDate(date) }
+                },
+                onDismiss = { onDismiss() }
+            )
+        }
     }
 }
 

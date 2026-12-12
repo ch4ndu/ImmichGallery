@@ -80,3 +80,17 @@ internal val MIGRATION_3_4 = object : Migration(3, 4) {
         connection.execSQL("ALTER TABLE timeline_asset_refs ADD COLUMN captureTime TEXT")
     }
 }
+
+internal val MIGRATION_4_5 = object : Migration(4, 5) {
+    override fun migrate(connection: SQLiteConnection) {
+        connection.execSQL(
+            """
+            CREATE TABLE asset_edit_revisions (
+                assetId TEXT NOT NULL PRIMARY KEY,
+                revision TEXT NOT NULL,
+                needsRefresh INTEGER NOT NULL
+            )
+            """.trimIndent()
+        )
+    }
+}

@@ -216,7 +216,7 @@ private fun ViewerFilmstripThumbnail(
             )
         } else {
             AdaptiveThumbnail(
-                source = asset.thumbnailSource(),
+                source = asset.currentThumbnailSource(),
                 contentDescription = null,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize()

@@ -18,6 +18,7 @@ import com.udnahc.immichgallery.data.repository.SessionStateRepository
 import com.udnahc.immichgallery.data.repository.ThumbnailSizesRepository
 import com.udnahc.immichgallery.data.repository.TimelineMosaicCacheRepository
 import com.udnahc.immichgallery.data.repository.TimelineRepository
+import com.udnahc.immichgallery.domain.action.asset.SaveAssetCropAction
 import com.udnahc.immichgallery.domain.action.auth.ClearServerConfigAction
 import com.udnahc.immichgallery.domain.action.auth.EnsureLocalNetworkAccessAction
 import com.udnahc.immichgallery.domain.action.auth.MonitorServerStatusAction
@@ -46,6 +47,9 @@ import com.udnahc.immichgallery.domain.usecase.album.GetAlbumDetailUseCase
 import com.udnahc.immichgallery.domain.usecase.album.GetAlbumsUseCase
 import com.udnahc.immichgallery.domain.usecase.asset.GetAssetDetailUseCase
 import com.udnahc.immichgallery.domain.usecase.asset.GetAssetStackUseCase
+import com.udnahc.immichgallery.domain.usecase.asset.GetCropEditorDataUseCase
+import com.udnahc.immichgallery.domain.usecase.asset.GetCropPermissionsUseCase
+import com.udnahc.immichgallery.domain.usecase.asset.ObserveAssetEditsUseCase
 import com.udnahc.immichgallery.domain.usecase.auth.GetApiKeyUseCase
 import com.udnahc.immichgallery.domain.usecase.auth.GetCurrentUserUseCase
 import com.udnahc.immichgallery.domain.usecase.auth.GetLoginStatusUseCase
@@ -91,7 +95,11 @@ import com.udnahc.immichgallery.ui.util.MosaicWorkScheduler
 import com.udnahc.immichgallery.ui.util.SyncActivityTracker
 import com.udnahc.immichgallery.ui.util.TimelineMosaicDispatcherProvider
 import org.koin.core.module.dsl.viewModel
+import org.koin.core.scope.Scope
 import org.koin.dsl.module
+
+private fun Scope.currentAssetEdits() =
+    get<ObserveAssetEditsUseCase>()(get<SessionOperationRunner>().ownerEpochSnapshot())
 
 val sharedModule = module {
     // Settings are platform-provided so JVM can use an application-owned node.
@@ -163,6 +171,10 @@ val sharedModule = module {
     factory { GetTimelineMosaicCacheStatusUseCase(get()) }
     factory { GetAssetDetailUseCase(get()) }
     factory { GetAssetStackUseCase(get()) }
+    factory { GetCropPermissionsUseCase(get()) }
+    factory { GetCropEditorDataUseCase(get()) }
+    factory { ObserveAssetEditsUseCase(get()) }
+    factory { SaveAssetCropAction(get()) }
     factory { GetAlbumsUseCase(get()) }
     factory { GetAlbumDetailUseCase(get()) }
     factory { GetPeopleUseCase(get()) }
@@ -325,8 +337,16 @@ val sharedModule = module {
             getAssetStackUseCase = get(),
             getTargetRowHeightUseCase = get(),
             setTargetRowHeightAction = get()
-        )
+        ).also { it.observeEdits(currentAssetEdits()) }
     }
-    viewModel { FavoritesViewModel(get(), get(), get(), get(), get(), get(), get()) }
-    viewModel { MemoriesViewModel(get(), get(), get(), get()) }
+    viewModel {
+        FavoritesViewModel(get(), get(), get(), get(), get(), get(), get()).also {
+            it.observeEdits(currentAssetEdits())
+        }
+    }
+    viewModel {
+        MemoriesViewModel(get(), get(), get(), get()).also {
+            it.observeEdits(currentAssetEdits())
+        }
+    }
 }

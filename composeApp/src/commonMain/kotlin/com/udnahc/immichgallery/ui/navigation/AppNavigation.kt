@@ -12,6 +12,8 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.key
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -23,7 +25,18 @@ import androidx.navigation.toRoute
 import androidx.navigation.NavDestination.Companion.hasRoute
 import coil3.SingletonImageLoader
 import coil3.compose.LocalPlatformContext
+import com.udnahc.immichgallery.domain.action.asset.SaveAssetCropAction
+import com.udnahc.immichgallery.domain.model.AssetEditState
+import com.udnahc.immichgallery.domain.model.CropPermissions
+import com.udnahc.immichgallery.domain.usecase.asset.GetCropEditorDataUseCase
+import com.udnahc.immichgallery.domain.usecase.asset.GetCropPermissionsUseCase
+import com.udnahc.immichgallery.domain.usecase.asset.ObserveAssetEditsUseCase
 import com.udnahc.immichgallery.domain.usecase.auth.GetLoginStatusUseCase
+import com.udnahc.immichgallery.ui.screen.crop.CropTools
+import com.udnahc.immichgallery.ui.screen.crop.LocalCropTools
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.IO
+import kotlinx.coroutines.withContext
 import com.udnahc.immichgallery.ui.component.LocalThumbnailEnvironment
 import com.udnahc.immichgallery.ui.component.ThumbnailEnvironment
 import com.udnahc.immichgallery.ui.screen.album.AlbumDetailScreen
@@ -126,10 +139,31 @@ private fun AppNavigationHost(
     }
 
     val context = LocalPlatformContext.current
-    val environment = session?.takeIf { canAdmit }?.let {
-        ThumbnailEnvironment(it.ownerEpoch, SingletonImageLoader.get(context), it.sizes)
-    } ?: ThumbnailEnvironment(ownerEpoch = null, loader = null)
-    CompositionLocalProvider(LocalThumbnailEnvironment provides environment) {
+    val admitted = session?.takeIf { canAdmit }
+    val observe: ObserveAssetEditsUseCase = koinInject()
+    val access: GetCropPermissionsUseCase = koinInject()
+    val load: GetCropEditorDataUseCase = koinInject()
+    val save: SaveAssetCropAction = koinInject()
+    // Scope restoration to admission without remounting the navigation graph.
+    val edits: Map<String, AssetEditState>? = admitted?.let { active ->
+        key(active.admission) {
+            remember(active.admission) { observe(active.ownerEpoch) }.collectAsState(initial = null).value
+        }
+    }
+    val permissions = admitted?.let { active ->
+        key(active.admission) {
+            produceState<CropPermissions?>(null) {
+                value = withContext(Dispatchers.IO) { access(active.ownerEpoch) }
+            }.value
+        }
+    }
+    val environment = if (admitted != null && edits != null) {
+        ThumbnailEnvironment(admitted.ownerEpoch, SingletonImageLoader.get(context), admitted.sizes, edits)
+    } else ThumbnailEnvironment(ownerEpoch = null, loader = null)
+    val tools = remember(admitted?.admission, permissions, load, save) {
+        if (admitted == null) null else CropTools(permissions, load::invoke, save::invoke, save::refresh)
+    }
+    CompositionLocalProvider(LocalThumbnailEnvironment provides environment, LocalCropTools provides tools) {
         NavHost(
             navController = navController,
             startDestination = startDestination,

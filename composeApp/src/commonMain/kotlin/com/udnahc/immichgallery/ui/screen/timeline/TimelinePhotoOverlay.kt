@@ -23,6 +23,10 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Text
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBarsPadding
+import com.udnahc.immichgallery.ui.screen.crop.CropEditor
+import com.udnahc.immichgallery.ui.screen.crop.CropRefreshBar
+import com.udnahc.immichgallery.ui.screen.crop.LocalCropTools
 import immichgallery.composeapp.generated.resources.Res
 import immichgallery.composeapp.generated.resources.slideshow_window_cache_unavailable
 import immichgallery.composeapp.generated.resources.retry
@@ -65,7 +69,8 @@ import com.udnahc.immichgallery.ui.component.ViewerFilmstripControls
 import com.udnahc.immichgallery.ui.component.AssetPage
 import com.udnahc.immichgallery.ui.component.rememberSlideshowBinding
 import com.udnahc.immichgallery.ui.component.BindSlideshowPager
-import com.udnahc.immichgallery.ui.component.SlideshowFadeLayer
+import com.udnahc.immichgallery.ui.component.ViewerFadeLayer
+import com.udnahc.immichgallery.ui.component.LocalThumbnailEnvironment
 import com.udnahc.immichgallery.ui.component.SlideshowEmptyViewer
 import com.udnahc.immichgallery.ui.component.SlideshowChrome
 import com.udnahc.immichgallery.ui.component.DetailBottomHandle
@@ -291,17 +296,6 @@ fun TimelinePhotoOverlay(
             }
     }
 
-    // Neighboring unloaded buckets are skipped until materialized. The shared
-    // owner filters videos, bounds requests to the viewport, and cancels work
-    // displaced from the settled current ±1 neighborhood.
-    ViewerImagePrefetchCandidates(
-        assets = listOf(
-            pagerState.settledPage - 1,
-            pagerState.settledPage,
-            pagerState.settledPage + 1
-        ).mapNotNull { page -> resolvePageAsset(page, state, assetProvider) } + listOfNotNull(playback.upcomingAsset)
-    )
-
     // Bucket of the settled page — used by the dismiss callbacks to report
     // where the user landed. The bucket-load kick itself lives in the per-page
     // LaunchedEffect inside the pager body (covers pre-composed neighbor pages
@@ -353,6 +347,33 @@ fun TimelinePhotoOverlay(
         }
     }
 
+
+    val cropTools = LocalCropTools.current
+    val permissions = cropTools?.permissions
+    val environment = LocalThumbnailEnvironment.current
+    val normalPhoto = currentAsset?.type == AssetType.IMAGE && !isSlideshow && !autoStartPending &&
+        !isCoveredByStack && !showDetailSheet && !showSlideshowDialog
+    var editingId by remember(permissions) { mutableStateOf<String?>(null) }
+    val target = editingId
+    if (target != null && cropTools != null && permissions != null) {
+        // Keep the settled pager state, but remove its input handlers and image requests.
+        CropEditor(target, permissions, cropTools) {
+            editingId = null
+            chrome.show()
+        }
+        return
+    }
+
+    // Neighboring unloaded buckets are skipped until materialized. The shared
+    // owner filters videos, bounds requests to the viewport, and cancels work
+    // displaced from the settled current ±1 neighborhood.
+    ViewerImagePrefetchCandidates(
+        assets = listOf(
+            pagerState.settledPage - 1,
+            pagerState.settledPage,
+            pagerState.settledPage + 1
+        ).mapNotNull { page -> resolvePageAsset(page, state, assetProvider) } + listOfNotNull(playback.upcomingAsset)
+    )
 
     PlatformBackHandler(enabled = !isCoveredByStack, onBack = {
         if (isSlideshow) slideshow.send { it.stop() }
@@ -565,10 +586,15 @@ fun TimelinePhotoOverlay(
             }
         }
 
-        SlideshowFadeLayer(slideshowTransition)
+        ViewerFadeLayer(slideshowTransition)
 
         DetailTopBarOverlay(
             showTopBar = topBarVisible,
+            onCrop = if (normalPhoto && currentAsset != null && permissions != null &&
+                environment?.loader != null && !pagerState.isScrollInProgress
+            ) {
+                { editingId = currentAsset.id }
+            } else null,
             animate = !isNormalVideo,
             onMenuExpandedChange = { expanded -> chrome.setHold(ViewerChromeHold.Menu, expanded) },
             modifier = if (isNormalVideo) Modifier.viewerChromeHold(chrome, ViewerChromeHold.TopBar) else Modifier,
@@ -606,6 +632,15 @@ fun TimelinePhotoOverlay(
                 { chrome.registerInteraction(); stackController.retryPreflight(asset.id) }
             }
         )
+
+        if (!isCoveredByStack && currentAsset?.type == AssetType.IMAGE) {
+            environment?.edits?.get(currentAsset.id)?.image?.let { image ->
+                CropRefreshBar(
+                    image, showControls = normalPhoto && (topBarVisible || image.needsRefresh),
+                    modifier = Modifier.align(Alignment.TopCenter).statusBarsPadding().padding(top = Dimens.bottomBarHeight)
+                )
+            }
+        }
 
         if (normalFooterVisible) {
             Column(
