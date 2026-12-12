@@ -7,12 +7,18 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.InternalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.toAwtImage
+import androidx.compose.ui.platform.LocalPlatformWindowInsets
+import androidx.compose.ui.platform.PlatformInsets
+import androidx.compose.ui.platform.PlatformWindowInsets
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.captureToImage
+import androidx.compose.ui.test.click
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.unit.dp
 import coil3.ImageLoader
 import coil3.PlatformContext
@@ -244,6 +250,68 @@ class DesktopThumbnailFocusUiTest {
             }
             assertFalse(hasPixels("still", STILL), "A replacement session drew the old original")
             assertEquals(2, originalRequests.get())
+        } finally {
+            loader.shutdown()
+        }
+    }
+
+    @OptIn(InternalComposeUiApi::class)
+    @Test
+    fun doubleTapZoomsPastLetterboxAndBackWithSystemBars() {
+        val asset = viewerFixtureAsset("zoom").copy(thumbnailUrl = "")
+        val requests = AtomicInteger()
+        val loader = ImageLoader.Builder(PlatformContext.INSTANCE).components {
+            add(Interceptor { chain ->
+                requests.incrementAndGet()
+                val bitmap = Bitmap().apply {
+                    allocN32Pixels(640, 320)
+                    erase(STILL)
+                }
+                SuccessResult(bitmap.asImage(), chain.request, DataSource.MEMORY)
+            })
+        }.memoryCache(null).diskCache(null).build()
+        val systemBars = object : PlatformWindowInsets {
+            override val statusBars = PlatformInsets(getTop = { 24 })
+            override val navigationBars = PlatformInsets(getBottom = { 12 })
+        }
+        var taps = 0
+        try {
+            compose.setContent {
+                CompositionLocalProvider(
+                    LocalPlatformWindowInsets provides systemBars,
+                    LocalThumbnailEnvironment provides ThumbnailEnvironment(1L, loader)
+                ) {
+                    ImmichGalleryTheme {
+                        Box(Modifier.size(240.dp, 280.dp).testTag("zoom")) {
+                            AssetPage(asset, apiKey = "", isCurrentPage = true, onTap = { taps++ })
+                        }
+                    }
+                }
+            }
+            val page = compose.onNodeWithTag("zoom")
+            fun doubleTap() {
+                page.performTouchInput {
+                    val point = center.copy(x = center.x * 0.8f)
+                    click(point)
+                    advanceEventTime(100)
+                    click(point)
+                }
+                compose.waitForIdle()
+            }
+            // A cancelled animation can cross the zoom threshold without filling the letterbox.
+            fun fillsLetterbox(): Boolean {
+                val pixels = page.captureToImage().toAwtImage()
+                return pixels.getRGB(pixels.width / 2, pixels.height / 4) == STILL
+            }
+            compose.waitUntil(5_000) { hasPixels("zoom", STILL) }
+            assertFalse(fillsLetterbox())
+            doubleTap()
+            assertTrue(fillsLetterbox())
+            doubleTap()
+            assertFalse(fillsLetterbox())
+            assertTrue(hasPixels("zoom", STILL))
+            assertEquals(0, taps)
+            assertEquals(1, requests.get())
         } finally {
             loader.shutdown()
         }

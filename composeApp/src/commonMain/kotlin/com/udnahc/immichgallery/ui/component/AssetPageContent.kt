@@ -462,18 +462,12 @@ private fun StillAssetPage(
             }
         }
     } else if (!isTransitionActive) {
+        // Resizing this viewport on the first zoom frame cancels ZoomImage's animation.
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .then(
-                    if (!isZoomed) {
-                        Modifier
-                            .statusBarsPadding()
-                            .navigationBarsPadding()
-                    } else {
-                        Modifier
-                    }
-                ),
+                .statusBarsPadding()
+                .navigationBarsPadding(),
             contentAlignment = Alignment.Center
         ) {
             ImageContent(

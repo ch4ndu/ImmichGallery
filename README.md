@@ -69,7 +69,8 @@ Videos, Live Photos, panoramas, GIFs and SVGs cannot be cropped.
 
 - Open any visible asset in a full-screen horizontal pager with a shared
   grid-to-viewer transition.
-- Pinch and pan full-resolution still images.
+- Pinch and pan full-resolution still images. Double-tap to zoom in at the
+  tapped point and double-tap again to fit the photo.
 - Play authenticated video through the platform media player; only the settled
   pager page plays. Shared play/pause, seek, time, mute, ten-second skip and
   playback-speed controls hide with the top bar and thumbnail row after three

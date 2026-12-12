@@ -164,7 +164,10 @@ video playback, or desktop viewer shortcuts.
   prefetch, including shuffled and forward-history targets. Lazy Timeline
   candidates retain bucket/offset identity while assets materialize; loading
   state and loaded-ID maps must not reset the shuffle cycle.
-- `CoilZoomAsyncImage` owns pinch/pan zoom. Once zoomed, the media zoom gesture
+- `CoilZoomAsyncImage` owns pinch, pan and double-tap zoom on loaded stills.
+  Keep the same system-bar padding at fit and while zoomed. Resizing the
+  viewport during a double-tap interrupts the animation. A second double-tap
+  returns to fit. Once zoomed, the media zoom gesture
   takes precedence over drag dismissal. The still-page parent observes a
   derived zoomed/unzoomed Boolean, so transform updates that leave that Boolean
   unchanged stay within the image renderer rather than invalidating the parent.
