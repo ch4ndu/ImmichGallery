@@ -27,6 +27,9 @@ For Timeline rendering, overlay, scrollbar, and Mosaic display behavior, also re
 - Both `/api/timeline/buckets` and `/api/timeline/bucket` send query parameters
   through Ktor builders and request `withStacked=true` and `visibility=timeline`. `timeBucket` is never
   manually concatenated into a URL.
+- Immich returns catalog month keys as calendar dates such as `2026-01-01`.
+  Validate the full date and keep the original key for the month request and
+  Room. The same paths also accept month-only and timestamp keys.
 - The columnar bucket response requires `createdAt`, `duration`, `id`,
   `isImage`, `fileCreatedAt`, `isFavorite`, `isTrashed`, `livePhotoVideoId`,
   `localOffsetHours`, `ownerId`, `projectionType`, `thumbhash`, `ratio`, and

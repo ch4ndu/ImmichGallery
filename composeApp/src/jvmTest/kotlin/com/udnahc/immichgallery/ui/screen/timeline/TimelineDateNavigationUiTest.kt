@@ -342,6 +342,23 @@ class TimelineDateNavigationUiTest {
     }
 
     @Test
+    fun coldTimelineDisplaysPhotosFromDateOnlyCatalogKeys() {
+        val month = "2026-01-01"
+        TimelineUpgradeFixture(verifiedMonthKey = month).use { fixture ->
+            fixture.catalog = """[{"timeBucket":"$month","count":2}]"""
+            withMountedTimeline(fixture) { model ->
+                val incompatible = hasText("This Immich server returned an incompatible Timeline response", substring = true)
+                compose.waitUntil(timeoutMillis = 10_000) {
+                    (model.state.value.pageIndex.totalPages == 2 && model.state.value.displayItems.any { it is RowItem }) ||
+                        compose.onAllNodes(incompatible).fetchSemanticsNodes().isNotEmpty()
+                }
+                compose.onNode(incompatible).assertDoesNotExist()
+                assertEquals(setOf("after", "before"), model.assetsForRender(month).orEmpty().map { it.id }.toSet())
+            }
+        }
+    }
+
+    @Test
     fun coldUnknownMonthVisibilityShowsCompatibilityErrorAlongsideVerifiedPhotos() {
         val goodMonth = "2026-01"
         val incompatibleMonth = "2026-03"

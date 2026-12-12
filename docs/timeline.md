@@ -68,6 +68,7 @@ and cache-off Mosaic policy have a single source of truth.
 In short:
 
 - The Timeline shows its loading gate until a verified catalog is available.
+  It accepts Immich’s date-only month identifiers and uses them unchanged to fetch each month.
   Albums and People remain reachable. If a later month fails to load, the grid
   keeps verified photos visible and shows the connection or compatibility error.
   If the app cannot read its startup metadata or save an update, it shows a cache error.

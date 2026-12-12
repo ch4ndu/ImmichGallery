@@ -214,6 +214,7 @@ class TimelineMigrationJvmTest {
 
             val malformedKeys = listOf(
                 "2026-01-invalid",
+                "2026-02-30",
                 "2026-01-01T25:00:00Z",
                 "2026-02-30T00:00:00Z",
                 "2026-01-01T00:00:00Z trailing",

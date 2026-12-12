@@ -397,6 +397,7 @@ internal data class AlbumAssetsSearchRequest(
 private fun isTimelineMonthKey(key: String): Boolean {
     if (key.length < 7 || key[4] != '-' || !key.take(4).all { it in '0'..'9' }) return false
     if (key.length == 7) return LocalDate.parseOrNull("$key-01") != null
+    if (key.length == 10) return LocalDate.parseOrNull(key) != null
     if (key.length < 19 || (key[10] != 'T' && key[10] != ' ')) return false
     // Validate the full timestamp but keep the catalog key unchanged for Room and requests.
     val timestamp = if (key[10] == ' ') key.replaceRange(10, 11, "T") else key
