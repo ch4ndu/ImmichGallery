@@ -243,12 +243,12 @@ origin ownership and session cancellation.
 
 ## Key Tech Stack
 
-- Kotlin 2.4.10, Compose Multiplatform 1.12.0.
+- Kotlin 2.5.0, Compose Multiplatform 1.13.0.
 - Material3 for theming.
-- Room 2.8.4, SQLite Bundled 2.7.0.
-- KSP 2.3.10.
-- Ktor 3.5.1.
-- Coil 3.5.0 with OkHttp networking on Android and Ktor3 networking on iOS/JVM.
+- Room 2.8.5, SQLite Bundled 2.7.1.
+- KSP 2.3.15.
+- Ktor 3.6.2.
+- Coil 3.7.0 with OkHttp networking on Android and Ktor3 networking on iOS/JVM.
 - Koin 4.2.2.
-- Android: minSdk 24, targetSdk 37, JVM target 11.
+- Android: compileSdk 37.2, minSdk 24, targetSdk 37, JVM target 11.
 - Package: `com.udnahc.immichgallery`.

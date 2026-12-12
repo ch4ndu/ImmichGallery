@@ -15,7 +15,11 @@ fun signingValue(property: String, environment: String): String? =
 
 android {
     namespace = "com.udnahc.immichgallery.androidapp"
-    compileSdk = libs.versions.android.compileSdk.get().toInt()
+    compileSdk {
+        version = release(libs.versions.android.compileSdk.get().toInt()) {
+            minorApiLevel = libs.versions.android.compileMinorSdk.get().toInt()
+        }
+    }
 
     defaultConfig {
         applicationId = "com.udnahc.immichgallery"

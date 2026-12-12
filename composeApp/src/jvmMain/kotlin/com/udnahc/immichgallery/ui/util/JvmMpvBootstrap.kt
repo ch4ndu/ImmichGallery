@@ -116,7 +116,7 @@ internal class JvmMpvPreparation(private val prepareLibraries: (retrying: Boolea
         if (previous != null && !(retryPreparation && previous == JvmMpvAvailability.RetryableFailure)) {
             return previous
         }
-        // In MediaMP 0.5.1, IO failures precede System.load. Missing/invalid classpath
+        // MediaMP extracts the runtime before System.load. Missing/invalid classpath
         // content, security failures and linkage errors must never reconfigure a native runtime.
         return try {
             prepareLibraries(previous == JvmMpvAvailability.RetryableFailure)

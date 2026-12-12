@@ -176,7 +176,7 @@ block packaging.
 
 ### Android
 
-Build the installable debug application:
+Install Android SDK Platform 37.2, then build the debug application:
 
 ```shell
 ./gradlew :androidApp:assembleDebug
@@ -217,7 +217,7 @@ Run directly with Gradle:
 ./gradlew :composeApp:run
 ```
 
-Desktop playback uses MediaMP 0.5.1 with the published mpv runtime for the build
+Desktop playback uses MediaMP 0.6.0 with the published mpv runtime for the build
 host: macOS arm64/x64, Windows arm64/x64, or Linux x64. Gradle downloads only
 that host's runtime; development and packaged runs use the same classpath
 loader, with no installed-player fallback. Linux arm64 has no published runtime
@@ -351,6 +351,6 @@ Canonical architecture references:
 
 ## Technology
 
-Kotlin 2.4.10 · Compose Multiplatform 1.12.0 · Material 3 · Ktor 3.5.1 ·
-Coil 3.5.0 · Room 2.8.4 / SQLite 2.7.0 · Koin 4.2.2 ·
+Kotlin 2.5.0 · Compose Multiplatform 1.13.0 · Material 3 · Ktor 3.6.2 ·
+Coil 3.7.0 · Room 2.8.5 / SQLite 2.7.1 · Koin 4.2.2 ·
 kotlinx-datetime 0.8.0

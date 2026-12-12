@@ -53,20 +53,20 @@ does not provide user/password login or administer an Immich server.
 
 | Area | Current technology |
 | --- | --- |
-| Language | Kotlin 2.4.10; Swift for the iOS host |
-| Shared UI | Compose Multiplatform 1.12.0 and Material 3 |
+| Language | Kotlin 2.5.0; Swift for the iOS host |
+| Shared UI | Compose Multiplatform 1.13.0 and Material 3 |
 | Targets | Android, iOS ARM64 device/simulator, JVM Desktop |
 | Navigation | JetBrains Navigation Compose with serializable typed routes |
-| Networking | Ktor 3.5.1 with OkHttp, Darwin, and Java engines |
-| Serialization | kotlinx.serialization 1.11.0 |
-| Images | Coil 3.5.0; authenticated OkHttp/Ktor fetchers |
+| Networking | Ktor 3.6.2 with OkHttp, Darwin, and Java engines |
+| Serialization | kotlinx.serialization 1.13.0 |
+| Images | Coil 3.7.0; authenticated OkHttp/Ktor fetchers |
 | Video | Platform `PlatformVideoPlayer` implementations; MediaMP (ExoPlayer on Android, mpv on JVM) on Android/JVM and AVPlayer on iOS |
-| Persistence | Room 2.8.4, bundled SQLite 2.7.0, KSP 2.3.10 |
+| Persistence | Room 2.8.5, bundled SQLite 2.7.1, KSP 2.3.15 |
 | Dependency injection | Koin 4.2.2 |
 | Settings | `multiplatform-settings` 1.3.0 |
 | Time | kotlinx-datetime 0.8.0 and `kotlin.time.Clock` |
 | Logging | `kmlogging` 2.0.3 |
-| Build | Gradle wrapper, Android Gradle Plugin 9.3.0, Xcode host project |
+| Build | Gradle wrapper, Android Gradle Plugin 9.5.3, Xcode host project |
 
 The complete dependency versions live in `gradle/libs.versions.toml`.
 

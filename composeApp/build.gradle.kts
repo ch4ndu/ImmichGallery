@@ -161,7 +161,11 @@ val desktopMpvRuntimeId = currentDesktopMpvRuntimeId()
 kotlin {
     android {
         namespace = "com.udnahc.immichgallery"
-        compileSdk = libs.versions.android.compileSdk.get().toInt()
+        compileSdk {
+            version = release(libs.versions.android.compileSdk.get().toInt()) {
+                minorApiLevel = libs.versions.android.compileMinorSdk.get().toInt()
+            }
+        }
         minSdk = libs.versions.android.minSdk.get().toInt()
 
         compilerOptions {
@@ -288,7 +292,6 @@ kotlin {
         }
         jvmMain.dependencies {
             implementation(libs.coil.network.ktor3)
-            implementation(compose.desktop.currentOs)
             // KmLogging 2.0.3 still references the pre-kotlin.time Clock/Instant ABI.
             runtimeOnly(libs.kotlinx.datetime.compat)
             implementation(libs.jna.jpms)
