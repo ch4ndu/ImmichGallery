@@ -247,6 +247,7 @@
     <string name="video_brightness">Brightness</string>
     <string name="video_level_percent">%1$d%</string>
     <string name="stack_count">Stacked photos</string>
+    <string name="edited_photo">Edited photo</string>
     <string name="scroll_drag">Drag to scroll</string>
     <string name="detail_download">Download</string>
     <string name="detail_share">Share</string>

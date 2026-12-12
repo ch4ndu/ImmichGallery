@@ -69,7 +69,8 @@ internal data class ThumbnailSource(
     val identity: String = url,
     val aspectRatio: Float? = null,
     val assetId: String? = null,
-    val revision: AssetEditRevision? = null
+    val revision: AssetEditRevision? = null,
+    val isEdited: Boolean = false
 ) {
     private val hasRenditions = url.substringBefore('?').substringAfterLast("/api/assets/", "")
         .matches(AssetThumbnailPath) && url.substringAfter('?', "").split('&').contains("size=thumbnail")
@@ -165,7 +166,14 @@ internal data class ThumbnailSource(
 internal fun Asset.thumbnailSource(edit: AssetEditState? = null): ThumbnailSource {
     val current = withEditGeometry(edit)
     val revision = edit?.image?.takeIf { it.assetId == id }
-    return ThumbnailSource(thumbnailUrl, current.thumbnailCacheKey(revision), current.aspectRatio, id, revision)
+    return ThumbnailSource(
+        url = thumbnailUrl,
+        identity = current.thumbnailCacheKey(revision),
+        aspectRatio = current.aspectRatio,
+        assetId = id,
+        revision = revision,
+        isEdited = current.isEdited
+    )
 }
 
 @Composable

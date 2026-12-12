@@ -14,10 +14,14 @@ import androidx.compose.ui.platform.LocalPlatformWindowInsets
 import androidx.compose.ui.platform.PlatformInsets
 import androidx.compose.ui.platform.PlatformWindowInsets
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.click
+import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.unit.dp
 import coil3.ImageLoader
@@ -28,8 +32,13 @@ import coil3.intercept.Interceptor
 import coil3.request.SuccessResult
 import com.udnahc.immichgallery.LocalAppActive
 import com.udnahc.immichgallery.LocalLibraryWindowVisible
+import com.udnahc.immichgallery.data.repository.SessionOperationStamp
 import com.udnahc.immichgallery.domain.model.Album
+import com.udnahc.immichgallery.domain.model.AssetEditRevision
+import com.udnahc.immichgallery.domain.model.AssetEditState
+import com.udnahc.immichgallery.domain.model.AssetType
 import com.udnahc.immichgallery.domain.model.Person
+import com.udnahc.immichgallery.domain.model.SavedCropGeometry
 import com.udnahc.immichgallery.ui.screen.album.AlbumListContent
 import com.udnahc.immichgallery.ui.screen.album.AlbumListState
 import com.udnahc.immichgallery.ui.screen.people.PeopleContent
@@ -144,6 +153,67 @@ class DesktopThumbnailFocusUiTest {
             compose.runOnIdle { environment = ThumbnailEnvironment(ownerEpoch = 2L, loader = loader) }
             for ((tag, color) in colors) assertFalse(hasPixels(tag, color))
             assertEquals(beforeLogout, requests.toMap())
+        } finally {
+            loader.shutdown()
+        }
+    }
+
+    @Test
+    fun editedBadgeFollowsDisplayedPhotoAndLiveCropChangesWithoutStealingClicks() {
+        val loader = ImageLoader.Builder(PlatformContext.INSTANCE).components {
+            add(Interceptor { chain ->
+                val bitmap = Bitmap().apply {
+                    allocN32Pixels(32, 32)
+                    erase(GRID)
+                }
+                SuccessResult(bitmap.asImage(), chain.request, DataSource.MEMORY)
+            })
+        }.memoryCache(null).diskCache(null).build()
+        val photo = viewerFixtureAsset("photo", stackCount = 2)
+        var asset by mutableStateOf(photo)
+        var environment by mutableStateOf(ThumbnailEnvironment(1L, loader))
+        var clicks = 0
+        val revision = AssetEditRevision(photo.id, "crop", false, SessionOperationStamp(1, 2))
+        fun showEdit(image: AssetEditRevision, edited: Boolean) {
+            val edit = AssetEditState(image, SavedCropGeometry(1f, edited, emptyList()))
+            environment = environment.copy(edits = mapOf(photo.id to edit))
+        }
+        try {
+            compose.setContent {
+                CompositionLocalProvider(LocalThumbnailEnvironment provides environment) {
+                    ImmichGalleryTheme {
+                        ThumbnailCell(asset, { clicks++ }, Modifier.size(96.dp).testTag("photo"))
+                    }
+                }
+            }
+            val badge = compose.onNodeWithContentDescription("Edited photo", useUnmergedTree = true)
+            fun awaitPhoto() = compose.waitUntil(5_000) {
+                compose.onAllNodes(hasContentDescription(photo.fileName)).fetchSemanticsNodes().isNotEmpty()
+            }
+            awaitPhoto()
+            badge.assertDoesNotExist()
+            compose.runOnIdle { asset = photo.copy(isEdited = true) }
+            awaitPhoto()
+            badge.assertIsDisplayed()
+            compose.onNodeWithContentDescription("Stacked photos", useUnmergedTree = true).assertIsDisplayed()
+            badge.performClick()
+            compose.runOnIdle { assertEquals(1, clicks) }
+
+            compose.runOnIdle { showEdit(revision.copy(needsRefresh = true), edited = true) }
+            compose.onNodeWithContentDescription("Preview may be out of date").assertIsDisplayed()
+            badge.assertDoesNotExist()
+            compose.runOnIdle { showEdit(revision.copy(revision = "removed"), edited = false) }
+            awaitPhoto()
+            badge.assertDoesNotExist()
+            compose.runOnIdle {
+                asset = photo
+                showEdit(revision, edited = true)
+            }
+            awaitPhoto()
+            badge.assertIsDisplayed()
+            compose.runOnIdle { asset = photo.copy(type = AssetType.VIDEO) }
+            compose.onNodeWithContentDescription("Video").assertIsDisplayed()
+            badge.assertDoesNotExist()
         } finally {
             loader.shutdown()
         }

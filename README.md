@@ -47,6 +47,9 @@ Videos, Live Photos, panoramas, GIFs and SVGs cannot be cropped.
   order and supported item count; the viewer uses width-aware animated page dots
   that follow every swipe and segmented progress when the full dot row cannot
   fit. Multiple memories from one year stay separate.
+- **Edited photos** — a pencil in the upper-left corner of a photo thumbnail
+  marks a known Immich edit. Timeline data can omit edit status, so an
+  unmarked photo may still have edits.
 - **Supported assets** — image and video assets are shown. Audio and other
   unsupported asset types are filtered out.
 

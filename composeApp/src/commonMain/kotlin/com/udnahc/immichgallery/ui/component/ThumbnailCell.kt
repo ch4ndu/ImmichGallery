@@ -32,6 +32,8 @@ import com.udnahc.immichgallery.ui.util.LocalPhotoBoundsTween
 import com.udnahc.immichgallery.ui.util.rememberPhotoBoundsTransform
 import immichgallery.composeapp.generated.resources.Res
 import immichgallery.composeapp.generated.resources.detail_video
+import immichgallery.composeapp.generated.resources.edited_photo
+import immichgallery.composeapp.generated.resources.ic_edit
 import immichgallery.composeapp.generated.resources.ic_play
 import immichgallery.composeapp.generated.resources.ic_stack
 import immichgallery.composeapp.generated.resources.stack_count
@@ -39,7 +41,7 @@ import org.jetbrains.compose.resources.painterResource
 import org.jetbrains.compose.resources.stringResource
 
 private const val VIDEO_OVERLAY_ALPHA = 0.5f
-private const val STACK_BADGE_ALPHA = 0.6f
+private const val BADGE_ALPHA = 0.6f
 
 @OptIn(ExperimentalSharedTransitionApi::class)
 @Composable
@@ -136,13 +138,28 @@ private fun ThumbnailCellContent(
                     .padding(Dimens.playIconPadding)
             )
         }
+        if (asset.type == AssetType.IMAGE && source.isEdited &&
+            source.revision?.needsRefresh != true && thumbnail?.displayed != null
+        ) {
+            Icon(
+                painter = painterResource(Res.drawable.ic_edit),
+                contentDescription = stringResource(Res.string.edited_photo),
+                tint = Color.White,
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(Dimens.smallSpacing)
+                    .background(Color.Black.copy(alpha = BADGE_ALPHA), RoundedCornerShape(Dimens.smallSpacing))
+                    .padding(Dimens.smallSpacing)
+                    .size(Dimens.stackBadgeIconSize)
+            )
+        }
         if (asset.stackCount > 1) {
             Row(
                 modifier = Modifier
                     .align(Alignment.TopEnd)
                     .padding(Dimens.smallSpacing)
                     .background(
-                        Color.Black.copy(alpha = STACK_BADGE_ALPHA),
+                        Color.Black.copy(alpha = BADGE_ALPHA),
                         RoundedCornerShape(Dimens.smallSpacing)
                     )
                     .padding(

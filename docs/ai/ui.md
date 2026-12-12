@@ -16,6 +16,11 @@ While refresh is pending, avoid repeated grid requests and prefetch.
 The viewer uses a bounded uncached preview. Keep the editor's unedited
 preview separate from every edited request.
 
+Show the pencil on loaded photo cells using the same effective `isEdited`
+flag as the thumbnail cache key. A revision can also represent removal of
+the last edit. Keep the pencil clear of stack counts, videos and pending
+previews. Do not fetch asset details solely for this indicator.
+
 ## Theme And Resources
 
 - Use Material3 with the custom theme in `ui/theme/`.
