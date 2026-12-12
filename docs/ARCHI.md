@@ -652,9 +652,9 @@ is active; Gradle owns input freshness. Desktop packages include the published
 host-specific mpv runtime described in the README. Gradle daemons must be stopped
 with `./gradlew --stop` after command-line Gradle work.
 
-The current Android release build enables R8 minification and leaves
-`signingConfig` unset (producing an unsigned APK) unless optional release
-keystore inputs (`immichGallery.releaseStoreFile`,
+The Android release build enables R8 minification and signs with the local
+debug key by default. It uses the release keystore when all four signing
+inputs (`immichGallery.releaseStoreFile`,
 `immichGallery.releaseStorePassword`, `immichGallery.releaseKeyAlias`,
 `immichGallery.releaseKeyPassword`, or matching `IMMICH_GALLERY_RELEASE_*`
 environment variables) are supplied locally. Packaging or store release work

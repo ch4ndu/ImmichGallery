@@ -205,8 +205,9 @@ gitignored `local.properties`, or environment variables:
 - `immichGallery.releaseKeyAlias` / `IMMICH_GALLERY_RELEASE_KEY_ALIAS`
 - `immichGallery.releaseKeyPassword` / `IMMICH_GALLERY_RELEASE_KEY_PASSWORD`
 
-When any of these values are absent, release builds leave `signingConfig` unset
-and produce an unsigned APK under `androidApp/build/outputs/apk/release/`.
+When all four values are set, Gradle signs the release APK with the configured
+release key. If any value is missing, it uses the local debug key. The APK is
+written under `androidApp/build/outputs/apk/release/`.
 
 ### Desktop (JVM)
 
