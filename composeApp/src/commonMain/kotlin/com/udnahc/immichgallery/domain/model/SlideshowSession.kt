@@ -33,39 +33,57 @@ class SlideshowSession(
     recordInitial: Boolean = true
 ) {
     private var source = candidates.toList()
+    private var pages = source.indices.associateBy { source[it].slot }
     private var revision = sourceRevision
     private var sourceGeneration = 0L
     private var navigationGeneration = 0L
     private val history = mutableListOf<SlideshowCandidate>()
     private var historyIndex = -1
-    private var remaining = mutableListOf<SlideshowSlot>()
+    private val remaining = ArrayDeque<SlideshowSlot>()
     private var pending: SlideshowTarget? = null
+    private var pendingHistoryIndex: Int? = null
     private var scanAnchor: SlideshowSlot? = initialSlot
     private var hasRecordedVisit = recordInitial
     private var pendingBackward = false
-    private var excluded = emptySet<SlideshowSlot>()
+    private val excluded = mutableSetOf<SlideshowSlot>()
 
     val current: SlideshowCandidate? get() = history.getOrNull(historyIndex)
-    val currentPage: Int? get() = current?.let { selected -> source.indexOfFirst { it.slot == selected.slot } }
-    val canGoPrevious: Boolean get() = (historyIndex - 1 downTo 0).any { history[it].slot !in excluded } ||
-            (current != null && order == SlideshowOrder.SEQUENTIAL && source.count { it.slot !in excluded } > 1)
+    val currentPage: Int? get() = current?.let { pages[it.slot] }
+    val canGoPrevious: Boolean get() = when (order) {
+        SlideshowOrder.SEQUENTIAL -> current != null && eligibleCount > 1
+        SlideshowOrder.RANDOM -> (backwardCursor - 1 downTo 0).any { history[it].slot !in excluded }
+    }
+    private val backwardCursor: Int get() = if (pendingBackward) pendingHistoryIndex ?: historyIndex else historyIndex
     val size: Int get() = source.size
+    internal val eligibleCount: Int get() = size - excluded.size
+    internal fun pageOf(slot: SlideshowSlot): Int? = pages[slot]
 
     init {
-        (source.firstOrNull { it.slot == initialSlot } ?: source.firstOrNull())?.takeIf { recordInitial }?.let {
-            history += it
+        val initial = initialSlot?.let(pages::get)?.let(source::get) ?: source.firstOrNull()
+        if (recordInitial && initial != null) {
+            history += initial
             historyIndex = 0
         }
         resetRemaining()
     }
 
     /** Calling repeatedly keeps one target until navigation or a real source change. */
-    fun upcoming(): SlideshowTarget? {
-        pending?.takeUnless { pendingBackward }?.let { return it }
-        val nextSlot = history.drop(historyIndex + 1).firstOrNull { it.slot !in excluded }?.slot ?: when (order) {
+    fun upcoming(): SlideshowTarget? = pending?.takeUnless { pendingBackward } ?: reserveNext()
+
+    /** Move past a requested lazy page without committing it or excluding it from future cycles. */
+    internal fun nextAfter(slot: SlideshowSlot): SlideshowTarget? {
+        val replay = pendingHistoryIndex
+        if (replay == null) remaining.remove(slot)
+        invalidateTarget()
+        return reserveNext(after = slot, fromHistory = replay ?: history.lastIndex)
+    }
+
+    private fun reserveNext(after: SlideshowSlot? = null, fromHistory: Int = historyIndex): SlideshowTarget? {
+        val forward = (fromHistory + 1..history.lastIndex).firstOrNull { history[it].slot !in excluded }
+        val nextSlot = forward?.let { history[it].slot } ?: when (order) {
             SlideshowOrder.SEQUENTIAL -> {
                 if (source.isEmpty()) return null
-                val page = source.indexOfFirst { it.slot == (scanAnchor ?: current?.slot) }
+                val page = (after ?: scanAnchor ?: current?.slot)?.let(pages::get) ?: -1
                 (1..source.size).firstNotNullOfOrNull { offset ->
                     source[(page + offset).mod(source.size)].slot.takeUnless { it in excluded }
                 }
@@ -73,26 +91,25 @@ class SlideshowSession(
 
             SlideshowOrder.RANDOM -> {
                 if (remaining.isEmpty()) {
-                    remaining = source.map { it.slot }.filterNot { it in excluded }.shuffled(random).toMutableList()
-                    if (remaining.size > 1 && remaining.first() == current?.slot) {
-                        val first = remaining[0]
-                        remaining[0] = remaining[1]
-                        remaining[1] = first
-                    }
+                    remaining.addAll(source.map { it.slot }.filterNot { it in excluded }.shuffled(random))
                 }
-                remaining.firstOrNull()
+                // At a cycle boundary the last draw can still be loading on top of a prior visit.
+                remaining.firstOrNull { it != after && it != current?.slot }
+                    ?: remaining.firstOrNull { it != after }
+                    ?: remaining.firstOrNull()
             }
         } ?: return null
         pendingBackward = false
+        pendingHistoryIndex = forward
         return SlideshowTarget(nextSlot, sourceGeneration, navigationGeneration).also { pending = it }
     }
 
     /** Resolve at use time: a prefetched unresolved slot can now have an asset ID. */
     fun candidate(target: SlideshowTarget): SlideshowCandidate? =
-        if (isCurrent(target)) source.firstOrNull { it.slot == target.slot } else null
+        page(target)?.let(source::get)
 
     fun page(target: SlideshowTarget): Int? =
-        candidate(target)?.let { selected -> source.indexOfFirst { it.slot == selected.slot } }
+        if (isCurrent(target)) pages[target.slot] else null
 
     fun isCurrent(target: SlideshowTarget): Boolean =
         target.sourceGeneration == sourceGeneration &&
@@ -101,12 +118,14 @@ class SlideshowSession(
     fun next(target: SlideshowTarget? = upcoming()): SlideshowCandidate? {
         val selected = target?.let(::candidate) ?: return null
         hasRecordedVisit = true
-        val forwardIndex = (historyIndex + 1..history.lastIndex).firstOrNull { history[it].slot !in excluded }
+        val forwardIndex = pendingHistoryIndex
         if (forwardIndex != null) {
             historyIndex = forwardIndex
         } else {
-            history += selected
-            historyIndex = history.lastIndex
+            if (selected.slot != current?.slot) {
+                history += selected
+                historyIndex = history.lastIndex
+            }
             remaining.remove(selected.slot)
         }
         scanAnchor = null
@@ -117,25 +136,26 @@ class SlideshowSession(
     /** Reserve a backward visit; lazy or excluded candidates never enter history. */
     fun previousTarget(before: SlideshowSlot? = null): SlideshowTarget? {
         if (before == null) pending?.takeIf { pendingBackward }?.let { return it }
-        val previous = if (before == null) {
-            (historyIndex - 1 downTo 0).firstOrNull { history[it].slot !in excluded }?.let { history[it].slot }
-        } else null
-        val slot = previous ?: if (order == SlideshowOrder.SEQUENTIAL && current != null && source.size > 1) {
-            val page = source.indexOfFirst { it.slot == (before ?: current?.slot) }
+        val from = if (before != null && pending?.slot == before) backwardCursor else historyIndex
+        val previous = (from - 1 downTo 0).firstOrNull { history[it].slot !in excluded }
+        val slot = previous?.let { history[it].slot } ?: if (order == SlideshowOrder.SEQUENTIAL && source.size > 1) {
+            val page = (before ?: current?.slot)?.let(pages::get) ?: return null
             (1 until source.size).firstNotNullOfOrNull { offset ->
-                source[(page - offset).mod(source.size)].slot.takeUnless { it in excluded || it == current?.slot }
+                source[(page - offset).mod(source.size)].slot.takeUnless { it in excluded }
             }
         } else null
         if (slot == null) return null
+        if (before != null) invalidateTarget()
         pendingBackward = true
+        pendingHistoryIndex = previous
         return SlideshowTarget(slot, sourceGeneration, navigationGeneration).also { pending = it }
     }
 
     fun previous(target: SlideshowTarget? = previousTarget()): SlideshowCandidate? {
         val selected = target?.let(::candidate) ?: return current
-        val previousIndex = (historyIndex - 1 downTo 0).firstOrNull { history[it].slot == selected.slot }
+        val previousIndex = pendingHistoryIndex
         if (previousIndex != null) historyIndex = previousIndex
-        else {
+        else if (selected.slot != current?.slot) {
             history.add(0, selected)
             historyIndex = 0
         }
@@ -147,8 +167,12 @@ class SlideshowSession(
 
     /** A user-selected page starts a new forward path without losing Previous history. */
     fun select(slot: SlideshowSlot): SlideshowCandidate? {
-        val selected = source.firstOrNull { it.slot == slot } ?: return null
-        if (selected.slot == current?.slot) return current
+        val selected = pages[slot]?.let(source::get) ?: return null
+        if (selected.slot == current?.slot) {
+            scanAnchor = null
+            invalidateTarget()
+            return current
+        }
         hasRecordedVisit = true
         while (history.lastIndex > historyIndex) history.removeAt(history.lastIndex)
         history += selected
@@ -161,8 +185,7 @@ class SlideshowSession(
 
     /** Reject a video candidate without adding an undisplayed visit to history. */
     fun exclude(slot: SlideshowSlot) {
-        if (slot in excluded) return
-        excluded = excluded + slot
+        if (slot !in pages || !excluded.add(slot)) return
         remaining.remove(slot)
         scanAnchor = slot
         invalidateTarget()
@@ -174,23 +197,32 @@ class SlideshowSession(
      * Never use a readiness/loading or loaded-asset-index revision here.
      */
     fun reconcileSource(candidates: List<SlideshowCandidate>, sourceRevision: Long = revision): Boolean {
-        val oldBySlot = source.associateBy { it.slot }
-        val changed = sourceRevision != revision || source.map { it.slot } != candidates.map { it.slot } ||
-                candidates.any { next ->
-                    val previousId = oldBySlot[next.slot]?.assetId
-                    previousId != null && next.assetId != null && previousId != next.assetId
+        val changed = sourceRevision != revision || source.size != candidates.size ||
+                candidates.indices.any { index ->
+                    val previous = source[index]
+                    val next = candidates[index]
+                    previous.slot != next.slot ||
+                        (previous.assetId != null && next.assetId != null && previous.assetId != next.assetId)
                 }
         val oldCurrent = current
         val oldPage = currentPage ?: 0
-        source = candidates.map { next ->
-            if (!changed && next.assetId == null) next.copy(assetId = oldBySlot[next.slot]?.assetId)
+        source = candidates.mapIndexed { index, next ->
+            if (!changed && next.assetId == null) next.copy(assetId = source[index].assetId)
             else next
         }
         revision = sourceRevision
-        val bySlot = source.associateBy { it.slot }
+        if (!changed) {
+            // Stable slots can only gain an identity. Keep reservations and history indices intact.
+            for (index in history.indices) {
+                val item = history[index]
+                if (item.assetId == null) pages[item.slot]?.let { history[index] = source[it] }
+            }
+            return false
+        }
+        pages = source.indices.associateBy { source[it].slot }
         val byAsset = source.mapNotNull { item -> item.assetId?.let { it to item } }.toMap()
         fun resolve(item: SlideshowCandidate): SlideshowCandidate? =
-            item.assetId?.let { byAsset[it] } ?: bySlot[item.slot]?.takeIf { next ->
+            item.assetId?.let { byAsset[it] } ?: pages[item.slot]?.let(source::get)?.takeIf { next ->
                 item.assetId == null || next.assetId == null || item.assetId == next.assetId
             }?.let { next -> if (next.assetId == null) next.copy(assetId = item.assetId) else next }
 
@@ -216,25 +248,25 @@ class SlideshowSession(
                 if (replacementIndex == null) history.add(historyIndex, replacement)
             }
         }
-        if (changed) {
-            excluded = emptySet()
-            scanAnchor = scanAnchor?.takeIf { slot -> source.any { it.slot == slot } }
-            sourceGeneration += 1
-            resetRemaining()
-            invalidateTarget()
-        }
-        return changed
+        excluded.clear()
+        scanAnchor = scanAnchor?.takeIf { it in pages }
+        sourceGeneration += 1
+        resetRemaining()
+        invalidateTarget()
+        return true
     }
 
     private fun resetRemaining() {
-        remaining = if (order == SlideshowOrder.RANDOM) {
+        remaining.clear()
+        if (order == SlideshowOrder.RANDOM) {
             val retainedForwardSlots = history.drop(historyIndex.coerceAtLeast(0)).map { it.slot }.toSet()
-            source.map { it.slot }.filterNot { it in retainedForwardSlots || it in excluded }.shuffled(random).toMutableList()
-        } else mutableListOf()
+            remaining.addAll(source.map { it.slot }.filterNot { it in retainedForwardSlots || it in excluded }.shuffled(random))
+        }
     }
 
     private fun invalidateTarget() {
         navigationGeneration += 1
         pending = null
+        pendingHistoryIndex = null
     }
 }

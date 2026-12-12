@@ -144,7 +144,7 @@ class PersonDetailViewModel(
         persistViewConfig = { setViewConfigAction(it) },
         cacheOwnerType = DetailMosaicCacheOwnerType.PERSON,
         cacheOwnerId = personId,
-        isPersistentCacheComplete = { _state.value.hasMore == false },
+        isPersistentCacheComplete = { _state.value.run { !hasMore && !isSyncing && !isBuilding } },
         readPersistentArtifacts = { lookup, version, ownerFingerprint ->
             getDetailMosaicArtifactsUseCase(lookup, version, expectedOwnerFingerprint = ownerFingerprint)
         },
@@ -231,7 +231,10 @@ class PersonDetailViewModel(
                     }
                     try {
                         val result = getPersonAssetsUseCase.syncAll(personId)
-                        val syncResult = result.getOrElse { return@run result }
+                        val syncResult = result.getOrElse { failure ->
+                            _state.update { it.afterPaginationFailure(failure) }
+                            return@run result
+                        }
                         val assets = checkNotNull(syncResult.completeAssets)
                         val assetIds = assets.map(Asset::id)
                         val lastSync = getPersonAssetsUseCase.getLastSyncedAt(personId)
@@ -304,17 +307,7 @@ class PersonDetailViewModel(
                         handleSyncedContentChange(result.changed)
                     },
                     onFailure = { failure ->
-                        _state.update {
-                            val cursor = detailPaginationCursorAfterFailure(
-                                hasMore = it.hasMore,
-                                nextPage = it.nextPage,
-                                failure = failure
-                            )
-                            it.copy(
-                                hasMore = cursor.hasMore,
-                                nextPage = cursor.nextPage
-                            )
-                        }
+                        _state.update { it.afterPaginationFailure(failure) }
                     }
                 )
             }
@@ -353,67 +346,49 @@ class PersonDetailViewModel(
                         _state.update { it.copy(isSyncing = true, bannerError = null) }
                     }
 
-                    val lastSync = getPersonAssetsUseCase.getLastSyncedAt(personId)
-                    _state.update { it.copy(lastSyncedAt = lastSync) }
+                    try {
+                        val lastSync = getPersonAssetsUseCase.getLastSyncedAt(personId)
+                        _state.update { it.copy(lastSyncedAt = lastSync) }
 
-                    getPersonAssetsPageUseCase(personId, page = 1).fold(
-                        onSuccess = { result ->
-                            val assets = getPersonAssetsUseCase.getAssets(personId)
-                            val assetIds = assets.map(Asset::id)
-                            val completedAt = if (!result.hasMore) {
-                                getPersonAssetsUseCase.getLastSyncedAt(personId)
-                            } else {
-                                null
-                            }
-                            _state.update {
-                                it.copy(
-                                    assets = assets,
-                                    assetIds = assetIds,
-                                    isSourceReady = true,
-                                    hasMore = result.hasMore,
-                                    nextPage = result.nextPage,
-                                    isBuilding = false,
-                                    isSyncing = false,
-                                    error = null,
-                                    lastSyncedAt = completedAt ?: it.lastSyncedAt
-                                )
-                            }
-                            handleSyncedContentChange(result.changed)
-                        },
-                        onFailure = { e ->
-                            log.e { "Failed to sync person assets for <redacted>" }
-                            if (!hasCachedAssets) {
+                        getPersonAssetsPageUseCase(personId, page = 1).fold(
+                            onSuccess = { result ->
+                                val assets = getPersonAssetsUseCase.getAssets(personId)
+                                val assetIds = assets.map(Asset::id)
+                                val completedAt = if (!result.hasMore) {
+                                    getPersonAssetsUseCase.getLastSyncedAt(personId)
+                                } else {
+                                    null
+                                }
                                 _state.update {
-                                    val cursor = detailPaginationCursorAfterFailure(
-                                        hasMore = it.hasMore,
-                                        nextPage = it.nextPage,
-                                        failure = e
-                                    )
                                     it.copy(
+                                        assets = assets,
+                                        assetIds = assetIds,
+                                        isSourceReady = true,
+                                        hasMore = result.hasMore,
+                                        nextPage = result.nextPage,
                                         isBuilding = false,
                                         isSyncing = false,
-                                        error = ConnectionUiMessage.NoConnectionToServer,
-                                        hasMore = cursor.hasMore,
-                                        nextPage = cursor.nextPage
+                                        error = null,
+                                        lastSyncedAt = completedAt ?: it.lastSyncedAt
                                     )
                                 }
-                            } else {
+                                handleSyncedContentChange(result.changed)
+                            },
+                            onFailure = { e ->
+                                log.e { "Failed to sync person assets for <redacted>" }
                                 _state.update {
-                                    val cursor = detailPaginationCursorAfterFailure(
-                                        hasMore = it.hasMore,
-                                        nextPage = it.nextPage,
-                                        failure = e
-                                    )
-                                    it.copy(
-                                        isSyncing = false,
-                                        bannerError = ConnectionUiMessage.CannotConnectToServer,
-                                        hasMore = cursor.hasMore,
-                                        nextPage = cursor.nextPage
-                                    )
+                                    val failed = it.afterPaginationFailure(e)
+                                    if (hasCachedAssets) {
+                                        failed.copy(bannerError = ConnectionUiMessage.CannotConnectToServer)
+                                    } else {
+                                        failed.copy(error = ConnectionUiMessage.NoConnectionToServer)
+                                    }
                                 }
                             }
-                        }
-                    )
+                        )
+                    } finally {
+                        _state.update { it.copy(isBuilding = false, isSyncing = false) }
+                    }
                 }
             }
         }
@@ -423,6 +398,11 @@ class PersonDetailViewModel(
         layoutCoordinator.handleSyncedContentChange(changed)
     }
 
+}
+
+internal fun PersonDetailState.afterPaginationFailure(failure: Throwable): PersonDetailState {
+    val cursor = detailPaginationCursorAfterFailure(hasMore, nextPage, failure)
+    return copy(hasMore = cursor.hasMore, nextPage = cursor.nextPage)
 }
 
 private fun PersonDetailState.withDisplayItems(items: List<PhotoGridDisplayItem>): PersonDetailState =

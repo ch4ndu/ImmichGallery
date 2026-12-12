@@ -13,6 +13,14 @@ video playback, or desktop viewer shortcuts.
   Use the unedited authenticated preview and oriented source pixel dimensions.
   Apply the existing mirror and rotation operations in order for display.
   Map the selection back to source pixels before placing crop first in the PUT.
+- Keep the draft and pending operation in the navigation entry’s `CropEditorSession`
+  across configuration changes. Restore the same viewer, base page and selected
+  stack member. Wait for matching access and deliver the result to the current
+  UI once. A temporary Timeline gap preserves the draft and any in-flight save.
+  Defer new submissions until the same target resolves. If its month cannot
+  load after Save, Retry rereads the month without repeating the write.
+  Close on dismissal,
+  confirmed removal or identity mismatch. Drafts do not survive process death.
 - Reset restores the initial selection. Cancel, Back and Escape confirm dirty
   dismissal. Save or Enter commits one changed selection. Remove crop needs
   explicit Save. PUT any remaining transforms. Only DELETE a sole crop with
@@ -64,6 +72,12 @@ video playback, or desktop viewer shortcuts.
 - Horizontal pager pages use the same ordering as the source grid. Timeline
   resolves page indexes through its bucket/page projection and requests a
   bucket when the current or adjacent page has not been materialized.
+- Once open, the Timeline pager owns selection through transfers. If a local
+  ownership lookup finishes, first check that the page, Timeline projection
+  and playback state still match the request. Ignore obsolete results, including
+  failures. On a current failure, keep the selected ID and offer Retry and Back.
+  Suppress actions on any replacement at the old page. Only confirmed absence
+  permits a successor. The host still resolves the covered base photo for Crop.
 - The settled asset id is reported to the host so only that grid cell is hidden.
 - Every back, drag, or host dismissal reports the currently viewed asset, not
   only the originally selected asset.
@@ -132,7 +146,9 @@ video playback, or desktop viewer shortcuts.
   while covered. Loading and error surfaces consume pointer input before it can
   reach base-viewer chrome while leaving their own Back and Retry controls
   usable. Back, Escape, or nested drag dismissal closes the stack first and
-  restores the unchanged base page.
+  restores the unchanged base page. Keep the selected stack member and its
+  playback session mounted during a base lookup. If the lookup fails, show the
+  base recovery controls only after the stack closes.
 - Stack children never become `PhotoOverlayHost` grid return targets. Info,
   image zoom, authenticated video, paging, slideshow, and person navigation
   continue through the existing static viewer components.
@@ -201,7 +217,9 @@ video playback, or desktop viewer shortcuts.
   Each source has a bounded readiness window; the original falls back first,
   then a failed or never-ready playback source exposes Retry. Permanent invalid
   URL or empty API-key configuration failures omit the ineffective Retry action.
-  Terminal item failures remain observed after readiness. Leaving cancels
+  After readiness, watch actual progress for five seconds on the original
+  and fifteen on the fallback. Pause, seeking and completion suspend this check.
+  Ignore historical error logs on return. Leaving cancels
   observation, returning starts a fresh readiness window for the retained
   source, and disposal clears `AVPlayer`'s current item and `UIKitViewController`'s
   player reference (`onRelease`).
@@ -422,7 +440,9 @@ video playback, or desktop viewer shortcuts.
   replays forward history before drawing a new target. Skipped and unresolved
   candidates must not become displayed history. Genuine source membership/order
   changes reconcile identity and surviving history; materialization alone does
-  not restart playback order.
+  not restart playback order. A manual Next advances past a pending target.
+  Previous can return to the last displayed visit without recording the pending
+  target. Suspend timer wakeups while paused or inactive.
 - Full-resolution readiness plus completed transition starts the still-image
   dwell. Thumbnail placeholders, displaced URLs/retry requests, and previous
   visits cannot start or advance the timer. Dwell and pan/zoom share accumulated
@@ -464,7 +484,11 @@ video playback, or desktop viewer shortcuts.
 - Active-time startup and no-progress watchdogs bound unavailable media to
   15 seconds. Failures remain visible briefly before skipping; three consecutive
   failures pause for Retry/Next/Exit. Successful readiness resets the streak.
-  Lazy Skip resolves candidates as needed and distinguishes all-video input from
+  Only known videos stay excluded under Skip. A transient failure remains
+  eligible on a later visit. Keep the last possible failed slide available for
+  Retry or late readiness. Keep Retry available through repeated identical
+  bucket failures until a new status or materialized asset arrives.
+  Lazy Skip distinguishes all-video input from
   loading, failed, and cache-policy-unavailable buckets. Retry uses the explicit
   retry callback. Missing cache-only rows require manual Timeline refresh;
   slideshow must not override sync policy or repeatedly restart ineffective loads.

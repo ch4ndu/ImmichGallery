@@ -1,5 +1,6 @@
 package com.udnahc.immichgallery.ui.screen.detail
 
+import com.udnahc.immichgallery.data.model.ImmichPaginationCompatibilityException
 import com.udnahc.immichgallery.data.repository.SessionStateRepository
 import com.udnahc.immichgallery.domain.action.auth.DirectSessionOperationRunner
 import com.udnahc.immichgallery.domain.action.auth.RunSessionOperationAction
@@ -44,6 +45,8 @@ import com.udnahc.immichgallery.domain.model.TimelineDisplayIndex
 import com.udnahc.immichgallery.domain.model.ViewConfig
 import com.udnahc.immichgallery.domain.model.buildPhotoGridDisplayIndex
 import com.udnahc.immichgallery.domain.model.rowHeightBoundsForViewport
+import com.udnahc.immichgallery.ui.screen.people.PersonDetailState
+import com.udnahc.immichgallery.ui.screen.people.afterPaginationFailure
 import com.udnahc.immichgallery.ui.util.MosaicConfigPreparationCoordinator
 import com.udnahc.immichgallery.ui.util.MosaicWorkCancelledException
 import com.udnahc.immichgallery.ui.util.MosaicWorkScheduler
@@ -74,10 +77,12 @@ import kotlin.test.assertTrue
 class PhotoGridDetailLayoutCoordinatorTest {
     @OptIn(ExperimentalCoroutinesApi::class)
     @Test
-    fun mosaicZoomPersistsTheLatestHeightAndKeepsTheReadyDisplayCache() = runTest {
+    fun mosaicIgnoresRowZoomAndStandardRowsStillPersistTheLatestHeight() = runTest {
         var state = coordinatorState(
             assets = List(12) { asset("a$it") },
-            viewConfig = ViewConfig(mosaicEnabled = true, cacheMosaicResults = false)
+            viewConfig = ViewConfig(
+                mosaicEnabled = true, cacheMosaicResults = false, disableZoomWhenMosaicEnabled = false
+            )
         )
         val publishedItems = mutableListOf<List<PhotoGridDisplayItem>>()
         val savedHeights = mutableListOf<Pair<RowHeightScope, Float>>()
@@ -99,6 +104,7 @@ class PhotoGridDetailLayoutCoordinatorTest {
         advanceUntilIdle()
 
         val readyItems = state.displayItems
+        val standardHeight = state.targetRowHeight
         val readyComputations = computations
         assertTrue(readyItems.isFinalMosaicGroupDisplay())
         assertTrue(readyComputations > 0)
@@ -107,19 +113,27 @@ class PhotoGridDetailLayoutCoordinatorTest {
         coordinator.setTargetRowHeight(160f)
         runCurrent()
         coordinator.setTargetRowHeight(180f)
-        runCurrent()
-        assertEquals(180f, state.targetRowHeight)
-        assertTrue(savedHeights.isEmpty())
-
         advanceUntilIdle()
-        assertEquals(listOf(RowHeightScope.ALBUM_DETAIL to 180f), savedHeights)
-        assertEquals(2, publishedItems.size)
-        publishedItems.forEach { assertSame(readyItems, it) }
+        assertEquals(standardHeight, state.targetRowHeight)
+        assertTrue(savedHeights.isEmpty())
+        assertTrue(publishedItems.isEmpty())
 
         coordinator.activateForegroundMosaic()
         advanceUntilIdle()
         assertEquals(readyComputations, computations)
         assertSame(readyItems, state.displayItems)
+
+        coordinator.setViewConfig(state.viewConfig.copy(mosaicEnabled = false))
+        advanceUntilIdle()
+        assertEquals(standardHeight, state.targetRowHeight)
+        coordinator.setTargetRowHeight(160f)
+        runCurrent()
+        coordinator.setTargetRowHeight(180f)
+        runCurrent()
+        assertEquals(180f, state.targetRowHeight)
+        assertTrue(savedHeights.isEmpty())
+        advanceUntilIdle()
+        assertEquals(listOf(RowHeightScope.ALBUM_DETAIL to 180f), savedHeights)
     }
 
     @OptIn(ExperimentalCoroutinesApi::class)
@@ -623,6 +637,34 @@ class PhotoGridDetailLayoutCoordinatorTest {
         advanceUntilIdle()
 
         assertEquals(0, writeCount)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun rejectedRefreshBlocksInFlightMosaicWritesAndExplicitPreparation() = runTest {
+        var source = PersonDetailState(hasMore = false, nextPage = null)
+        var state = coordinatorState(assets = List(6) { asset("a$it") }, viewConfig = ViewConfig())
+        val writes = mutableListOf<DetailMosaicArtifactsUpsert>()
+        val coordinator = coordinator(
+            scope = this,
+            scheduler = testScheduler,
+            getState = { state },
+            updateState = { transform -> state = transform(state) },
+            cacheOwnerType = DetailMosaicCacheOwnerType.PERSON,
+            isPersistentCacheComplete = { !source.hasMore },
+            mosaicEngine = CallbackMosaicSectionComputer {
+                source = source.afterPaginationFailure(ImmichPaginationCompatibilityException())
+            },
+            upsertPersistentArtifacts = { writes += it }
+        )
+        coordinator.setAvailableViewportHeight(600f)
+        coordinator.setAvailableWidth(360f)
+        coordinator.handleAssetEmission(state.assets)
+        advanceUntilIdle()
+
+        assertTrue(state.displayItems.isFinalMosaicGroupDisplay())
+        assertTrue(coordinator.prepareMosaicViewConfig(state.viewConfig).isFailure)
+        assertTrue(writes.isEmpty())
     }
 
     @OptIn(ExperimentalCoroutinesApi::class)

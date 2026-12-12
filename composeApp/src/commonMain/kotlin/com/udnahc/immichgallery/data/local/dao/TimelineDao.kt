@@ -57,6 +57,41 @@ interface TimelineDao {
     @Query("SELECT assetId FROM timeline_asset_refs WHERE timeBucket = :timeBucket")
     suspend fun getTimelineAssetIds(timeBucket: String): List<String>
 
+    @Query(
+        """
+        SELECT DISTINCT r.timeBucket FROM timeline_asset_refs r
+        JOIN timeline_buckets b ON b.timeBucket = r.timeBucket
+        JOIN timeline_bucket_snapshots s ON s.timeBucket = r.timeBucket
+        JOIN sync_metadata m ON m.scope = '$TIMELINE_MONTH_SCOPE_PREFIX' || r.timeBucket
+        WHERE r.assetId IN (
+            SELECT assetId FROM timeline_asset_refs GROUP BY assetId HAVING COUNT(*) > 1
+        )
+        """
+    )
+    suspend fun getDuplicateRefBuckets(): List<String>
+
+    @Query("DELETE FROM timeline_asset_refs WHERE assetId IN (:assetIds) AND timeBucket != :timeBucket")
+    suspend fun removeCompetingRefs(timeBucket: String, assetIds: List<String>)
+
+    // Transfers leave gaps in sortOrder. Rank just the indexed target's visible predecessors.
+    @Query(
+        """
+        SELECT target.timeBucket, s.assetCount,
+            (SELECT COUNT(*) FROM timeline_asset_refs r JOIN assets a ON a.id = r.assetId
+             WHERE r.timeBucket = target.timeBucket AND $TIMELINE_OWNER
+               AND (r.sortOrder < target.sortOrder OR
+                   (r.sortOrder = target.sortOrder AND r.assetId < target.assetId))) AS localOffset
+        FROM timeline_asset_refs target
+        JOIN assets asset ON asset.id = target.assetId
+        JOIN timeline_buckets b ON b.timeBucket = target.timeBucket
+        JOIN timeline_bucket_snapshots s ON s.timeBucket = target.timeBucket
+        JOIN sync_metadata m ON m.scope = '$TIMELINE_MONTH_SCOPE_PREFIX' || target.timeBucket
+        WHERE target.assetId = :assetId
+        ORDER BY target.timeBucket LIMIT 1
+        """
+    )
+    suspend fun getVerifiedAssetLocation(assetId: String): TimelineAssetLocation?
+
     @Query("SELECT COUNT(*) FROM timeline_buckets")
     suspend fun getBucketCount(): Int
 
@@ -205,14 +240,7 @@ interface TimelineDao {
     )
     suspend fun getAllVerifiedBucketSnapshots(): List<TimelineBucketSnapshotEntity>
 
-    @Query(
-        """
-        SELECT s.* FROM timeline_bucket_snapshots s
-        JOIN timeline_buckets b ON b.timeBucket = s.timeBucket
-        JOIN sync_metadata m ON m.scope = '$TIMELINE_MONTH_SCOPE_PREFIX' || s.timeBucket
-        WHERE s.timeBucket IN (:timeBuckets)
-        """
-    )
+    @Query(VERIFIED_TIMELINE_SNAPSHOTS_QUERY)
     suspend fun getVerifiedBucketSnapshots(timeBuckets: List<String>): List<TimelineBucketSnapshotEntity>
 
     @Upsert
@@ -357,6 +385,13 @@ interface TimelineDao {
     }
 }
 
+internal const val VERIFIED_TIMELINE_SNAPSHOTS_QUERY = """
+    SELECT s.* FROM timeline_bucket_snapshots s
+    JOIN timeline_buckets b ON b.timeBucket = s.timeBucket
+    JOIN sync_metadata m ON m.scope = '$TIMELINE_MONTH_SCOPE_PREFIX' || s.timeBucket
+    WHERE s.timeBucket IN (:timeBuckets)
+"""
+
 // The catalog subquery supplies one row even when there are no months.
 private const val TIMELINE_VERIFICATION_QUERY = """
     SELECT catalog.catalogVerified, b.*, s.assetCount AS verifiedCount, s.fingerprintHash AS fingerprint
@@ -366,6 +401,8 @@ private const val TIMELINE_VERIFICATION_QUERY = """
     LEFT JOIN timeline_bucket_snapshots s ON s.timeBucket = b.timeBucket AND m.scope IS NOT NULL
     ORDER BY b.sortOrder
 """
+
+data class TimelineAssetLocation(val timeBucket: String, val assetCount: Int, val localOffset: Int)
 
 data class TimelineBucketVerificationRow(
     @Embedded val bucket: TimelineBucketEntity?,

@@ -60,7 +60,6 @@ import immichgallery.composeapp.generated.resources.mosaic_density_maximum
 import immichgallery.composeapp.generated.resources.mosaic_density_medium
 import immichgallery.composeapp.generated.resources.mosaic_density_title
 import immichgallery.composeapp.generated.resources.mosaic_density_very_dense
-import immichgallery.composeapp.generated.resources.mosaic_disable_zoom
 import immichgallery.composeapp.generated.resources.mosaic_family_eight
 import immichgallery.composeapp.generated.resources.mosaic_family_five
 import immichgallery.composeapp.generated.resources.mosaic_family_four
@@ -70,7 +69,6 @@ import immichgallery.composeapp.generated.resources.mosaic_settings
 import immichgallery.composeapp.generated.resources.mosaic_settings_tab_density
 import immichgallery.composeapp.generated.resources.mosaic_settings_tab_options
 import immichgallery.composeapp.generated.resources.mosaic_settings_title
-import immichgallery.composeapp.generated.resources.mosaic_settings_warning
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
@@ -158,7 +156,6 @@ internal fun MosaicSettingsDialog(
     var draftEnabled by remember(viewConfig) { mutableStateOf(viewConfig.mosaicEnabled) }
     var draftFamilies by remember(viewConfig) { mutableStateOf(viewConfig.mosaicFamilies) }
     var draftCacheResults by remember(viewConfig) { mutableStateOf(viewConfig.cacheMosaicResults) }
-    var draftDisableZoom by remember(viewConfig) { mutableStateOf(viewConfig.disableZoomWhenMosaicEnabled) }
     var draftColumnCount by remember(viewConfig, mosaicColumnOptions) {
         mutableStateOf(
             viewConfig.mosaicColumnCount.coerceIn(
@@ -171,7 +168,6 @@ internal fun MosaicSettingsDialog(
         mosaicEnabled = draftEnabled,
         mosaicFamilies = draftFamilies,
         cacheMosaicResults = draftCacheResults,
-        disableZoomWhenMosaicEnabled = draftDisableZoom,
         mosaicColumnCount = draftColumnCount.coerceIn(
             mosaicColumnOptions.first,
             mosaicColumnOptions.last
@@ -246,11 +242,6 @@ internal fun MosaicSettingsDialog(
                             checked = draftCacheResults,
                             onCheckedChange = { draftCacheResults = it }
                         )
-                        MosaicBooleanRow(
-                            label = stringResource(Res.string.mosaic_disable_zoom),
-                            checked = draftDisableZoom,
-                            onCheckedChange = { draftDisableZoom = it }
-                        )
                     }
 
                     MosaicSettingsTab.Density -> {
@@ -275,16 +266,14 @@ internal fun MosaicSettingsDialog(
                         style = MaterialTheme.typography.labelSmall
                     )
                 }
-                Spacer(Modifier.height(Dimens.smallSpacing))
-                Text(
-                    text = if (draftCacheResults) {
-                        stringResource(Res.string.mosaic_apply_blocking_warning)
-                    } else {
-                        stringResource(Res.string.mosaic_settings_warning)
-                    },
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    style = MaterialTheme.typography.labelSmall.copy(fontStyle = FontStyle.Italic)
-                )
+                if (draftCacheResults) {
+                    Spacer(Modifier.height(Dimens.smallSpacing))
+                    Text(
+                        text = stringResource(Res.string.mosaic_apply_blocking_warning),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        style = MaterialTheme.typography.labelSmall.copy(fontStyle = FontStyle.Italic)
+                    )
+                }
             }
         },
         dismissButton = {

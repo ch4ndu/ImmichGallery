@@ -2,6 +2,7 @@ package com.udnahc.immichgallery.ui.screen.timeline
 
 import com.udnahc.immichgallery.domain.model.Asset
 import com.udnahc.immichgallery.ui.component.PhotoOverlayInitialIndexResolution
+import com.udnahc.immichgallery.ui.component.SlideshowCandidateStatus
 import kotlin.math.abs
 
 internal sealed interface TimelinePagerPageKey {
@@ -39,7 +40,7 @@ internal sealed interface TimelinePagerAnchorResolution {
     ) : TimelinePagerAnchorResolution
 
     data class Pending(
-        val anchor: TimelinePagerAnchor.Unresolved
+        val anchor: TimelinePagerAnchor
     ) : TimelinePagerAnchorResolution {
         val timeBucket: String get() = anchor.timeBucket
         val pageIndex: Int get() = anchor.pageIndex
@@ -56,7 +57,8 @@ internal data class TimelinePagerProjectionKey(
 internal data class TimelineOverlayInitialIndexKey(
     val projectionKey: TimelinePagerProjectionKey,
     val isSourceReady: Boolean,
-    val isLoading: Boolean
+    val isLoading: Boolean,
+    val hasPendingMonths: Boolean
 )
 
 internal fun timelineOverlayInitialIndexResolution(
@@ -88,8 +90,17 @@ internal fun timelineOverlayInitialIndexKey(state: TimelineState): TimelineOverl
             TimelineOverlayState(pageIndex = state.pageIndex, buckets = state.buckets)
         ),
         isSourceReady = state.isSourceReady,
-        isLoading = state.isLoading
+        isLoading = state.isLoading,
+        hasPendingMonths = state.hasPendingMonths
     )
+
+internal fun timelinePagerCanRetry(status: SlideshowCandidateStatus?): Boolean =
+    status == SlideshowCandidateStatus.CACHE_UNAVAILABLE || status == SlideshowCandidateStatus.FAILED
+
+// The mutable bucket cache can advance before Compose receives the new page index.
+// An asset can supply a pager key only at its projected position.
+internal fun TimelineOverlayState.projectedAsset(page: Int, asset: Asset?): Asset? =
+    asset?.takeIf { pageIndex.loadedAssetPageIndexes[it.id] == page }
 
 internal fun timelinePagerPageKey(
     page: Int,
@@ -98,7 +109,7 @@ internal fun timelinePagerPageKey(
 ): TimelinePagerPageKey {
     val location = timelinePagerPageLocation(page, state)
         ?: return TimelinePagerPageKey.UnresolvedBucketOffset("missing", page)
-    val asset = assetProvider(location.timeBucket)?.getOrNull(location.localOffset)
+    val asset = state.projectedAsset(page, assetProvider(location.timeBucket)?.getOrNull(location.localOffset))
     return if (asset != null) {
         TimelinePagerPageKey.MaterializedAsset(asset.id)
     } else {
@@ -121,7 +132,7 @@ internal fun captureTimelinePagerAnchor(
     assetProvider: (String) -> List<Asset>?
 ): TimelinePagerAnchor? {
     val location = timelinePagerPageLocation(page, state) ?: return null
-    val asset = assetProvider(location.timeBucket)?.getOrNull(location.localOffset)
+    val asset = state.projectedAsset(page, assetProvider(location.timeBucket)?.getOrNull(location.localOffset))
     return if (asset != null) {
         TimelinePagerAnchor.Materialized(
             assetId = asset.id,
@@ -141,18 +152,22 @@ internal fun captureTimelinePagerAnchor(
 internal fun reconcileTimelinePagerAnchor(
     anchor: TimelinePagerAnchor,
     state: TimelineOverlayState,
-    assetProvider: (String) -> List<Asset>?
+    assetProvider: (String) -> List<Asset>?,
+    verifiedPage: Int? = null
 ): TimelinePagerAnchorResolution {
     if (state.pageIndex.totalPages <= 0) return TimelinePagerAnchorResolution.Empty
 
     if (anchor is TimelinePagerAnchor.Materialized) {
-        state.pageIndex.loadedAssetPageIndexes[anchor.assetId]?.let { page ->
+        (state.pageIndex.loadedAssetPageIndexes[anchor.assetId] ?: verifiedPage)?.let { page ->
             return when (val captured = captureTimelinePagerAnchor(page, state, assetProvider)) {
-                is TimelinePagerAnchor.Materialized ->
+                is TimelinePagerAnchor.Materialized -> if (captured.assetId == anchor.assetId) {
                     TimelinePagerAnchorResolution.Found(page, captured)
+                } else {
+                    pendingTimelinePagerResolution(page, state, anchor.assetId)
+                }
 
                 is TimelinePagerAnchor.Unresolved ->
-                    pendingTimelinePagerResolution(page, state)
+                    pendingTimelinePagerResolution(page, state, anchor.assetId)
 
                 null -> TimelinePagerAnchorResolution.Empty
             }
@@ -177,7 +192,8 @@ internal fun reconcileTimelinePagerAnchor(
             val localOffset = anchor.localOffset.coerceAtMost(assets.lastIndex)
             val page = state.pageIndex.bucketStartPages.getOrElse(originalBucketIndex) { 0 } +
                     localOffset
-            val replacement = assets[localOffset]
+            val replacement = state.projectedAsset(page, assets[localOffset])
+                ?: return pendingTimelinePagerResolution(page.coerceAtMost(state.pageIndex.totalPages - 1), state)
             return TimelinePagerAnchorResolution.Found(
                 pageIndex = page,
                 anchor = TimelinePagerAnchor.Materialized(
@@ -233,16 +249,17 @@ private fun timelinePagerPageLocation(
 
 private fun pendingTimelinePagerResolution(
     page: Int,
-    state: TimelineOverlayState
+    state: TimelineOverlayState,
+    retainedAssetId: String? = null
 ): TimelinePagerAnchorResolution {
     val location = timelinePagerPageLocation(page, state)
         ?: return TimelinePagerAnchorResolution.Empty
     return TimelinePagerAnchorResolution.Pending(
-        TimelinePagerAnchor.Unresolved(
-            timeBucket = location.timeBucket,
-            localOffset = location.localOffset,
-            pageIndex = page
-        )
+        if (retainedAssetId != null) {
+            TimelinePagerAnchor.Materialized(retainedAssetId, location.timeBucket, location.localOffset, page)
+        } else {
+            TimelinePagerAnchor.Unresolved(location.timeBucket, location.localOffset, page)
+        }
     )
 }
 
@@ -269,7 +286,7 @@ internal fun timelineSlideshowSource(
         val end = state.pageIndex.bucketStartPages.getOrNull(index + 1) ?: state.pageIndex.totalPages
         val assets = assetProvider(bucket.timeBucket)
         repeat((end - start).coerceAtLeast(0)) { offset ->
-            val asset = assets?.getOrNull(offset)
+            val asset = state.projectedAsset(start + offset, assets?.getOrNull(offset))
             add(com.udnahc.immichgallery.ui.component.SlideshowSourceItem(
                 slot = com.udnahc.immichgallery.domain.model.SlideshowSlot.BucketOffset(bucket.timeBucket, offset),
                 asset = asset,

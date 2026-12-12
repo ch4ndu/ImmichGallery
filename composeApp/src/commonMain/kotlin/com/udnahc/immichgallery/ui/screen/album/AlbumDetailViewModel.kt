@@ -145,7 +145,7 @@ class AlbumDetailViewModel(
         persistViewConfig = { setViewConfigAction(it) },
         cacheOwnerType = DetailMosaicCacheOwnerType.ALBUM,
         cacheOwnerId = albumId,
-        isPersistentCacheComplete = { _state.value.hasMore == false },
+        isPersistentCacheComplete = { _state.value.run { !hasMore && !isSyncing && !isBuilding } },
         readPersistentArtifacts = { lookup, version, ownerFingerprint ->
             getDetailMosaicArtifactsUseCase(lookup, version, expectedOwnerFingerprint = ownerFingerprint)
         },
@@ -233,7 +233,10 @@ class AlbumDetailViewModel(
                     }
                     try {
                         val result = getAlbumDetailUseCase.syncAll(albumId)
-                        val syncResult = result.getOrElse { return@run result }
+                        val syncResult = result.getOrElse { failure ->
+                            _state.update { it.afterPaginationFailure(failure) }
+                            return@run result
+                        }
                         val assets = checkNotNull(syncResult.completeAssets)
                         val lastSync = getAlbumDetailUseCase.getLastSyncedAt(albumId)
                         albumOrder = syncResult.order
@@ -303,17 +306,7 @@ class AlbumDetailViewModel(
                         handleSyncedContentChange(result.changed)
                     },
                     onFailure = { failure ->
-                        _state.update {
-                            val cursor = detailPaginationCursorAfterFailure(
-                                hasMore = it.hasMore,
-                                nextPage = it.nextPage,
-                                failure = failure
-                            )
-                            it.copy(
-                                hasMore = cursor.hasMore,
-                                nextPage = cursor.nextPage
-                            )
-                        }
+                        _state.update { it.afterPaginationFailure(failure) }
                     }
                 )
             }
@@ -376,34 +369,12 @@ class AlbumDetailViewModel(
                             },
                             onFailure = { e ->
                                 log.e { "Failed to sync album detail for <redacted>" }
-                                if (!hasCachedAssets) {
-                                    _state.update {
-                                        val cursor = detailPaginationCursorAfterFailure(
-                                            hasMore = it.hasMore,
-                                            nextPage = it.nextPage,
-                                            failure = e
-                                        )
-                                        it.copy(
-                                            isBuilding = false,
-                                            isSyncing = false,
-                                            error = ConnectionUiMessage.NoConnectionToServer,
-                                            hasMore = cursor.hasMore,
-                                            nextPage = cursor.nextPage
-                                        )
-                                    }
-                                } else {
-                                    _state.update {
-                                        val cursor = detailPaginationCursorAfterFailure(
-                                            hasMore = it.hasMore,
-                                            nextPage = it.nextPage,
-                                            failure = e
-                                        )
-                                        it.copy(
-                                            isSyncing = false,
-                                            bannerError = ConnectionUiMessage.CannotConnectToServer,
-                                            hasMore = cursor.hasMore,
-                                            nextPage = cursor.nextPage
-                                        )
+                                _state.update {
+                                    val failed = it.afterPaginationFailure(e)
+                                    if (hasCachedAssets) {
+                                        failed.copy(bannerError = ConnectionUiMessage.CannotConnectToServer)
+                                    } else {
+                                        failed.copy(error = ConnectionUiMessage.NoConnectionToServer)
                                     }
                                 }
                             }
@@ -421,6 +392,11 @@ class AlbumDetailViewModel(
         layoutCoordinator.handleSyncedContentChange(changed)
     }
 
+}
+
+internal fun AlbumDetailState.afterPaginationFailure(failure: Throwable): AlbumDetailState {
+    val cursor = detailPaginationCursorAfterFailure(hasMore, nextPage, failure)
+    return copy(hasMore = cursor.hasMore, nextPage = cursor.nextPage)
 }
 
 private fun AlbumDetailState.withAssets(assets: List<Asset>): AlbumDetailState {

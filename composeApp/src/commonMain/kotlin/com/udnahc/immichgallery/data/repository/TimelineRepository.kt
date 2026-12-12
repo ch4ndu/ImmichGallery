@@ -14,10 +14,14 @@ import com.udnahc.immichgallery.data.local.dao.TimelineBucketVerificationRow
 import com.udnahc.immichgallery.data.local.dao.TIMELINE_CATALOG_SCOPE
 import com.udnahc.immichgallery.data.local.dao.TIMELINE_COLD_COMPLETE_SCOPE
 import com.udnahc.immichgallery.data.local.dao.TIMELINE_MONTH_SCOPE_PREFIX
+import com.udnahc.immichgallery.data.local.dao.changedTimelineSnapshots
+import com.udnahc.immichgallery.data.local.dao.checkTimelineSnapshots
+import com.udnahc.immichgallery.data.local.dao.matchesAssets
 import com.udnahc.immichgallery.data.local.entity.AssetEntity
 import com.udnahc.immichgallery.data.local.entity.SyncMetadataEntity
 import com.udnahc.immichgallery.data.local.entity.TimelineAssetCrossRef
 import com.udnahc.immichgallery.data.local.entity.TimelineBucketEntity
+import com.udnahc.immichgallery.data.local.entity.TimelineBucketSnapshotEntity
 import com.udnahc.immichgallery.data.model.AssetResponse
 import com.udnahc.immichgallery.data.model.orientedDimensions
 import com.udnahc.immichgallery.data.remote.ImmichApiService
@@ -42,6 +46,7 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.sync.Mutex
@@ -62,6 +67,7 @@ class TimelineRepository(
     private val sessionStateRepository: SessionStateRepository
 ) {
     private val log = logging("TimelineRepository")
+    private val ownership = TimelineOwnership(database, sessionStateRepository)
     // Shared by all bucket syncs on this repository, rather than multiplied per concurrent bucket.
     private val editedAssetRefreshPermits = Semaphore(EDITED_ASSET_REFRESH_PARALLELISM)
     // Access only inside the session commit/mutation boundary. Room rows take precedence;
@@ -79,34 +85,59 @@ class TimelineRepository(
     fun observeBuckets(): Flow<List<TimelineBucket>> =
         observeVerification().map { it.buckets }.distinctUntilChanged()
 
-    internal fun observeVerification(): Flow<TimelineVerification> =
-        timelineDao.observeVerification(TIMELINE_MONTH_SCOPE_PREFIX).map { rows ->
-            TimelineVerification(
-                buckets = rows.mapNotNull { it.toVerifiedBucket() },
-                catalogVerified = rows.firstOrNull()?.catalogVerified == true,
-                hasPendingMonths = rows.any { it.bucket != null && it.verifiedCount == null },
-                fingerprints = rows.mapNotNull { row ->
-                    val bucket = row.bucket ?: return@mapNotNull null
-                    row.fingerprint?.let { bucket.timeBucket to it }
-                }.toMap()
-            )
-        }.distinctUntilChanged().flowOn(Dispatchers.Default)
+    internal fun observeVerification(): Flow<TimelineVerification> = flow {
+        var checkedOwnership = false
+        timelineDao.observeVerification(TIMELINE_MONTH_SCOPE_PREFIX).collect { observed ->
+            if (!checkedOwnership && observed.any { it.verifiedCount != null }) {
+                val current = withContext(Dispatchers.IO) {
+                    ownership.reconcile()
+                    timelineDao.getVerification(TIMELINE_MONTH_SCOPE_PREFIX)
+                }
+                checkedOwnership = true
+                emit(current)
+            } else {
+                emit(observed)
+            }
+        }
+    }.map { rows ->
+        TimelineVerification(
+            buckets = rows.mapNotNull { it.toVerifiedBucket() },
+            catalogVerified = rows.firstOrNull()?.catalogVerified == true,
+            hasPendingMonths = rows.any { it.bucket != null && it.verifiedCount == null },
+            fingerprints = rows.mapNotNull { row ->
+                val bucket = row.bucket ?: return@mapNotNull null
+                row.fingerprint?.let { bucket.timeBucket to it }
+            }.toMap()
+        )
+    }.distinctUntilChanged().flowOn(Dispatchers.Default)
 
     suspend fun getAssetsForBucket(timeBucket: String): List<Asset> =
-        getVerifiedBucketSnapshot(timeBucket)?.assets.orEmpty()
+        getBucketSnapshot(timeBucket).assets
 
     suspend fun getBucketSnapshot(timeBucket: String): TimelineBucketSnapshot =
         checkNotNull(getVerifiedBucketSnapshot(timeBucket)) { "Timeline month is not verified" }
 
-    internal suspend fun getVerifiedBucketSnapshot(timeBucket: String): TimelineBucketSnapshot? {
+    internal suspend fun getVerifiedBucketSnapshot(
+        timeBucket: String,
+        expectedFingerprint: String? = null
+    ): TimelineBucketSnapshot? {
         val base = baseUrl()
         return withContext(Dispatchers.IO) {
+            ownership.reconcile(timeBucket)
             database.useReaderConnection { reader ->
                 reader.deferredTransaction {
-                    val count = timelineDao.getVerifiedBucketCount(timeBucket, TIMELINE_MONTH_SCOPE_PREFIX)
-                        ?: return@deferredTransaction null
+                    // A Room transfer may have committed before its verification reached the pager.
+                    val count = if (expectedFingerprint == null) {
+                        timelineDao.getVerifiedBucketCount(timeBucket, TIMELINE_MONTH_SCOPE_PREFIX)
+                    } else {
+                        timelineDao.getVerifiedBucketSnapshots(listOf(timeBucket)).singleOrNull()
+                            ?.takeIf { it.fingerprintHash == expectedFingerprint }?.assetCount
+                    } ?: return@deferredTransaction null
                     val assets = assetDao.getTimelineAssets(timeBucket)
                     if (assets.size != count) return@deferredTransaction null
+                    val fingerprint = expectedFingerprint
+                        ?: timelineDao.getBucketSnapshots(listOf(timeBucket)).singleOrNull()?.fingerprintHash
+                    if (orderedAssetsFingerprint(assets) != fingerprint) return@deferredTransaction null
                     TimelineBucketSnapshot(timeBucket, assets.map { it.toDomain(base) }, count)
                 }
             }
@@ -114,7 +145,12 @@ class TimelineRepository(
     }
 
     internal suspend fun getVerifiedBuckets(): List<TimelineBucket> = withContext(Dispatchers.IO) {
+        ownership.reconcile()
         timelineDao.getVerification(TIMELINE_MONTH_SCOPE_PREFIX).mapNotNull { it.toVerifiedBucket() }
+    }
+
+    internal suspend fun getVerifiedAssetLocation(assetId: String) = withContext(Dispatchers.IO) {
+        timelineDao.getVerifiedAssetLocation(assetId)
     }
 
     suspend fun hasCachedBuckets(): Boolean =
@@ -176,17 +212,24 @@ class TimelineRepository(
                                 // rows remain visible until that bucket's asset refresh
                                 // succeeds. Removed buckets can clear relationship rows now;
                                 // retained metadata below still lets assets move to other months.
+                                val removedAssetIds = changes.removedBucketIds.flatMap {
+                                    timelineDao.getTimelineAssetIds(it)
+                                }.distinct()
+                                removedAssets += readAssetRows(removedAssetIds)
+                                val siblings = removedAssetIds.chunked(SQLITE_IN_QUERY_CHUNK_SIZE)
+                                    .flatMap { assetDao.getTimelineBucketsForAssetIds(it) }
+                                    .toSet() - changes.removedBucketIds
+                                val unreadable = assetDao.checkTimelineSnapshots(siblings).unreadable
                                 changes.removedBucketIds.forEach { timeBucket ->
-                                    val removedAssetIds = timelineDao.getTimelineAssetIds(timeBucket)
-                                    removedAssets += readAssetRows(removedAssetIds)
                                     timelineDao.clearTimelineRefsForBucket(timeBucket)
                                     timelineDao.deleteBucketSnapshot(timeBucket)
                                     syncMetadataDao.clearScopes(listOf(TIMELINE_MONTH_SCOPE_PREFIX + timeBucket))
-                                    assetDao.pruneRemovedAssetCandidates(removedAssetIds)
                                 }
+                                assetDao.pruneRemovedAssetCandidates(removedAssetIds)
                                 changes.removedBucketIds.chunked(SQLITE_IN_QUERY_CHUNK_SIZE)
-                                    .forEach { clearTimelineMosaicArtifactsForBuckets(it) }
+                                    .forEach { timelineDao.clearTimelineMosaicArtifactsForBuckets(it) }
                                 timelineDao.replaceBuckets(entities)
+                                database.refreshChangedTimelineSnapshots(siblings - unreadable)
                             }
                             syncMetadataDao.upsert(
                                 SyncMetadataEntity(
@@ -266,33 +309,51 @@ class TimelineRepository(
                             // Another owner may have learned richer metadata while these requests
                             // were in flight. Retry from that state instead of overwriting it.
                             check(current == preparation) { "Shared asset metadata changed during Timeline preparation" }
-                            val verifiedCount = timelineDao.getVerifiedBucketCount(
-                                timeBucket, TIMELINE_MONTH_SCOPE_PREFIX
-                            )
-                            if ((verifiedCount != null || assetEntities.isEmpty()) &&
+                            val verified = timelineDao.getVerifiedBucketSnapshots(listOf(timeBucket)).singleOrNull()
+                            val incomingIdSet = incomingIds.toSet()
+                            val removedAssetCandidates = timelineDao.getTimelineAssetIds(timeBucket)
+                                .filterNot { it in incomingIdSet }
+                            // Positive membership wins even if the visible destination already matches.
+                            // An omission can instead reveal a previously suppressed sibling ref.
+                            val siblings = competingBuckets(timeBucket, incomingIds)
+                            val fallbackBuckets = competingBuckets(timeBucket, removedAssetCandidates)
+                            val affected = siblings + fallbackBuckets
+                            val readableSiblings = affected - assetDao.checkTimelineSnapshots(affected).unreadable
+                            if (siblings.isNotEmpty()) {
+                                incomingIds.chunked(SQLITE_IN_QUERY_CHUNK_SIZE).forEach { ids ->
+                                    timelineDao.removeCompetingRefs(timeBucket, ids)
+                                }
+                            }
+                            if (removedAssetCandidates.isEmpty() &&
+                                (verified != null || assetEntities.isEmpty()) &&
                                 preparation.retained.isEmpty() && shouldSkipTimelineBucketAssetWrite(
                                     before, assetEntities, editedAssetIdsWithDimensions
                                 )
                             ) {
-                                if (verifiedCount == null) verifyMonth(timeBucket)
+                                if (verified?.matchesAssets(before) != true) {
+                                    verifyMonth(timeBucket)
+                                    if (verified != null) {
+                                        timelineDao.clearTimelineMosaicArtifactsForBuckets(listOf(timeBucket))
+                                    }
+                                }
+                                database.refreshChangedTimelineSnapshots(readableSiblings)
                                 return@immediateTransaction false to emptyList<AssetEntity>()
                             }
                             val changed = timelineBucketAssetsChanged(before, assetEntities)
-                            val incomingIdSet = incomingIds.toSet()
-                            val removedAssetCandidates = timelineDao.getTimelineAssetIds(timeBucket)
-                                .filterNot { it in incomingIdSet }
                             val removedAssets = readAssetRows(removedAssetCandidates)
                             // Timeline owns captureTime on the ref. Keep a shared detail timestamp intact.
                             val sharedAssets = assetEntities.map { candidate ->
                                 val previous = knownAssets[candidate.id]
                                 candidate.copy(createdAt = previous?.createdAt ?: candidate.createdAt)
                             }
-                            assetDao.upsertAssetsRefreshingTimelineSnapshots(sharedAssets)
+                            // Every incoming ID now belongs only to this month. Refresh after replacing refs.
+                            assetDao.upsertAssets(sharedAssets)
                             timelineDao.replaceBucketRefs(timeBucket, crossRefs)
                             assetDao.pruneRemovedAssetCandidates(removedAssetCandidates)
                             verifyMonth(timeBucket)
+                            database.refreshChangedTimelineSnapshots(readableSiblings)
                             if (changed) {
-                                clearTimelineMosaicArtifactsForBuckets(listOf(timeBucket))
+                                timelineDao.clearTimelineMosaicArtifactsForBuckets(listOf(timeBucket))
                             }
                             changed to removedAssets
                         } ?: return@useWriterConnection false
@@ -337,6 +398,10 @@ class TimelineRepository(
 
     private suspend fun readAssetRows(ids: List<String>): List<AssetEntity> =
         ids.chunked(SQLITE_IN_QUERY_CHUNK_SIZE).flatMap { assetDao.getAssetsByIds(it) }
+
+    private suspend fun competingBuckets(timeBucket: String, ids: List<String>): Set<String> =
+        ids.chunked(SQLITE_IN_QUERY_CHUNK_SIZE)
+            .flatMap { assetDao.getTimelineBucketsForAssetIds(it) }.toSet() - timeBucket
 
     private fun retainRemovedAssetMetadata(assets: List<AssetEntity>) {
         assets.forEach { asset ->
@@ -411,13 +476,6 @@ class TimelineRepository(
                 editsResolved = refreshed.editsResolved
             )
         }
-    }
-
-    private suspend fun clearTimelineMosaicArtifactsForBuckets(bucketIds: List<String>) {
-        timelineDao.clearMosaicAssignmentsForBuckets(bucketIds)
-        timelineDao.clearMosaicGeometryForBuckets(bucketIds)
-        timelineDao.clearMosaicDisplayCacheForBuckets(bucketIds)
-        timelineDao.clearBucketGeometryForBuckets(bucketIds)
     }
 
     suspend fun syncAllBucketAssets(
@@ -530,6 +588,62 @@ class TimelineRepository(
         private const val FULL_SYNC_BUCKET_PARALLELISM = 4
         private const val EDITED_ASSET_REFRESH_PARALLELISM = 8
     }
+}
+
+// Verification and skeleton reads can start independently on an existing v5 database.
+// Scan the ref index once per reader, and never retire fallback evidence on an offline open.
+internal class TimelineOwnership(
+    private val database: AppDatabase,
+    private val sessions: SessionStateRepository
+) {
+    private val mutex = Mutex()
+    private var unresolved: Set<String>? = null
+
+    suspend fun reconcile(timeBucket: String? = null) = mutex.withLock {
+        val pending = unresolved
+        if (pending != null && (timeBucket == null || timeBucket !in pending)) return@withLock
+        unresolved = sessions.withOperation { token ->
+            sessions.withCommit(token) {
+                database.useWriterConnection { writer ->
+                    writer.immediateTransaction {
+                        // Retry only the requested month if its refs were incomplete on first open.
+                        val candidates = if (pending == null) {
+                            database.timelineDao().getDuplicateRefBuckets()
+                        } else {
+                            listOfNotNull(timeBucket)
+                        }
+                        val check = database.assetDao().checkTimelineSnapshots(candidates)
+                        database.applyTimelineSnapshotChanges(check.corrections)
+                        (pending.orEmpty() - candidates.toSet()) + check.unreadable
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Caller owns the writer transaction. Keep verification markers, including for now-empty sources.
+private suspend fun AppDatabase.refreshChangedTimelineSnapshots(buckets: Collection<String>) {
+    val timeline = timelineDao()
+    val assets = assetDao()
+    buckets.chunked(SQLITE_IN_QUERY_CHUNK_SIZE).forEach { chunk ->
+        val previous = timeline.getVerifiedBucketSnapshots(chunk).associateBy { it.timeBucket }
+        applyTimelineSnapshotChanges(assets.changedTimelineSnapshots(previous))
+    }
+}
+
+private suspend fun AppDatabase.applyTimelineSnapshotChanges(changes: List<TimelineBucketSnapshotEntity>) {
+    changes.chunked(SQLITE_IN_QUERY_CHUNK_SIZE).forEach { chunk ->
+        assetDao().upsertTimelineBucketSnapshots(chunk)
+        timelineDao().clearTimelineMosaicArtifactsForBuckets(chunk.map { it.timeBucket })
+    }
+}
+
+private suspend fun TimelineDao.clearTimelineMosaicArtifactsForBuckets(bucketIds: List<String>) {
+    clearMosaicAssignmentsForBuckets(bucketIds)
+    clearMosaicGeometryForBuckets(bucketIds)
+    clearMosaicDisplayCacheForBuckets(bucketIds)
+    clearBucketGeometryForBuckets(bucketIds)
 }
 
 internal data class TimelineVerification(

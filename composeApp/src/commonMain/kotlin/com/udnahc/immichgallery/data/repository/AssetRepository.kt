@@ -38,10 +38,16 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.withIndex
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -89,21 +95,42 @@ class AssetRepository(
     // emission, and publish only after the writer transaction has committed.
     private val editStates = MutableStateFlow<Map<String, AssetEditState>?>(null)
 
-    internal suspend fun cropPermissions(ownerEpoch: Long): CropPermissions? =
+    internal suspend fun cropPermissions(
+        ownerEpoch: Long,
+        isOnline: StateFlow<Boolean>? = null
+    ): CropPermissions? =
         sessionStateRepository.withOperationForOwner(ownerEpoch) { token ->
             val stamp = SessionOperationStamp(token.generation, token.ownerEpoch)
-            permissionsLock.withLock {
-                permissionLookup?.takeIf { it.first == stamp }?.let { return@withLock it.second }
-                val permissions = runSuspendCatching {
-                    val grants = apiService.getKeyPermissions()
-                    if (!grants.allowsCrop()) return@runSuspendCatching null
-                    val ownerId = apiService.getMyUser().id.takeIf { it.isNotBlank() }
-                        ?: return@runSuspendCatching null
-                    CropPermissions(stamp, ownerId, "all" in grants || "asset.edit.delete" in grants)
-                }.getOrNull()
-                permissionLookup = stamp to permissions
-                permissions
+            if (isOnline == null) return@withOperationForOwner readCropPermissions(stamp).getOrNull()
+
+            // The first value starts the lookup. Keep observing during each read
+            // and retain at most one recovery for a transient failure.
+            isOnline.withIndex()
+                .filter { (index, online) -> index == 0 || online }
+                .conflate()
+                .map { readCropPermissions(stamp) }
+                .first { it.isSuccess }
+                .getOrNull()
+        }
+
+    private suspend fun readCropPermissions(stamp: SessionOperationStamp): Result<CropPermissions?> =
+        permissionsLock.withLock {
+            permissionLookup?.takeIf { it.first == stamp }?.let { return@withLock Result.success(it.second) }
+            val lookup = runSuspendCatching {
+                val grants = apiService.getKeyPermissions()
+                if (!grants.allowsCrop()) return@runSuspendCatching null
+                val ownerId = apiService.getMyUser().id
+                require(ownerId.isNotBlank())
+                CropPermissions(stamp, ownerId, "all" in grants || "asset.edit.delete" in grants)
             }
+            val status = (lookup.exceptionOrNull() as? ClientRequestException)?.response?.status
+            if (lookup.isFailure && status != HttpStatusCode.Unauthorized && status != HttpStatusCode.Forbidden) {
+                return@withLock lookup
+            }
+            currentCoroutineContext().ensureActive()
+            val permissions = lookup.getOrNull()
+            permissionLookup = stamp to permissions
+            Result.success(permissions)
         }
 
     internal fun observeAssetEdits(ownerEpoch: Long): Flow<Map<String, AssetEditState>> = channelFlow {

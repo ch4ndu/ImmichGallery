@@ -235,7 +235,7 @@ class ViewerMetadataActionsUiTest {
 @OptIn(ExperimentalTestApi::class)
 class MosaicSettingsCompactViewportUiTest {
     @Test
-    fun disableZoomCanBeScrolledIntoViewAndToggled() = runDesktopComposeUiTest(
+    fun zoomOptionIsAbsentAndCacheResultsCanBeScrolledIntoViewAndToggled() = runDesktopComposeUiTest(
         width = 420,
         height = 320
     ) {
@@ -251,9 +251,10 @@ class MosaicSettingsCompactViewportUiTest {
             }
         }
 
-        val disableZoom = onNodeWithText("Disable zoom")
-        disableZoom.assertIsNotDisplayed()
-        disableZoom.performScrollTo().assertIsDisplayed().assertIsOn()
-        disableZoom.performClick().assertIsOff()
+        onNodeWithText("Disable zoom").assertDoesNotExist()
+        val cacheResults = onNodeWithText("Cache results")
+        cacheResults.assertIsNotDisplayed()
+        cacheResults.performScrollTo().assertIsDisplayed().assertIsOn()
+        cacheResults.performClick().assertIsOff()
     }
 }

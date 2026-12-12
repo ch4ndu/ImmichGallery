@@ -1,6 +1,11 @@
 package com.udnahc.immichgallery.ui.component
 
 import com.udnahc.immichgallery.domain.model.*
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
 import kotlin.random.Random
 import kotlin.test.*
 
@@ -50,6 +55,66 @@ class SlideshowPlaybackControllerTest {
         f.advance(1)
         assertEquals("b", f.state.asset?.id)
         assertEquals(0f, f.state.motionProgress)
+    }
+
+    @Test fun pausedNavigationCanReverseOrContinuePastLoadingWithoutRecordingIt() {
+        val slot = SlideshowSlot.BucketOffset("b", 0)
+        for (forward in listOf(true, false)) {
+            val f = Fixture()
+            val start = if (forward) "a" else "c"
+            val destination = if (forward) "c" else "a"
+            fun step() = if (forward) f.controller.next() else f.controller.previous()
+            fun reverse() = if (forward) f.controller.previous() else f.controller.next()
+            f.start(listOf(image("a"), SlideshowSourceItem(slot, status = SlideshowCandidateStatus.LOADING), image("c")),
+                page = if (forward) 0 else 2)
+            f.ready()
+            f.controller.togglePause()
+            step()
+            assertEquals(1, f.state.page)
+            reverse()
+            assertEquals(start, f.state.asset?.id)
+            step()
+            val loading = assertNotNull(f.state.request)
+            val navigation = f.state.navigationId
+            step()
+            assertEquals(destination, f.state.asset?.id)
+            assertTrue(f.state.paused)
+            f.controller.navigationFinished(navigation)
+            f.controller.mediaEvent(loading, SlideshowMediaEvent.ImageReady)
+            f.controller.updateSource(listOf(image("a"), SlideshowSourceItem(slot, asset("b")), image("c")))
+            assertTrue(f.state.transitioning)
+            assertFalse(f.state.ready)
+            assertEquals(destination, f.state.asset?.id)
+            reverse()
+            assertEquals(start, f.state.asset?.id)
+            step()
+            assertEquals(destination, f.state.asset?.id)
+        }
+    }
+
+    @Test fun randomPendingMoveCanReturnToFirstVisitAndSkipToAnotherDraw() {
+        val f = Fixture()
+        val lazy = List(2) { SlideshowSourceItem(SlideshowSlot.BucketOffset("lazy", it)) }
+        f.start(items("a") + lazy, SlideshowConfig(order = SlideshowOrder.RANDOM))
+        f.ready()
+        f.controller.togglePause()
+        f.controller.next()
+        val firstDraw = f.state.page
+        assertTrue(f.state.canGoPrevious)
+        f.controller.previous()
+        assertEquals("a", f.state.asset?.id)
+        assertFalse(f.state.canGoPrevious)
+        f.controller.next()
+        assertEquals(firstDraw, f.state.page)
+        f.controller.next()
+        val secondDraw = f.state.page
+        assertEquals(setOf(1, 2), setOf(firstDraw, secondDraw))
+        f.controller.updateSource(items("a") + lazy.mapIndexed { index, item -> SlideshowSourceItem(item.slot, asset("image-$index")) })
+        f.controller.previous()
+        assertEquals("a", f.state.asset?.id)
+        assertFalse(f.state.canGoPrevious)
+        f.controller.next()
+        assertEquals(secondDraw, f.state.page)
     }
 
     @Test fun previousSkipsVideoBackwardBeforeCommittingAndForwardReplays() {
@@ -321,12 +386,85 @@ class SlideshowPlaybackControllerTest {
         val old = f.state.request
         f.controller.retry()
         assertEquals(listOf("missing" to true), f.buckets)
-        assertNotEquals(old, f.state.request)
+        val retry = assertNotNull(f.state.request)
+        assertNotEquals(old, retry)
         f.controller.updateSource(listOf(SlideshowSourceItem(slot, status = SlideshowCandidateStatus.LOADING)))
+        assertEquals(retry, f.state.request)
+        assertNull(f.state.failure)
+        assertFalse(f.state.canRetry)
         f.controller.updateSource(listOf(SlideshowSourceItem(slot, asset("a"))))
         f.ready()
         assertEquals("a", f.state.asset?.id)
         assertNull(f.state.failure)
+    }
+
+    @Test fun cachedBucketCanRetryTwiceWithoutAnySourceEmissionThenRecoverDirectly() {
+        val f = Fixture()
+        val slot = SlideshowSlot.BucketOffset("missing", 0)
+        f.start(listOf(SlideshowSourceItem(slot, status = SlideshowCandidateStatus.FAILED), image("b")))
+        repeat(2) {
+            val old = f.state.request
+            f.controller.retry()
+            assertNotEquals(old, f.state.request)
+            assertEquals(slot, f.state.request?.slot)
+            assertEquals(SlideshowFailure.BUCKET, f.state.failure)
+            assertTrue(f.state.canRetry)
+        }
+        f.controller.retry()
+        assertEquals(List(3) { "missing" to true }, f.buckets)
+        f.controller.updateSource(listOf(SlideshowSourceItem(slot, asset("a")), image("b")))
+        f.ready()
+        assertEquals("a", f.state.asset?.id)
+        assertNull(f.state.failure)
+        assertFalse(f.state.canRetry)
+        assertTrue(f.state.keepAwake)
+    }
+
+    @Test fun lastEligibleBucketKeepsRetryAndCanAlsoMaterializeAfterFailurePause() {
+        val slot = SlideshowSlot.BucketOffset("missing", 0)
+        for (retry in listOf(true, false)) {
+            val f = Fixture()
+            f.start(listOf(video("v"), SlideshowSourceItem(slot, status = SlideshowCandidateStatus.FAILED)),
+                SlideshowConfig(videoPolicy = SlideshowVideoPolicy.SKIP))
+            val failed = assertNotNull(f.state.request)
+            f.advance(2_000)
+            assertTrue(f.state.paused)
+            assertEquals(SlideshowFailure.BUCKET, f.state.failure)
+            assertTrue(f.state.canRetry)
+            assertEquals(failed, f.state.request)
+            if (retry) {
+                f.controller.retry()
+                assertNotEquals(failed, f.state.request)
+                assertFalse(f.state.paused)
+            }
+            assertEquals(if (retry) listOf("missing" to true) else emptyList(), f.buckets)
+            f.controller.updateSource(listOf(video("v"), SlideshowSourceItem(slot, asset("a"))))
+            assertNull(f.state.failure)
+            assertEquals("a", f.state.asset?.id)
+            f.ready()
+            if (!retry) f.controller.togglePause()
+            assertTrue(f.state.keepAwake)
+        }
+    }
+
+    @Test fun transientSkipDoesNotExcludeTheRecoveredBucketAndLateImageCanBeatAutoSkip() {
+        val f = Fixture()
+        val slot = SlideshowSlot.BucketOffset("lazy", 0)
+        f.start(listOf(SlideshowSourceItem(slot, status = SlideshowCandidateStatus.FAILED), image("b")))
+        f.advance(2_000)
+        assertEquals("b", f.state.asset?.id)
+        f.controller.updateSource(listOf(SlideshowSourceItem(slot, asset("a")), image("b")))
+        f.controller.next()
+        assertEquals("a", f.state.asset?.id)
+        f.finish()
+        f.advance(15_000)
+        assertEquals(SlideshowFailure.TIMEOUT, f.state.failure)
+        f.event(SlideshowMediaEvent.ImageReady)
+        f.advance(2_000)
+        assertEquals("a", f.state.asset?.id)
+        assertNull(f.state.failure)
+        assertFalse(f.state.canRetry)
+        assertTrue(f.state.keepAwake)
     }
 
     @Test fun allVideoRequiresSuccessfulKnownPassAndCacheOnlyNeverRequestsNetworkRetry() {
@@ -497,6 +635,43 @@ class SlideshowPlaybackControllerTest {
         f.controller.start(SlideshowConfig(), page = 2)
         assertEquals(2, activeInvocations)
         assertEquals("d", f.state.asset?.id)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun bindingSleepsDuringPauseAndCoverageThenResumesAutomaticDwell() = runTest {
+        var clockReads = 0
+        val binding = SlideshowBinding({ _, _ -> }, StandardTestDispatcher(testScheduler), {
+            clockReads += 1
+            testScheduler.currentTime
+        })
+        try {
+            binding.source { items("a", "b") }
+            binding.send {
+                it.start(SlideshowConfig(durationSeconds = 1), 0)
+                it.navigationFinished(it.state.value.navigationId)
+                it.mediaEvent(assertNotNull(it.state.value.request), SlideshowMediaEvent.ImageReady)
+                it.togglePause()
+            }
+            runCurrent()
+            val pausedReads = clockReads
+            advanceTimeBy(20_000)
+            assertEquals(pausedReads, clockReads)
+            binding.send { it.togglePause() }
+            advanceTimeBy(500)
+            assertTrue(binding.state.value.motionProgress > 0f)
+            binding.environment(false)
+            runCurrent()
+            val coveredReads = clockReads
+            advanceTimeBy(20_000)
+            assertEquals(coveredReads, clockReads)
+            binding.environment(true)
+            runCurrent()
+            assertEquals("a", binding.state.value.asset?.id)
+            advanceTimeBy(550)
+            assertEquals("b", binding.state.value.asset?.id)
+        } finally {
+            binding.close()
+        }
     }
 
     private fun items(vararg ids: String) = ids.map(::image)

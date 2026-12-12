@@ -20,6 +20,7 @@ import immichgallery.composeapp.generated.resources.video_playback_failed
 import kotlinx.cinterop.BetaInteropApi
 import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.coroutines.delay
+import kotlin.time.TimeSource
 import org.jetbrains.compose.resources.stringResource
 import org.lighthousegames.logging.logging
 import com.udnahc.immichgallery.domain.model.SlideshowMediaRequest
@@ -35,7 +36,6 @@ import platform.AVFoundation.AVPlayerItemStatusFailed
 import platform.AVFoundation.AVPlayerItemStatusReadyToPlay
 import platform.AVFoundation.AVURLAsset
 import platform.AVFoundation.currentItem
-import platform.AVFoundation.errorLog
 import platform.AVFoundation.pause
 import platform.AVFoundation.play
 import platform.AVKit.AVPlayerViewController
@@ -133,7 +133,7 @@ internal actual fun PlatformVideoPlayer(
 
     log.d { "PlatformVideoPlayer(iOS): loading <redacted>" }
 
-    val player = remember(currentMediaUrl, slideshowRequest, attempt) {
+    val player = remember(currentMediaUrl, currentSource, slideshowRequest, attempt) {
         val asset = AVURLAsset(uRL = currentMediaUrl, options = null)
         AVPlayer(playerItem = AVPlayerItem(asset = asset))
     }
@@ -141,34 +141,55 @@ internal actual fun PlatformVideoPlayer(
     LaunchedEffect(player, slideshowRequest) {
         if (slideshowRequest == null) normalState.opening(attempt)
     }
-    // Keep observing terminal failures while this normal page is active. Each source
-    // gets a bounded readiness window; the original falls back before Retry is offered.
+    var ended by remember(player) { mutableStateOf(false) }
+    val normalWatchdog = remember(player, authenticatedPlayback) {
+        NormalVideoWatchdog(canFallback = currentSource == IosVideoSource.ORIGINAL && authenticatedPlayback != null)
+    }
+    fun seek(seconds: Double) {
+        val token = normalWatchdog.beginSeek()
+        player.seekToTime(CMTimeMakeWithSeconds(seconds, VIDEO_SEEK_TIMESCALE)) { _ ->
+            NSOperationQueue.mainQueue.addOperationWithBlock { normalWatchdog.finishSeek(token) }
+        }
+    }
+
+    val showControls by rememberUpdatedState(normalControlsVisible)
     LaunchedEffect(isCurrentPage, player, currentSource, authenticatedPlayback) {
         if (slideshowRequest != null || !isCurrentPage) return@LaunchedEffect
-        var readinessPolls = 0
-        var initialObservationPolls = 0
-        while (true) {
-            if (normalState.retryAttempt != attempt) return@LaunchedEffect
+        normalWatchdog.resetProgress()
+        var lastObservation = TimeSource.Monotonic.markNow()
+        while (normalState.retryAttempt == attempt && normalState.loadStatus != NormalVideoLoadStatus.Failed) {
             val item = player.currentItem()
             val ready = item?.status == AVPlayerItemStatusReadyToPlay
-            val canFallback = currentSource == IosVideoSource.ORIGINAL && authenticatedPlayback != null
-            // Preserve the original bounded decode-error fallback window; later
-            // historical log entries are not proof that current playback failed.
-            val originalDecodeError = canFallback && initialObservationPolls < FAILURE_OBSERVATION_POLLS &&
-                (item?.errorLog()?.events?.size ?: 0) > 0
-            if (initialObservationPolls < FAILURE_OBSERVATION_POLLS) initialObservationPolls++
-            if (item?.status == AVPlayerItemStatusFailed || originalDecodeError) {
-                if (canFallback) currentSource = IosVideoSource.PLAYBACK
-                else normalState.failed(attempt)
-                return@LaunchedEffect
+            val seconds = if (ready) CMTimeGetSeconds(player.currentTime()) else null
+            val position = seconds?.let { if (it.isFinite() && it > 0) (it * 1_000).toLong() else 0L }
+            val elapsed = lastObservation.elapsedNow().inWholeMilliseconds
+            lastObservation = TimeSource.Monotonic.markNow()
+            // The error log survives re-entry and can contain recovered errors. Only a terminal
+            // status or absence of actual progress warrants abandoning the current source.
+            val decision = normalWatchdog.observe(
+                elapsedMillis = elapsed,
+                positionMillis = position,
+                failed = item?.status == AVPlayerItemStatusFailed,
+                paused = normalState.userPaused && normalState.loadStatus == NormalVideoLoadStatus.Ready,
+                ended = ended
+            )
+            when (decision) {
+                SlideshowVideoFallbackDecision.FALLBACK -> {
+                    currentSource = IosVideoSource.PLAYBACK
+                    return@LaunchedEffect
+                }
+                SlideshowVideoFallbackDecision.FAILED -> {
+                    normalState.failed(attempt)
+                    return@LaunchedEffect
+                }
+                SlideshowVideoFallbackDecision.WAIT -> Unit
             }
             if (ready) {
-                readinessPolls = 0
                 normalState.ready(attempt)
-            } else if (++readinessPolls >= FAILURE_OBSERVATION_POLLS) {
-                if (canFallback) currentSource = IosVideoSource.PLAYBACK
-                else normalState.failed(attempt)
-                return@LaunchedEffect
+                if (showControls) {
+                    normalState.positionSeconds = seconds?.toFloat() ?: 0f
+                    normalState.durationSeconds = item?.let { CMTimeGetSeconds(it.duration).toFloat() } ?: 0f
+                }
             }
             delay(FAILURE_OBSERVATION_INTERVAL_MILLIS)
         }
@@ -211,7 +232,6 @@ internal actual fun PlatformVideoPlayer(
     val latestPlaying by rememberUpdatedState(isCurrentPage)
     val latestSlideshowEvent by rememberUpdatedState(onSlideshowEvent)
     val fallbackPolicy = remember(slideshowRequest) { SlideshowVideoFallbackPolicy() }
-    var ended by remember(player) { mutableStateOf(false) }
     DisposableEffect(player, slideshowRequest) {
         val captured = slideshowRequest
         val capturedSource = currentSource
@@ -230,16 +250,6 @@ internal actual fun PlatformVideoPlayer(
             }
         } else null
         onDispose { installed = false; observer?.let(center::removeObserver) }
-    }
-    // Normal controls observe position/duration only while visible on the current page.
-    LaunchedEffect(player, isCurrentPage, normalControlsVisible) {
-        if (slideshowRequest != null || !isCurrentPage || !normalControlsVisible) return@LaunchedEffect
-        while (true) {
-            if (normalState.retryAttempt != attempt) return@LaunchedEffect
-            normalState.positionSeconds = CMTimeGetSeconds(player.currentTime()).toFloat()
-            normalState.durationSeconds = player.currentItem()?.let { CMTimeGetSeconds(it.duration).toFloat() } ?: 0f
-            delay(FAILURE_OBSERVATION_INTERVAL_MILLIS)
-        }
     }
     LaunchedEffect(player, slideshowRequest, currentSource) {
         val captured = slideshowRequest ?: return@LaunchedEffect
@@ -342,7 +352,7 @@ internal actual fun PlatformVideoPlayer(
                 visible = normalControlsVisible,
                 onPlayPause = {
                     if (normalState.userPaused && ended) {
-                        player.seekToTime(CMTimeMakeWithSeconds(0.0, VIDEO_SEEK_TIMESCALE))
+                        seek(0.0)
                         ended = false
                     }
                     normalState.userPaused = !normalState.userPaused
@@ -355,7 +365,7 @@ internal actual fun PlatformVideoPlayer(
                     val target = if (duration != null) seconds.coerceIn(0f, duration) else seconds.coerceAtLeast(0f)
                     ended = duration != null && target >= duration
                     normalState.positionSeconds = target
-                    player.seekToTime(CMTimeMakeWithSeconds(target.toDouble(), VIDEO_SEEK_TIMESCALE))
+                    seek(target.toDouble())
                 },
                 onInteraction = onNormalControlsInteraction,
                 onHoldChange = onNormalControlsHoldChange,
@@ -417,5 +427,4 @@ private object VideoScreenBrightness {
 
 private const val VIDEO_SEEK_TIMESCALE = 600
 
-private const val FAILURE_OBSERVATION_POLLS = 50
 private const val FAILURE_OBSERVATION_INTERVAL_MILLIS = 100L

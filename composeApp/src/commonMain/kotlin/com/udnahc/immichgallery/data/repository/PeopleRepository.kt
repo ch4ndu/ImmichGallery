@@ -23,9 +23,9 @@ import com.udnahc.immichgallery.domain.model.PersonAssetsSyncResult
 import com.udnahc.immichgallery.domain.model.toDomain
 import com.udnahc.immichgallery.domain.model.toDomainOrNull
 import com.udnahc.immichgallery.domain.model.toPersonEntity
-import com.udnahc.immichgallery.runSuspendCatching
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flowOn
@@ -43,6 +43,8 @@ class PeopleRepository(
     private val detailMosaicCacheDao: DetailMosaicCacheDao,
     private val sessionStateRepository: SessionStateRepository
 ) {
+    private val requests = DetailSyncRequests(sessionStateRepository)
+
     private fun baseUrl(): String = serverConfigRepository.getServerUrl().trimEnd('/')
 
     // --- Reactive Room reads ---
@@ -99,7 +101,7 @@ class PeopleRepository(
     // --- Network sync ---
 
     suspend fun syncPeople(): Result<Unit> {
-        return sessionStateRepository.withOperation { token -> runSuspendCatching {
+        return requests.syncList { token ->
             val people = mutableListOf<com.udnahc.immichgallery.data.model.PersonResponse>()
             val seenIds = mutableSetOf<String>()
             var page = 1
@@ -124,33 +126,36 @@ class PeopleRepository(
             }
             val entities = people.mapIndexed { index, person -> person.toPersonEntity(index) }
             sessionStateRepository.withCommit(token) {
-                withContext(Dispatchers.IO) {
-                    database.useWriterConnection { transactor ->
+                withContext(Dispatchers.IO + NonCancellable) {
+                    val removedIds = database.useWriterConnection { transactor ->
                         transactor.immediateTransaction {
-                        val removedPersonIds = personDao.getPersonIds().toSet() - entities.map { it.id }.toSet()
-                        removedPersonIds.chunked(SQLITE_IN_QUERY_CHUNK_SIZE).forEach { removedIds ->
-                            val removedAssetIds = removedIds.flatMap { id ->
-                                personDao.getPersonAssetRefOrders(id).map { it.assetId }
+                            val removedPersonIds = personDao.getPersonIds().toSet() - seenIds
+                            removedPersonIds.chunked(SQLITE_IN_QUERY_CHUNK_SIZE).forEach { ids ->
+                                val removedAssetIds = ids.flatMap { id ->
+                                    personDao.getPersonAssetRefOrders(id).map { it.assetId }
+                                }
+                                personDao.clearPersonRefsForPeople(ids)
+                                assetDao.pruneRemovedAssetCandidates(removedAssetIds)
+                                detailMosaicCacheDao.clearOwnerCaches(
+                                    DetailMosaicCacheOwnerType.PERSON.name,
+                                    ids
+                                )
+                                syncMetadataDao.clearScopes(
+                                    ids.map { "$SYNC_SCOPE_PERSON_PREFIX$it" }
+                                )
                             }
-                            personDao.clearPersonRefsForPeople(removedIds)
-                            assetDao.pruneRemovedAssetCandidates(removedAssetIds)
-                            detailMosaicCacheDao.clearOwnerCaches(
-                                DetailMosaicCacheOwnerType.PERSON.name,
-                                removedIds
+                            personDao.replacePeople(entities)
+                            syncMetadataDao.upsert(
+                                SyncMetadataEntity(SYNC_SCOPE_PEOPLE, currentEpochMillis())
                             )
-                            syncMetadataDao.clearScopes(
-                                removedIds.map { "$SYNC_SCOPE_PERSON_PREFIX$it" }
-                            )
-                        }
-                        personDao.replacePeople(entities)
-                        syncMetadataDao.upsert(
-                            SyncMetadataEntity(SYNC_SCOPE_PEOPLE, currentEpochMillis())
-                        )
+                            removedPersonIds
                         }
                     }
+                    // Direct links can refer to people who were never listed.
+                    requests.invalidateDetails(removedIds::contains)
                 }
             }
-        } }
+        }
     }
 
     /**
@@ -165,7 +170,7 @@ class PeopleRepository(
         page: Int,
         size: Int = 250
     ): Result<PersonAssetsSyncResult> {
-        return sessionStateRepository.withOperation { token -> runSuspendCatching {
+        return requests.syncDetail(personId) { request ->
             val revisions = assetDao.editRevisionSnapshot()
             val pageWindow = peoplePaginationContract { detailRawPageWindow(page, size) }
             val baseRawOffset = pageWindow.startSortOrder
@@ -185,7 +190,7 @@ class PeopleRepository(
             val skippedRange = peoplePaginationContract {
                 detailSkippedForwardRawRange(page, nextPage, size)
             }
-            sessionStateRepository.withCommit(token) { database.ensureEditsResolutionVersion() }
+            request.commit { database.ensureEditsResolutionVersion() }
             val assetEntities = prepareDetailAssetEntities(
                 supportedAssets.map { it.response },
                 assetDao,
@@ -195,7 +200,7 @@ class PeopleRepository(
             val fetchedRefs = detailRawAssetRefs(supportedAssets)
             val crossRefs = personRawCrossRefs(personId, supportedAssets)
             var changed = false
-            sessionStateRepository.withCommit(token) {
+            request.commit {
                 withContext(Dispatchers.IO) {
                     database.useWriterConnection { transactor ->
                         transactor.immediateTransaction {
@@ -235,7 +240,7 @@ class PeopleRepository(
                             existingWindowRefs.map { it.assetId } + tailRefsAfterWindow.map { it.assetId }
                         } else skippedAssetIds
                         if (skipReplacement) {
-                            assetDao.markNewlyResolvedDetailEdits(existingAssetsById, assetEntities)
+                            assetDao.updateDetailEditResolution(existingAssetsById, assetEntities)
                         } else {
                             assetDao.upsertAssetsRefreshingTimelineSnapshots(assetEntities)
                             if (rawWindowChanged) {
@@ -289,7 +294,7 @@ class PeopleRepository(
                 changed = changed,
                 nextPage = nextPage
             )
-        } }
+        }
     }
 
     /**
@@ -302,7 +307,7 @@ class PeopleRepository(
      * At 250 items/page and a few pages per person, this is a few hundred KB.
      */
     suspend fun syncAllPersonAssets(personId: String): Result<PersonAssetsSyncResult> {
-        return sessionStateRepository.withOperation { token -> runSuspendCatching {
+        return requests.syncDetail(personId) { request ->
             val revisions = assetDao.editRevisionSnapshot()
             val pageSize = 250
             val allItems = mutableListOf<DetailRawAssetResponse>()
@@ -325,7 +330,7 @@ class PeopleRepository(
                 nextPage?.let { peoplePaginationContract { detailRawPageWindow(it, pageSize) } }
                 page = nextPage ?: break
             }
-            sessionStateRepository.withCommit(token) { database.ensureEditsResolutionVersion() }
+            request.commit { database.ensureEditsResolutionVersion() }
             val assetEntities = prepareDetailAssetEntities(
                 allItems.map { it.response },
                 assetDao,
@@ -336,7 +341,7 @@ class PeopleRepository(
             val crossRefs = personRawCrossRefs(personId, allItems)
             var changed = false
             var completeAssets: List<Asset> = emptyList()
-            sessionStateRepository.withCommit(token) {
+            request.commit {
                 withContext(Dispatchers.IO) {
                     database.useWriterConnection { transactor ->
                         transactor.immediateTransaction {
@@ -351,7 +356,7 @@ class PeopleRepository(
                             candidates = assetEntities
                         )
                         if (skipReplacement) {
-                            assetDao.markNewlyResolvedDetailEdits(existingAssetsById, assetEntities)
+                            assetDao.updateDetailEditResolution(existingAssetsById, assetEntities)
                         } else {
                             val removedAssetCandidates = beforeRefs.map { it.assetId }
                             assetDao.upsertAssetsRefreshingTimelineSnapshots(assetEntities)
@@ -383,10 +388,11 @@ class PeopleRepository(
                 nextPage = null,
                 completeAssets = completeAssets
             )
-        } }
+        }
     }
 
     internal suspend fun clearCacheForSessionMutation() {
+        editsEnricher.clearDetailResolutions()
         withContext(Dispatchers.IO) {
             database.useWriterConnection { transactor ->
                 transactor.immediateTransaction {

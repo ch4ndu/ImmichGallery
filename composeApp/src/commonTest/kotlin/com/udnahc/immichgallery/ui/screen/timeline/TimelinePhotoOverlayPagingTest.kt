@@ -16,6 +16,45 @@ import kotlin.test.assertIs
 
 class TimelinePhotoOverlayPagingTest {
     @Test
+    fun movingAssetHasOnePagerKeyWhileItsOldBucketCacheIsStale() {
+        val moved = asset("moved")
+        val sibling = asset("sibling")
+        val before = projection(bucket("old", listOf(moved, sibling)), bucket("new", null, 1))
+        val after = projection(bucket("old", listOf(sibling)), bucket("new", listOf(moved)))
+        val anchor = requireNotNull(captureTimelinePagerAnchor(0, before.state, before::assetsFor))
+        val loading = projection(bucket("old", listOf(sibling)), bucket("new", null, 1))
+        val pending = assertIs<TimelinePagerAnchorResolution.Pending>(
+            reconcileTimelinePagerAnchor(anchor, loading.state, loading::assetsFor, verifiedPage = 1)
+        )
+        assertEquals("new", pending.timeBucket)
+        assertEquals(1, pending.pageIndex)
+        assertEquals(moved.id, pending.anchor.materializedAssetId())
+        val resolved = assertIs<TimelinePagerAnchorResolution.Found>(
+            reconcileTimelinePagerAnchor(pending.anchor, after.state, after::assetsFor)
+        )
+        assertEquals(moved.id, resolved.anchor.assetId)
+        assertEquals("new", resolved.anchor.timeBucket)
+        val stale: (String) -> List<Asset>? = { before.assetsFor(it) ?: after.assetsFor(it) }
+        val keys = (0..1).map { timelinePagerPageKey(it, after.state, stale).toSaveablePagerKey() }
+        assertEquals(listOf("bucket:3:old:0", "asset:moved"), keys)
+        assertEquals(listOf(null, "moved"), timelineSlideshowSource(after.state, stale).map { it.asset?.id })
+        assertEquals(1, assertIs<TimelinePagerAnchorResolution.Found>(
+            reconcileTimelinePagerAnchor(anchor, after.state, stale)
+        ).pageIndex)
+        assertEquals(TimelinePagerPageKey.MaterializedAsset("sibling"),
+            timelinePagerPageKey(0, after.state, after::assetsFor))
+    }
+
+    @Test
+    fun ordinaryPagerOffersRetryForAnUnreadableMonthAndStopsAfterRecovery() {
+        val failed = timelineSlideshowBucketStatus(false, true, true, true, true)
+        val recovered = timelineSlideshowBucketStatus(false, false, true, true, true)
+        assertTrue(timelinePagerCanRetry(failed))
+        assertEquals(false, timelinePagerCanRetry(recovered))
+        assertEquals(false, timelinePagerCanRetry(SlideshowCandidateStatus.LOADING))
+    }
+
+    @Test
     fun initialSelectionDistinguishesFoundPendingAndAbsent() {
         assertEquals(
             PhotoOverlayInitialIndexResolution.Found(4),

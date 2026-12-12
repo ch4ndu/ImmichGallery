@@ -12,6 +12,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -21,6 +22,9 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Modifier
+import com.udnahc.immichgallery.ui.screen.crop.CropViewer
+import com.udnahc.immichgallery.ui.screen.crop.LocalCropViewer
+import com.udnahc.immichgallery.ui.screen.crop.cropEditorSession
 import com.udnahc.immichgallery.ui.util.LocalPhotoBoundsTween
 import com.udnahc.immichgallery.ui.util.PHOTO_TRANSITION_DURATION_MS
 import com.udnahc.immichgallery.ui.util.PhotoOverlayReturnTarget
@@ -167,15 +171,24 @@ fun PhotoOverlayHost(
         onDispose { presentation.endTransition() }
     }
     val latestPresentation = rememberUpdatedState(presentation)
-    var selectedAssetId by rememberSaveable { mutableStateOf<String?>(null) }
-    var lastSelectedAssetId by rememberSaveable { mutableStateOf<String?>(null) }
+    val cropSession = cropEditorSession()
+    val editor = cropSession?.editor
+    val staticSource = initialIndexKey as? StaticPhotoOverlaySourceIdentity
+    val ownerKey = staticSource?.ownerKey
+    val retained = editor?.takeIf { it.viewer.ownerKey == ownerKey }
+    var selectedAssetId by rememberSaveable { mutableStateOf(retained?.viewer?.originId) }
+    var lastSelectedAssetId by rememberSaveable { mutableStateOf(selectedAssetId) }
 
     // Remount SharedTransitionLayout on every open so same-asset re-taps do
     // not reuse stale shared-element bounds from the previous transition.
-    var selectionEpoch by rememberSaveable { mutableStateOf(0) }
+    var selectionEpoch by rememberSaveable { mutableStateOf(retained?.viewer?.selectionEpoch ?: 0) }
 
-    var hasOpenedSelection by remember(selectionEpoch) { mutableStateOf(false) }
-    var currentViewedAssetId by remember { mutableStateOf<String?>(null) }
+    val viewer = CropViewer(lastSelectedAssetId, selectionEpoch, ownerKey)
+    val matching = retained?.takeIf { it.viewer.copy(stack = null) == viewer && selectedAssetId != null }
+    if (cropSession != null && editor != null && matching == null) SideEffect { cropSession.close(editor) }
+    // Restore the covered page, never the stack child. Memories still resolves its cover.
+    var hasOpenedSelection by remember(selectionEpoch) { mutableStateOf(matching != null) }
+    var currentViewedAssetId by remember { mutableStateOf(matching?.baseAssetId) }
     var overlayInitialIndex by remember { mutableStateOf<Int?>(null) }
     var lastOverlayInitialIndex by remember { mutableStateOf<Int?>(null) }
     var transitionAssetIdForGrid by remember { mutableStateOf<String?>(null) }
@@ -208,7 +221,7 @@ fun PhotoOverlayHost(
                         currentAssetId = currentViewedAssetId,
                         requestedAssetId = id
                     )
-                    transitionAssetIdForGrid = transitionAssetIdForGrid ?: id
+                    transitionAssetIdForGrid = transitionAssetIdForGrid ?: resolutionId
                 }
 
                 PhotoOverlayInitialIndexResolution.Pending -> {
@@ -308,12 +321,13 @@ fun PhotoOverlayHost(
             }
         }
     }
-    PlatformBackHandler(enabled = overlayVisible) {
+    PlatformBackHandler(enabled = overlayVisible && editor == null) {
         dismissOverlay(currentViewedAssetId)
     }
 
     Box(modifier = modifier.fillMaxSize()) {
         CompositionLocalProvider(
+            LocalCropViewer provides viewer,
             LocalPhotoBoundsTween provides overlayAnimActive,
             LocalThumbnailPresentation provides presentation
         ) {
@@ -335,6 +349,7 @@ fun PhotoOverlayHost(
                         hiddenAssetIdForGrid,
                         remember {
                             { id: String ->
+                                cropSession?.editor?.let { cropSession.close(it) }
                                 if (selectedAssetId == null) {
                                     selectionEpoch++
                                 }
@@ -355,11 +370,14 @@ fun PhotoOverlayHost(
                         exit = photoTransitionFadeOut,
                     ) {
                         lastSelectedAssetId ?: return@AnimatedVisibility
+                        if (editor != null && (!overlayVisible ||
+                                (staticSource?.isPending == true && editor.baseAssetId !in staticSource.assetIds))
+                        ) return@AnimatedVisibility
                         overlay(
                             overlayInitialIndex ?: lastOverlayInitialIndex ?: 0,
                             dismissOverlay,
                             { id ->
-                                if (overlayVisible) {
+                                if (overlayVisible && cropSession?.editor == null) {
                                     currentViewedAssetId = id
                                     if (returnTarget == PhotoOverlayReturnTarget.CURRENT_ASSET) {
                                         transitionAssetIdForGrid = id

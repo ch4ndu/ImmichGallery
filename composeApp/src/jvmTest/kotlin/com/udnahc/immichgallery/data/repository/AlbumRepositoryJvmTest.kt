@@ -13,6 +13,7 @@ import com.udnahc.immichgallery.data.local.dao.DetailMosaicCacheDao
 import com.udnahc.immichgallery.data.local.dao.TIMELINE_MONTH_SCOPE_PREFIX
 import com.udnahc.immichgallery.data.local.entity.AlbumAssetCrossRef
 import com.udnahc.immichgallery.data.local.entity.AlbumEntity
+import com.udnahc.immichgallery.data.local.entity.AssetEditRevisionEntity
 import com.udnahc.immichgallery.data.local.entity.AssetEntity
 import com.udnahc.immichgallery.data.local.entity.DetailMosaicAssignmentEntity
 import com.udnahc.immichgallery.data.local.entity.PersonAssetCrossRef
@@ -805,16 +806,16 @@ class AlbumRepositoryJvmTest {
     @Test
     fun fullOwnerPreparationAboveSqliteBindLimitRetainsCachedEditAspects() = runTest {
         withRepository(albumAssetEngine()) {
-            // One more than the bundled SQLite limit. Only boundary rows need persisted data.
+            // Exceed the bind limit with matching boundary rows and one recrop without EXIF.
             val assetCount = 32_767
-            val editedIds = setOf("image-0", "image-${assetCount - 1}")
+            val editedIds = setOf("image-0", "image-1", "image-${assetCount - 1}")
             val responses = List(assetCount) { index ->
                 val id = "image-$index"
                 AssetResponse(
                     id = id,
                     isEdited = id in editedIds,
-                    width = 400,
-                    height = 300
+                    width = if (index == 1) 400 else 200,
+                    height = if (index == 1) 200 else 400
                 )
             }
             database.assetDao().upsertAssets(
@@ -831,6 +832,85 @@ class AlbumRepositoryJvmTest {
             assertTrue(prepared.last().editsResolved)
             assertEquals(0.5f, prepared.first().aspectRatio)
             assertEquals(0.5f, prepared.last().aspectRatio)
+            assertFalse(prepared[1].editsResolved)
+            assertEquals(2f, prepared[1].aspectRatio)
+        }
+    }
+
+    @Test
+    fun remoteRecropReplacesTheExactAspectAndUnchangedDerivativesAvoidAnotherLookup() = runTest {
+        var width = 101
+        var height = 200
+        var edits = croppedEdits
+        var editRequests = 0
+        val engine = MockEngine { request ->
+            val body = when (request.url.encodedPath) {
+                "/api/albums/album-1" -> albumDetail()
+                "/api/search/metadata" -> """{"assets":{"items":[{
+                    "id":"edited","isEdited":true,"width":$width,"height":$height,
+                    "exifInfo":{"exifImageWidth":400,"exifImageHeight":200}
+                }]}}"""
+                "/api/assets/edited/edits" -> {
+                    editRequests++
+                    edits
+                }
+                else -> error("Unexpected album request")
+            }
+            respond(body, headers = jsonHeaders)
+        }
+        withRepository(engine) {
+            val dao = database.albumDao()
+            assertTrue(repository.syncAlbumAssetsPage("album-1", 1).getOrThrow().changed)
+            assertEquals(0.5f, dao.getAlbumAssets("album-1").single().aspectRatio)
+            assertFalse(repository.syncAllAlbumAssets("album-1").getOrThrow().changed)
+            assertEquals(1, editRequests)
+
+            width = 200
+            height = 100
+            edits = """{"edits":[{"action":"crop","parameters":{"width":200,"height":100}}]}"""
+            assertTrue(repository.syncAllAlbumAssets("album-1").getOrThrow().changed)
+            val recropped = dao.getAlbumAssets("album-1").single()
+            assertEquals(2f, recropped.aspectRatio)
+            assertTrue(recropped.editsResolved)
+            assertEquals(2, editRequests)
+
+            // Same aspect, but different derivative dimensions and an unusable edits response.
+            width = 400
+            height = 200
+            edits = "{}"
+            assertFalse(repository.syncAlbumAssetsPage("album-1", 1).getOrThrow().changed)
+            assertFalse(dao.getAlbumAssets("album-1").single().editsResolved)
+            edits = croppedEdits
+            assertTrue(repository.syncAlbumAssetsPage("album-1", 1).getOrThrow().changed)
+            assertEquals(0.5f, dao.getAlbumAssets("album-1").single().aspectRatio)
+            assertEquals(4, editRequests)
+        }
+    }
+
+    @Test
+    fun revisionRecheckReadsOnlyCandidateBatchesAndRejectsALateSaveInTheLastBatch() = runTest {
+        withRepository(albumAssetEngine()) {
+            val dao = database.assetDao()
+            val candidates = List(501) { assetEntity("image-$it") }
+            val last = AssetEditRevisionEntity(candidates.last().id, "old", false)
+            dao.upsertEditRevision(last)
+            val before = dao.editRevisionSnapshot()
+            dao.upsertEditRevision(AssetEditRevisionEntity("unrelated", "new", false))
+            val batches = mutableListOf<List<String>>()
+            val recording = object : AssetDao by dao {
+                override suspend fun getEditRevisions(): List<AssetEditRevisionEntity> =
+                    error("Unexpected full revision scan")
+
+                override suspend fun getEditRevisionsForAssets(assetIds: List<String>): List<AssetEditRevisionEntity> {
+                    batches.add(assetIds)
+                    return dao.getEditRevisionsForAssets(assetIds)
+                }
+            }
+            recording.checkEditRevisions(before, candidates)
+            assertEquals(listOf(500, 1), batches.map { it.size })
+            assertEquals(candidates.map { it.id }, batches.flatten())
+            dao.upsertEditRevision(last.copy(revision = "new"))
+            assertFailsWith<IllegalStateException> { recording.checkEditRevisions(before, candidates) }
         }
     }
 
@@ -849,7 +929,7 @@ class AlbumRepositoryJvmTest {
             }
             database.useWriterConnection { writer ->
                 writer.immediateTransaction {
-                    recordingDao.markNewlyResolvedDetailEdits(
+                    recordingDao.updateDetailEditResolution(
                         rows.associateBy { it.id },
                         rows.map { it.copy(editsResolved = true) }
                     )

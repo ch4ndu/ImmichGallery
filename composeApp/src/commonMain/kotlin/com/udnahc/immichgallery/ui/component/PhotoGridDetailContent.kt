@@ -136,7 +136,7 @@ fun PhotoGridDetailContent(
                 listState = listState,
                 isLoadingMore = isLoadingMore,
                 automaticLoadMoreKey = automaticLoadMoreKey,
-                onLoadMore = onLoadMore,
+                onLoadMore = onLoadMore.takeIf { automaticLoadMoreKey != null },
                 transitionAssetId = transitionAssetId,
                 hiddenAssetId = hiddenAssetId,
                 bannerMessage = bannerMessage,
@@ -186,9 +186,7 @@ private fun PhotoGridDetailSurface(
     sharedTransitionScope: SharedTransitionScope?
 ) {
     val gridModifier = Modifier.fillMaxSize().let { base ->
-        if (viewConfig.mosaicEnabled &&
-            (viewConfig.disableZoomWhenMosaicEnabled || viewConfig.cacheMosaicResults)
-        ) {
+        if (viewConfig.mosaicEnabled) {
             base
         } else {
             base
@@ -560,7 +558,8 @@ internal fun detailPaginationCursorAfterFailure(
     failure: Throwable
 ): DetailPaginationCursor =
     if (failure is ImmichPaginationCompatibilityException) {
-        DetailPaginationCursor(hasMore = false, nextPage = null)
+        // A rejected token stops paging, but the viewer and Mosaic still need a complete source.
+        DetailPaginationCursor(hasMore = true, nextPage = null)
     } else {
         DetailPaginationCursor(hasMore = hasMore, nextPage = nextPage)
     }

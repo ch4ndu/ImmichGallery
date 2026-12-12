@@ -48,6 +48,23 @@ class SlideshowSessionTest {
     }
 
     @Test
+    fun movingPastPendingRandomHistoryCommitsOnlyTheChosenVisit() {
+        val session = SlideshowSession(assets, order = SlideshowOrder.RANDOM, random = Random(7))
+        assets.drop(1).forEach { session.select(it.slot) }
+        val pendingC = assertNotNull(session.previousTarget())
+        val backToB = assertNotNull(session.previousTarget(before = pendingC.slot))
+        assertFalse(session.isCurrent(pendingC))
+        assertEquals("d", session.current?.assetId)
+        assertEquals("b", session.previous(backToB)?.assetId)
+        val replayC = assertNotNull(session.upcoming())
+        val forwardToD = assertNotNull(session.nextAfter(replayC.slot))
+        assertNull(session.next(replayC))
+        assertEquals("d", session.next(forwardToD)?.assetId)
+        assertEquals("c", session.previous()?.assetId)
+        assertEquals("b", session.previous()?.assetId)
+    }
+
+    @Test
     fun materializingUpcomingBucketRetainsTargetCycleAndHistory() {
         val unresolved = List(6) { SlideshowCandidate(SlideshowSlot.BucketOffset("2026-10", it)) }
         val session = SlideshowSession(unresolved, order = SlideshowOrder.RANDOM, random = Random(4))

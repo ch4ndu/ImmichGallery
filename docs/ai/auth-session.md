@@ -5,14 +5,24 @@ server-status monitoring, logout, or server-scoped cleanup.
 
 ## Crop access
 
-Read `/api/api-keys/me` once per session for `all` or the individual
+Check `/api/api-keys/me` for `all` or the individual
 `asset.read`, `asset.view`, `asset.edit.get` and `asset.edit.create` grants.
 Use the authenticated user ID to check ownership. Missing access or a failed
-capability check disables cropping without changing login. Require
+capability check disables cropping without changing login. Cache completed grants
+and denials per session. Retry a transient failure on a new online signal while
+the same session is admitted. A pending recheck cannot authorize a save. Require
 `asset.edit.delete` or `all` to remove the last edit. Never publish a save
 or preview reload into a different session.
 
 ## Ownership And Navigation
+
+- Gate every restored gallery destination before composing its content. A denied
+  startup returns to Login until login succeeds. Initialize **Show in Timeline**
+  from current admission even when the original destination was Login. Invalidate
+  callbacks when that admission ends.
+- If logout interrupts a Timeline reload and rolls back, resume verification
+  and pending reads only after the same owner is readmitted. A replacement
+  account cannot resume work from the previous session.
 
 - `AppNavigation` renders a blocking startup indicator until
   `AppStartupViewModel` resolves `Loading`, `Login`, or `Main`.
@@ -117,10 +127,11 @@ those known legacy keys; logout never clears unrelated root preferences.
 ## Server Status And Lifecycle
 
 - `MainScreen` starts monitoring only while the app lifecycle is active and the
-  Main composition exists; disposal or background/unfocus stops it.
+  Main composition exists. Disposal, backgrounding and focus loss pause it.
 - `ServerStatusRepository` performs `/api/server/ping` every 30 seconds on IO.
-- `startMonitoring(...)` is idempotent, and `stopMonitoring()` cancels and
-  clears the owned job.
+- `pauseMonitoring()` detaches the job and keeps the last result. Resuming
+  starts one immediate ping. Ignore late results from detached jobs.
+  `stopMonitoring()` also clears reachability on session reset.
 - The top-bar indicator reflects only this reachability ping. Individual data
   requests still own their own error and retry states.
 

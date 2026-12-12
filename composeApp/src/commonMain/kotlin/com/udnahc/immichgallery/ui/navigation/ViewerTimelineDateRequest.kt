@@ -20,6 +20,7 @@ internal class ViewerTimelineDateRequests(initiallyActive: Boolean) {
     var sessionEpoch by mutableLongStateOf(0L)
         private set
     private var acceptingRequests = initiallyActive
+    private var activeAdmission: Long? = null
     private var nextRequestId = 0L
 
     fun submit(date: LocalDate, originatingEpoch: Long): Boolean {
@@ -35,14 +36,19 @@ internal class ViewerTimelineDateRequests(initiallyActive: Boolean) {
     fun isCurrent(id: Long): Boolean = acceptingRequests && pending?.id == id
 
     fun endSession() {
+        if (!acceptingRequests) return
         sessionEpoch++
         acceptingRequests = false
+        activeAdmission = null
         pending = null
     }
 
-    fun beginSession() {
+    fun beginSession(admission: Long? = null) {
+        // Popping a detail back to Main must preserve its pending date.
+        if (admission != null && activeAdmission == admission) return
         sessionEpoch++
         acceptingRequests = true
+        activeAdmission = admission
         pending = null
     }
 }

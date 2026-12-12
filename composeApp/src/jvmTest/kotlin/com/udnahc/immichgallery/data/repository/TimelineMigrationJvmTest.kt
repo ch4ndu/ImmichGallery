@@ -18,6 +18,7 @@ import com.udnahc.immichgallery.data.local.MIGRATION_1_2
 import com.udnahc.immichgallery.data.local.MIGRATION_2_3
 import com.udnahc.immichgallery.data.local.MIGRATION_3_4
 import com.udnahc.immichgallery.data.local.MIGRATION_4_5
+import com.udnahc.immichgallery.data.local.entity.TimelineAssetCrossRef
 import com.udnahc.immichgallery.data.remote.HttpClientFactory
 import com.udnahc.immichgallery.data.remote.TimelineApiCompatibilityException
 import com.udnahc.immichgallery.data.remote.TimelineCompatibilityCategory
@@ -32,10 +33,13 @@ import com.udnahc.immichgallery.domain.model.ViewConfig
 import com.udnahc.immichgallery.domain.model.timelineBucketDisplayLabel
 import com.udnahc.immichgallery.domain.model.timelineDaySections
 import com.udnahc.immichgallery.test.TestSettings
+import com.udnahc.immichgallery.ui.component.SlideshowCandidateStatus
 import com.udnahc.immichgallery.ui.screen.slideshow.SlideshowWindowFailure
 import com.udnahc.immichgallery.ui.screen.slideshow.SlideshowWindowState
 import com.udnahc.immichgallery.ui.screen.slideshow.SlideshowWindowViewModel
 import com.udnahc.immichgallery.ui.screen.timeline.TimelineViewModel
+import com.udnahc.immichgallery.ui.screen.timeline.timelinePagerCanRetry
+import com.udnahc.immichgallery.ui.screen.timeline.timelineSlideshowSource
 import com.udnahc.immichgallery.ui.util.NoOpSyncActivityNotifier
 import com.udnahc.immichgallery.ui.util.PlatformSyncActivityNotifier
 import com.udnahc.immichgallery.ui.util.PlatformTimelineManualSyncStarter
@@ -187,6 +191,133 @@ class TimelineMigrationJvmTest {
         } finally {
             Dispatchers.resetMain()
             TimeZone.setDefault(originalZone)
+        }
+    }
+
+    @Test
+    fun detachedTimelineReconcilesTransfersIntoEarlierAndLaterPages() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        try {
+            for (destination in listOf(VERIFIED_MONTH, "2026-04")) {
+                TimelineUpgradeFixture(verifiedMonthKey = destination).use { fixture ->
+                    val source = EMPTY_MONTH
+                    val timeline = fixture.graph.koin.get<TimelineRepository>()
+                    timeline.syncBuckets().getOrThrow()
+                    timeline.syncBucketAssets(source).getOrThrow()
+                    timeline.syncBucketAssets(destination).getOrThrow()
+                    val assets = fixture.database.assetDao()
+                    val dao = fixture.database.timelineDao()
+                    assets.upsertAssets(listOf(assets.getAssetsByIds(listOf("after")).single().copy(id = "sibling")))
+                    dao.replaceBucketRefs(destination, listOf(TimelineAssetCrossRef(destination, "before", 0)))
+                    dao.replaceBucketRefs(source, listOf(
+                        TimelineAssetCrossRef(source, "after", 0), TimelineAssetCrossRef(source, "sibling", 1)
+                    ))
+                    assets.refreshTimelineBucketSnapshots(listOf(source, destination))
+
+                    val buckets = listOf(bucket(source, 2), bucket(destination, 1)).sortedByDescending { it.timeBucket }
+                    val launch = SlideshowWindowRequest(
+                        source = SlideshowWindowSource.Timeline(buckets, source),
+                        initialAssetId = "after",
+                        config = SlideshowConfig(),
+                        stamp = fixture.graph.koin.get<SessionOperationRunner>().awaitAdmittedStamp()
+                    )
+                    val window = fixture.graph.koin.get<SlideshowWindowViewModel>()
+                    try {
+                        window.start(launch) {}
+                        assertIs<SlideshowWindowState.Ready>(window.state.first { it != SlideshowWindowState.Loading })
+                        assertEquals(listOf("after", "sibling"), window.assetsForBucket(source)?.map { it.id })
+                        timeline.syncBucketAssets(destination).getOrThrow()
+                        window.requestBucket(destination)
+                        val state = window.timeline.first {
+                            it.bucketStatuses[destination] == SlideshowCandidateStatus.MATERIALIZED
+                        }
+                        assertEquals(listOf("sibling"), window.assetsForBucket(source)?.map { it.id })
+                        assertEquals(listOf("after", "before"), window.assetsForBucket(destination)?.map { it.id })
+                        val expected = if (source > destination) listOf("sibling", "after", "before")
+                            else listOf("after", "before", "sibling")
+                        assertEquals(3, state.pageIndex.totalPages)
+                        assertEquals(state.buckets.map { it.count }, state.pageIndex.bucketPageCounts)
+                        val slides = timelineSlideshowSource(state, window::assetsForBucket)
+                        assertEquals(expected, slides.map { it.asset?.id })
+                        assertTrue(slides.all { it.status == SlideshowCandidateStatus.MATERIALIZED })
+                    } finally {
+                        window.close()
+                        window.join()
+                    }
+                }
+            }
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun detachedTimelineKeepsUnreadablePagesForLocalRetryAndDropsRemovedMonths() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        try {
+            TimelineUpgradeFixture().use { fixture ->
+                fixture.verifyPartialTimeline()
+                val dao = fixture.database.timelineDao()
+                val assets = fixture.database.assetDao()
+                val lazyMonth = EMPTY_MONTH
+                assets.upsertAssets(listOf(assets.getAssetsByIds(listOf("before")).single().copy(id = "lazy")))
+                dao.replaceBucketRefs(lazyMonth, listOf(TimelineAssetCrossRef(lazyMonth, "lazy", 0)))
+                assets.refreshTimelineBucketSnapshots(listOf(lazyMonth))
+                val valid = dao.getVerifiedBucketSnapshots(listOf(lazyMonth)).single()
+                assertEquals(valid.assetCount, assets.getTimelineAssetCount(lazyMonth))
+                val launch = SlideshowWindowRequest(
+                    source = SlideshowWindowSource.Timeline(
+                        listOf(bucket(VERIFIED_MONTH, 2), bucket(lazyMonth, 1)), VERIFIED_MONTH
+                    ),
+                    initialAssetId = "after",
+                    config = SlideshowConfig(),
+                    stamp = fixture.graph.koin.get<SessionOperationRunner>().awaitAdmittedStamp()
+                )
+                fixture.online = false
+                val requests = fixture.requestCount
+                for (removed in listOf(false, true)) {
+                    val window = fixture.graph.koin.get<SlideshowWindowViewModel>()
+                    try {
+                        window.start(launch) {}
+                        assertIs<SlideshowWindowState.Ready>(window.state.first { it != SlideshowWindowState.Loading })
+                        val initial = window.timeline.value
+                        assertEquals(listOf(2, 1), initial.pageIndex.bucketPageCounts)
+                        if (removed) {
+                            dao.replaceBuckets(dao.getBuckets().filterNot { it.timeBucket == lazyMonth })
+                        } else {
+                            dao.upsertBucketSnapshots(listOf(valid.copy(fingerprintHash = "stale")))
+                        }
+                        window.requestBucket(lazyMonth)
+                        val result = window.timeline.first {
+                            val status = it.bucketStatuses[lazyMonth]
+                            status != SlideshowCandidateStatus.UNRESOLVED && status != SlideshowCandidateStatus.LOADING
+                        }
+                        if (removed) {
+                            assertEquals(listOf(VERIFIED_MONTH), result.buckets.map { it.timeBucket })
+                            assertEquals(2, result.pageIndex.totalPages)
+                        } else {
+                            assertEquals(initial.pageIndex, result.pageIndex)
+                            assertNull(window.assetsForBucket(lazyMonth))
+                            val slot = timelineSlideshowSource(result, window::assetsForBucket).last()
+                            assertEquals(SlideshowCandidateStatus.CACHE_UNAVAILABLE, slot.status)
+                            assertTrue(timelinePagerCanRetry(result.bucketStatuses[lazyMonth]))
+                            dao.upsertBucketSnapshots(listOf(valid))
+                            window.requestBucket(lazyMonth, retry = true)
+                            val recovered = window.timeline.first {
+                                it.bucketStatuses[lazyMonth] == SlideshowCandidateStatus.MATERIALIZED
+                            }
+                            assertEquals(listOf("after", "before", "lazy"),
+                                timelineSlideshowSource(recovered, window::assetsForBucket).map { it.asset?.id })
+                        }
+                        assertEquals(requests, fixture.requestCount)
+                    } finally {
+                        window.close()
+                        window.join()
+                    }
+                }
+            }
+        } finally {
+            Dispatchers.resetMain()
         }
     }
 
@@ -458,6 +589,7 @@ internal class TimelineUpgradeFixture(
         }
     }
     private val client = HttpClientFactory.create(mockEngine)
+    val requestCount get() = mockEngine.requestHistory.size
     val bucketRequests get() = mockEngine.requestHistory.count { it.url.encodedPath == "/api/timeline/bucket" }
     var database: AppDatabase
         private set

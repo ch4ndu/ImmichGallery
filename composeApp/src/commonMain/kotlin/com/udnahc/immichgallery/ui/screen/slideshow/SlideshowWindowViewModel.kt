@@ -180,15 +180,20 @@ class SlideshowWindowViewModel(
             val snapshot = bucketAssets.verifiedSnapshot(key)
             currentCoroutineContext().ensureActive()
             if (snapshot == null) {
-                timelineBuckets = timelineBuckets.filterNot { it.timeBucket == key }
-                rebuildTimeline()
+                // Snapshot validation can fail while the month still owns its expected pages.
+                val stillVerified = bucketAssets.verifiedBuckets().any { it.timeBucket == key }
+                currentCoroutineContext().ensureActive()
+                if (stillVerified) {
+                    mutableTimeline.update {
+                        it.copy(bucketStatuses = it.bucketStatuses + (key to SlideshowCandidateStatus.CACHE_UNAVAILABLE))
+                    }
+                } else {
+                    timelineBuckets = timelineBuckets.filterNot { it.timeBucket == key }
+                    rebuildTimeline()
+                }
                 return false
             }
-            cachedAssets.update { it + (key to snapshot.assets) }
-            timelineBuckets = timelineBuckets.map {
-                if (it.timeBucket == key) it.copy(count = snapshot.assets.size) else it
-            }
-            rebuildTimeline()
+            cacheVerifiedBucket(key, snapshot.assets)
             return true
         } catch (error: CancellationException) {
             throw error
@@ -198,7 +203,30 @@ class SlideshowWindowViewModel(
         }
     }
 
-    private fun rebuildTimeline() {
+    private fun cacheVerifiedBucket(key: String, assets: List<Asset>) {
+        // The latest verified read owns transferred IDs regardless of the months' page order.
+        val previous = mutableTimeline.value
+        val moved = mutableMapOf<String, MutableSet<String>>()
+        for (asset in assets) {
+            val page = previous.pageIndex.loadedAssetPageIndexes[asset.id] ?: continue
+            val index = previous.pageIndex.pageToBucketIndex(page) ?: continue
+            val owner = previous.buckets[index].timeBucket
+            moved.getOrPut(owner) { mutableSetOf() }.add(asset.id)
+        }
+        val next = cachedAssets.value.toMutableMap()
+        for ((owner, ids) in moved) {
+            next[owner] = next.getValue(owner).filterNot { it.id in ids }
+        }
+        next[key] = assets
+        cachedAssets.value = next
+        timelineBuckets = timelineBuckets.map { bucket ->
+            val count = next[bucket.timeBucket]?.size
+            if (count != null && count != bucket.count) bucket.copy(count = count) else bucket
+        }
+        rebuildTimeline(moved.keys + key)
+    }
+
+    private fun rebuildTimeline(changedBuckets: Set<String> = emptySet()) {
         val starts = mutableListOf<Int>()
         val counts = mutableListOf<Int>()
         val indexes = mutableMapOf<String, Int>()
@@ -220,7 +248,9 @@ class SlideshowWindowViewModel(
                         SlideshowCandidateStatus.MATERIALIZED else
                         previous.bucketStatuses[bucket.timeBucket] ?: SlideshowCandidateStatus.UNRESOLVED
                 },
-                materializationRevisions = cachedAssets.value.keys.associateWith { 1 }
+                materializationRevisions = previous.materializationRevisions + changedBuckets.associateWith {
+                    (previous.materializationRevisions[it] ?: 0) + 1
+                }
             )
         }
     }

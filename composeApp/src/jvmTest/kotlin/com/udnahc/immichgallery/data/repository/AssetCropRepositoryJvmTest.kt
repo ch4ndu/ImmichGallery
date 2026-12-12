@@ -12,6 +12,7 @@ import com.udnahc.immichgallery.domain.usecase.asset.GetCropPermissionsUseCase
 import com.udnahc.immichgallery.domain.usecase.asset.ObserveAssetEditsUseCase
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.mock.MockEngine
+import io.ktor.client.engine.mock.MockEngineConfig
 import io.ktor.client.engine.mock.respond
 import io.ktor.client.request.get
 import io.ktor.client.statement.bodyAsText
@@ -21,11 +22,15 @@ import io.ktor.http.HttpMethod
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.headersOf
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.produceIn
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -51,6 +56,91 @@ class AssetCropRepositoryJvmTest {
     private val moved = crop.replace("\"x\":0", "\"x\":20")
 
     private fun edits(actions: String) = """{"assetId":"legacy","edits":[$actions]}"""
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun recoveryDuringPermissionLookupRetainsOneRetryUntilTheFailureArrives() = runTest {
+        var keyReads = 0
+        val failFirst = CompletableDeferred<Unit>()
+        val engine = MockEngine(MockEngineConfig().apply {
+            dispatcher = StandardTestDispatcher(testScheduler)
+            addHandler { request ->
+                when (request.url.encodedPath) {
+                    "/api/api-keys/me" -> {
+                        if (++keyReads == 1) failFirst.await()
+                        if (keyReads == 3) respond(grants, headers = json)
+                        else respond("", HttpStatusCode.ServiceUnavailable)
+                    }
+                    "/api/users/me" -> respond("""{"id":"owner"}""", headers = json)
+                    else -> error("Unexpected request")
+                }
+            }
+        })
+        TimelineUpgradeFixture(version = 4, engine = engine).use { fixture ->
+            val graph = fixture.graph.koin
+            val access = graph.get<GetCropPermissionsUseCase>()
+            val session = graph.get<SessionStateRepository>()
+            val online = MutableStateFlow(true)
+            val pending = async { access.awaitPermissions(0, online) }
+            runCurrent()
+            assertEquals(1, keyReads)
+            repeat(2) {
+                online.value = false
+                runCurrent()
+                online.value = true
+                runCurrent()
+            }
+            assertEquals(1, keyReads)
+            failFirst.complete(Unit)
+            runCurrent()
+            assertEquals(2, keyReads)
+            assertFalse(pending.isCompleted)
+
+            online.value = false
+            runCurrent()
+            online.value = true
+            val granted = assertNotNull(pending.await())
+            assertEquals("owner", granted.ownerId)
+            assertEquals(granted, access(0))
+            assertEquals(3, keyReads)
+
+            session.mutate { }
+            val obsolete = async { access.awaitPermissions(1, online) }
+            runCurrent()
+            assertEquals(4, keyReads)
+            session.mutate { }
+            online.value = false
+            runCurrent()
+            online.value = true
+            assertFailsWith<StaleSessionOperationException> { obsolete.await() }
+            assertFailsWith<StaleSessionOperationException> { access(1) }
+            assertEquals(4, keyReads)
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun forbiddenPermissionCheckIsTerminalEvenWithAPendingRecovery() = runTest {
+        val started = CompletableDeferred<Unit>()
+        val deny = CompletableDeferred<Unit>()
+        val engine = MockEngine {
+            started.complete(Unit)
+            deny.await()
+            respond("", HttpStatusCode.Forbidden)
+        }
+        TimelineUpgradeFixture(version = 4, engine = engine).use { fixture ->
+            val access = fixture.graph.koin.get<GetCropPermissionsUseCase>()
+            val online = MutableStateFlow(false)
+            val pending = async { access.awaitPermissions(0, online) }
+            started.await()
+            online.value = true
+            runCurrent()
+            deny.complete(Unit)
+            assertNull(pending.await())
+            assertNull(access.awaitPermissions(0, online))
+            assertEquals(1, engine.requestHistory.size)
+        }
+    }
 
     @Test
     fun readOnlyAndIneligibleSourcesCannotWriteOrBypassRemoval() = runTest {

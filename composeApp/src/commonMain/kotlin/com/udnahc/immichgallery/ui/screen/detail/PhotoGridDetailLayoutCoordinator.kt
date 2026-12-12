@@ -252,21 +252,22 @@ class PhotoGridDetailLayoutCoordinator<S>(
     }
 
     fun setTargetRowHeight(height: Float) {
+        if (snapshotOf(getState()).viewConfig.mosaicEnabled) return
         enqueueLayoutInvalidation(debounce = true) {
             val snapshot = snapshotOf(getState())
+            if (snapshot.viewConfig.mosaicEnabled) return@enqueueLayoutInvalidation false
             val clamped = snapshot.rowHeightBounds.clamp(height)
             if (clamped == snapshot.targetRowHeight) {
                 false
             } else {
-                val rebuildLayout = !snapshot.viewConfig.mosaicEnabled
-                if (rebuildLayout) clearLayoutCachesLocked()
+                clearLayoutCachesLocked()
                 hasSavedTargetRowHeight = true
                 savedTargetRowHeight = clamped
                 rowHeightPersistenceRunner.launch(debounce = true) {
                     persistTargetRowHeight(targetRowHeightScope, clamped)
                 }
                 updateState { state -> withTargetRowHeight(state, clamped) }
-                rebuildLayout
+                true
             }
         }
     }
@@ -952,6 +953,8 @@ class PhotoGridDetailLayoutCoordinator<S>(
         onFailure: (Throwable) -> Unit
     ) {
         withContext(ioDispatcher) {
+            // A refresh can reject the cursor while a runtime group is computing.
+            if (!isPersistentCacheComplete()) return@withContext
             runSuspendCatching { upsertPersistentArtifacts(artifacts) }.onFailure(onFailure)
         }
     }

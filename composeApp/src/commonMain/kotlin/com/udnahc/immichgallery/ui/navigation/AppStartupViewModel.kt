@@ -21,8 +21,11 @@ data class AppStartupState(
     val showLocalNetworkPermissionMessage: Boolean = false,
     val localNetworkAccessDenied: Boolean = false
 ) {
-    internal fun allowsThumbnailAdmission(loginConfirmed: Boolean): Boolean =
-        !localNetworkAccessDenied || loginConfirmed
+    internal fun allowsThumbnailAdmission(loginConfirmed: Boolean): Boolean = when (destination) {
+        AppStartupDestination.Loading -> false
+        AppStartupDestination.Login -> loginConfirmed
+        AppStartupDestination.Main -> !localNetworkAccessDenied || loginConfirmed
+    }
 }
 
 enum class AppStartupDestination {

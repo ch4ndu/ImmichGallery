@@ -24,6 +24,8 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import com.udnahc.immichgallery.ui.screen.crop.CropEditor
 import com.udnahc.immichgallery.ui.screen.crop.CropRefreshBar
 import com.udnahc.immichgallery.ui.screen.crop.LocalCropTools
+import com.udnahc.immichgallery.ui.screen.crop.LocalCropViewer
+import com.udnahc.immichgallery.ui.screen.crop.cropEditorSession
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
@@ -37,6 +39,7 @@ import androidx.compose.runtime.Composable
 import com.udnahc.immichgallery.LocalAppActive
 import kotlinx.coroutines.flow.map
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.mutableIntStateOf
@@ -184,7 +187,11 @@ fun StaticPhotoOverlay(
     }
     val preferences: ViewerPreferencesViewModel = org.koin.compose.viewmodel.koinViewModel()
     var showDetailSheet by remember { mutableStateOf(false) }
-    val stackController = rememberStackSessionController(getAssetStack)
+    val viewer = LocalCropViewer.current
+    val cropSession = cropEditorSession()
+    val editor = cropSession?.editor
+    val restoredStack = if (viewer.stack == null) editor?.viewer?.stack else null
+    val stackController = rememberStackSessionController(getAssetStack, restoredStack)
     val stackSession = stackController.state.session
     val isCoveredByStack = stackSession != null
     val slideshow = rememberSlideshowBinding(
@@ -222,17 +229,32 @@ fun StaticPhotoOverlay(
     LaunchedEffect(isSlideshow) { if (!isSlideshow) chrome.show() }
     LaunchedEffect(assets) { slideshow.source { staticSlideshowSource(assets) } }
 
+    val targetId = if (viewer.stack == null) editor?.baseAssetId else editor?.id
+    val targetPage = remember(assets, targetId) {
+        targetId?.let { id -> assets.indexOfFirst { it.id == id } }
+    }
+    val activeViewer = if (stackSession is StackSession.Ready) viewer.copy(stack = stackSession) else viewer
+    if (cropSession != null && editor != null && (targetPage == -1 || editor.viewer != activeViewer)) {
+        SideEffect {
+            cropSession.close(editor)
+            stackController.dismissSession()
+        }
+        return
+    }
     if (assets.isEmpty()) {
         SlideshowEmptyViewer(slideshow, playback) { dismissBase(null) }
         return
     }
 
-    val clampedInitial = initialIndex.coerceIn(0, (assets.size - 1).coerceAtLeast(0))
+    val clampedInitial = targetPage ?: initialIndex.coerceIn(0, assets.lastIndex)
     val pagerState = rememberPagerState(
         initialPage = clampedInitial
     ) { assets.size }
     val latestAssets by rememberUpdatedState(assets)
-    val currentAsset = assets.getOrNull(pagerState.settledPage)
+    val currentAsset = assets.getOrNull(targetPage ?: pagerState.settledPage)
+    if (targetPage != null && pagerState.currentPage != targetPage) {
+        SideEffect { pagerState.requestScrollToPage(targetPage) }
+    }
     val showDateInTimeline: ((LocalDate) -> Unit)? = onShowInTimeline?.let { showDate ->
         { date ->
             showDetailSheet = false
@@ -289,17 +311,14 @@ fun StaticPhotoOverlay(
 
 
     val cropTools = LocalCropTools.current
-    val permissions = cropTools?.permissions
     val environment = LocalThumbnailEnvironment.current
     val normalPhoto = currentAsset?.type == AssetType.IMAGE && !isSlideshow && !autoStartPending &&
         !isCoveredByStack && !showDetailSheet && !showSlideshowDialog
-    var editingId by remember(permissions) { mutableStateOf<String?>(null) }
-    val target = editingId
-    if (target != null && cropTools != null && permissions != null) {
-        // Keep the settled pager state, but remove its input handlers and image requests.
-        CropEditor(target, permissions, cropTools) {
-            editingId = null
-            chrome.show()
+    if (cropSession != null && editor != null && !isCoveredByStack) {
+        if (normalPhoto) {
+            CropEditor(cropSession, editor) { chrome.show() }
+        } else {
+            SideEffect { cropSession.close(editor) }
         }
         return
     }
@@ -468,10 +487,10 @@ fun StaticPhotoOverlay(
 
         DetailTopBarOverlay(
             showTopBar = topBarVisible,
-            onCrop = if (normalPhoto && currentAsset != null && permissions != null &&
+            onCrop = if (normalPhoto && currentAsset != null && cropTools?.permissions != null && cropSession != null &&
                 environment?.loader != null && !pagerState.isScrollInProgress
             ) {
-                { editingId = currentAsset.id }
+                { cropSession.open(viewer, currentAsset.id, cropTools) }
             } else null,
             animate = !isNormalVideo,
             onMenuExpandedChange = { expanded -> chrome.setHold(ViewerChromeHold.Menu, expanded) },

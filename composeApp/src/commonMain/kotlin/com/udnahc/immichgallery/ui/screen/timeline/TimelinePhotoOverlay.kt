@@ -27,7 +27,11 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import com.udnahc.immichgallery.ui.screen.crop.CropEditor
 import com.udnahc.immichgallery.ui.screen.crop.CropRefreshBar
 import com.udnahc.immichgallery.ui.screen.crop.LocalCropTools
+import com.udnahc.immichgallery.ui.screen.crop.LocalCropViewer
+import com.udnahc.immichgallery.ui.screen.crop.cropEditorSession
 import immichgallery.composeapp.generated.resources.Res
+import immichgallery.composeapp.generated.resources.back
+import immichgallery.composeapp.generated.resources.error_load_timeline
 import immichgallery.composeapp.generated.resources.slideshow_window_cache_unavailable
 import immichgallery.composeapp.generated.resources.retry
 import org.jetbrains.compose.resources.stringResource
@@ -35,9 +39,11 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Composable
 import com.udnahc.immichgallery.LocalAppActive
+import com.udnahc.immichgallery.runSuspendCatching
 import com.udnahc.immichgallery.ui.theme.Dimens
 import kotlinx.coroutines.flow.map
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -127,11 +133,13 @@ fun TimelinePhotoOverlay(
     onShowInTimeline: ((date: LocalDate, currentAssetId: String?, currentBucket: String?) -> Unit)? = null,
     slideshowWindowSource: SlideshowWindowSource? = null,
     windowLaunch: SlideshowWindowLaunch? = null,
-    autoStart: SlideshowConfig? = null
+    autoStart: SlideshowConfig? = null,
+    resolveVerifiedPage: (suspend (String) -> Int?)? = null
 ) {
     val state by timelineState.collectAsState()
     val latestState by rememberUpdatedState(state)
     val latestAssetProvider by rememberUpdatedState(assetProvider)
+    val latestResolveVerifiedPage by rememberUpdatedState(resolveVerifiedPage)
     val launchInWindow = rememberSlideshowWindowLaunchScope(windowLaunch)
     val fullscreen = LocalViewerFullscreen.current
     val fullscreenSession = rememberViewerFullscreenSession()
@@ -143,7 +151,11 @@ fun TimelinePhotoOverlay(
     }
     val preferences: ViewerPreferencesViewModel = org.koin.compose.viewmodel.koinViewModel()
     var showDetailSheet by remember { mutableStateOf(false) }
-    val stackController = rememberStackSessionController(getAssetStack)
+    val viewer = LocalCropViewer.current
+    val cropSession = cropEditorSession()
+    val editor = cropSession?.editor
+    val targetPage = editor?.baseAssetId?.let(state.pageIndex.loadedAssetPageIndexes::get)
+    val stackController = rememberStackSessionController(getAssetStack, editor?.viewer?.stack)
     val stackSession = stackController.state.session
     val isCoveredByStack = stackSession != null
     val slideshow = rememberSlideshowBinding(
@@ -183,16 +195,51 @@ fun TimelinePhotoOverlay(
 
     val totalPages = state.pageIndex.totalPages
 
+    // An invalidated month can disappear from the runtime cache before its
+    // page index changes. A different photo at the old offset proves nothing.
+    val cropTarget = targetPage?.let { resolvePageAsset(it, state, assetProvider) }
+    if (cropSession != null && editor != null) {
+        val removed = targetPage == null && totalPages > 0 &&
+            state.pageIndex.loadedAssetPageIndexes.size == totalPages
+        if (removed || editor.viewer.copy(stack = null) != viewer || editor.viewer.stack != stackSession ||
+            (cropTarget != null && cropTarget.id != editor.baseAssetId)
+        ) {
+            SideEffect {
+                cropSession.close(editor)
+                stackController.dismissSession()
+            }
+            return
+        }
+        if (cropTarget == null) {
+            // The host resolves the base ID against Room, including transfers to
+            // an unloaded month. Keep Back and discard, but defer Save and result delivery.
+            val bucket = resolvePageBucket(targetPage ?: initialIndex, state)
+            LaunchedEffect(bucket) {
+                if (bucket != null && latestAssetProvider(bucket) == null) onBucketNeeded(bucket)
+            }
+            val retryBucket: (() -> Unit)? = if (bucket != null && timelinePagerCanRetry(state.bucketStatuses[bucket])) {
+                { onRetryBucket(bucket) }
+            } else null
+            CompositionLocalProvider(LocalCropTools provides null) {
+                CropEditor(cropSession, editor, onRetryTimelineBucket = retryBucket) { chrome.show() }
+            }
+            return
+        }
+    }
+
     if (totalPages == 0) {
         SlideshowEmptyViewer(slideshow, playback) { dismissBase(null, null) }
         return
     }
 
-    val clampedInitial = initialIndex.coerceIn(0, totalPages - 1)
+    val clampedInitial = targetPage ?: initialIndex.coerceIn(0, totalPages - 1)
 
     val pagerState = rememberPagerState(
         initialPage = clampedInitial
     ) { totalPages }
+    if (targetPage != null && pagerState.currentPage != targetPage) {
+        SideEffect { pagerState.requestScrollToPage(targetPage) }
+    }
     var retainedPagerAnchor by remember {
         mutableStateOf(
             captureTimelinePagerAnchor(
@@ -202,9 +249,9 @@ fun TimelinePhotoOverlay(
             )
         )
     }
-    var reconciledProjectionKey by remember {
-        mutableStateOf(timelinePagerProjectionKey(state))
-    }
+    val projectionKey = remember(state.buckets, state.pageIndex) { timelinePagerProjectionKey(state) }
+    var reconciledProjectionKey by remember { mutableStateOf<TimelinePagerProjectionKey?>(projectionKey) }
+    var lookupFailed by remember { mutableStateOf(false) }
 
     // Force the pager to snap to the target page on first composition. Inside
     // SharedTransitionLayout's LookaheadScope, the pager's scroll offset can
@@ -229,7 +276,8 @@ fun TimelinePhotoOverlay(
     // A projection update is handled before the numeric settled page is
     // accepted, preventing insert/remove/materialization changes from silently
     // transferring the viewer to whichever asset inherited that page number.
-    LaunchedEffect(pagerState) {
+    LaunchedEffect(pagerState, lookupFailed) {
+        if (lookupFailed) return@LaunchedEffect
         snapshotFlow {
             TimelinePagerObservation(
                 state = latestState,
@@ -242,17 +290,40 @@ fun TimelinePhotoOverlay(
         }
             .distinctUntilChanged()
             .collect { observation ->
-                if (observation.isScrollInProgress || observation.slideshowTransitioning) return@collect
+                if (lookupFailed || observation.isScrollInProgress || observation.slideshowTransitioning) return@collect
                 val projectionChanged = observation.projectionKey != reconciledProjectionKey
                 val retained = retainedPagerAnchor
                 // Slideshow owns its target across lazy materialization and source
                 // changes. Restoring the previous settled anchor here would undo
                 // the slide just completed by BindSlideshowPager.
                 if (projectionChanged && retained != null && !observation.slideshowActive) {
+                    // A transferred photo can already belong to a verified but unloaded month.
+                    val lookup = if (retained is TimelinePagerAnchor.Materialized &&
+                        retained.assetId !in observation.state.pageIndex.loadedAssetPageIndexes
+                    ) {
+                        runSuspendCatching {
+                            latestResolveVerifiedPage?.invoke(retained.assetId)?.also { page ->
+                                // Room can advance ahead of the pager's bucket starts.
+                                check(page in 0 until observation.state.pageIndex.totalPages &&
+                                    resolvePageAsset(page, observation.state, latestAssetProvider) == null)
+                            }
+                        }
+                    } else Result.success(null)
+                    if (latestState != observation.state || latestPlayback.config != null ||
+                        latestPlayback.transitioning || pagerState.isScrollInProgress ||
+                        pagerState.settledPage != observation.settledPage
+                    ) return@collect
+                    val movedPage = lookup.getOrElse {
+                        // Retry must resolve the same ID even if Room emits no new projection.
+                        reconciledProjectionKey = null
+                        lookupFailed = true
+                        return@collect
+                    }
                     when (val resolution = reconcileTimelinePagerAnchor(
                         anchor = retained,
                         state = observation.state,
-                        assetProvider = latestAssetProvider
+                        assetProvider = latestAssetProvider,
+                        verifiedPage = movedPage
                     )) {
                         is TimelinePagerAnchorResolution.Found -> {
                             if (pagerState.settledPage != resolution.pageIndex) {
@@ -285,6 +356,10 @@ fun TimelinePhotoOverlay(
                     state = observation.state,
                     assetProvider = latestAssetProvider
                 )?.let { captured ->
+                    // Invalidation can empty the cache before its new page index arrives.
+                    if (!observation.slideshowActive && retained is TimelinePagerAnchor.Materialized &&
+                        captured is TimelinePagerAnchor.Unresolved && captured.pageIndex == retained.pageIndex
+                    ) return@collect
                     val changed = captured is TimelinePagerAnchor.Materialized &&
                             retainedPagerAnchor?.materializedAssetId() != captured.assetId
                     retainedPagerAnchor = captured
@@ -300,10 +375,23 @@ fun TimelinePhotoOverlay(
     // where the user landed. The bucket-load kick itself lives in the per-page
     // LaunchedEffect inside the pager body (covers pre-composed neighbor pages
     // too); no separate kick needed here.
-    val currentBucketKey = resolvePageBucket(pagerState.settledPage, state)
-    val currentAsset = resolvePageAsset(
-        pagerState.settledPage, state, assetProvider
-    )
+    val currentPage = targetPage ?: pagerState.settledPage
+    val retainedPhoto = (retainedPagerAnchor as? TimelinePagerAnchor.Materialized)?.takeIf {
+        !isSlideshow && !autoStartPending && editor == null
+    }
+    val heldAnchor = retainedPhoto?.takeIf {
+        lookupFailed || (projectionKey != reconciledProjectionKey &&
+            state.pageIndex.loadedAssetPageIndexes[it.assetId] != currentPage)
+    }
+    val currentBucketKey = heldAnchor?.timeBucket ?: resolvePageBucket(currentPage, state)
+    val currentAsset = if (heldAnchor != null) null else cropTarget ?: resolvePageAsset(currentPage, state, assetProvider)
+    val baseReturnId = currentAsset?.id ?: retainedPhoto?.takeIf {
+        heldAnchor != null || it.pageIndex == currentPage
+    }?.assetId
+    // Drag and nested Info callbacks can outlive a page change or a verified transfer.
+    val latestCurrentAssetId by rememberUpdatedState(baseReturnId)
+    val latestCurrentBucketKey by rememberUpdatedState(currentBucketKey)
+
     // Before start and after Exit, do not fall through to normal looping playback.
     val singletonThumbnail = autoStart != null && totalPages == 1 && currentAsset?.type == AssetType.VIDEO && !isSlideshow
     val showDateInTimeline: ((LocalDate) -> Unit)? = onShowInTimeline?.let { showDate ->
@@ -314,27 +402,13 @@ fun TimelinePhotoOverlay(
             stackController.dismissSession()
             stackController.close()
             fullscreenSession.close()
-            showDate(date, currentAsset?.id, currentBucketKey)
+            showDate(date, latestCurrentAssetId, latestCurrentBucketKey)
         }
     }
 
-
-
-    LaunchedEffect(pagerState.settledPage, currentAsset?.id) {
-        stackController.onSettledAssetChanged(currentAsset?.id)
+    LaunchedEffect(pagerState.settledPage, baseReturnId, heldAnchor) {
+        if (heldAnchor == null) stackController.onSettledAssetChanged(baseReturnId)
     }
-
-    // `Modifier.pointerInput(enabled)` caches its block — any lambda captured
-    // there freezes `currentAsset`/`currentBucketKey` at the recomposition
-    // when the block was last launched (when `enabled` last flipped). On a
-    // drag-to-dismiss after the user has paged deep into the overlay, that
-    // stale capture reports the CLICKED photo's id and bucket instead of the
-    // currently-viewed one — so the overlay return target lands on the wrong cell
-    // and the shared-element exit has no source bounds. BackHandler wraps
-    // its onBack in rememberUpdatedState internally, which is why back-button
-    // dismiss works fine; we apply the same pattern here for parity.
-    val latestCurrentAssetId by rememberUpdatedState(currentAsset?.id)
-    val latestCurrentBucketKey by rememberUpdatedState(currentBucketKey)
 
     val slideshowTransition = BindSlideshowPager(slideshow, playback, pagerState, currentAsset)
     LaunchedEffect(Unit) {
@@ -349,17 +423,14 @@ fun TimelinePhotoOverlay(
 
 
     val cropTools = LocalCropTools.current
-    val permissions = cropTools?.permissions
     val environment = LocalThumbnailEnvironment.current
     val normalPhoto = currentAsset?.type == AssetType.IMAGE && !isSlideshow && !autoStartPending &&
         !isCoveredByStack && !showDetailSheet && !showSlideshowDialog
-    var editingId by remember(permissions) { mutableStateOf<String?>(null) }
-    val target = editingId
-    if (target != null && cropTools != null && permissions != null) {
-        // Keep the settled pager state, but remove its input handlers and image requests.
-        CropEditor(target, permissions, cropTools) {
-            editingId = null
-            chrome.show()
+    if (cropSession != null && editor != null && !isCoveredByStack) {
+        if (normalPhoto) {
+            CropEditor(cropSession, editor) { chrome.show() }
+        } else {
+            SideEffect { cropSession.close(editor) }
         }
         return
     }
@@ -368,7 +439,7 @@ fun TimelinePhotoOverlay(
     // owner filters videos, bounds requests to the viewport, and cancels work
     // displaced from the settled current ±1 neighborhood.
     ViewerImagePrefetchCandidates(
-        assets = listOf(
+        assets = if (heldAnchor != null) emptyList() else listOf(
             pagerState.settledPage - 1,
             pagerState.settledPage,
             pagerState.settledPage + 1
@@ -377,10 +448,10 @@ fun TimelinePhotoOverlay(
 
     PlatformBackHandler(enabled = !isCoveredByStack, onBack = {
         if (isSlideshow) slideshow.send { it.stop() }
-        else if (!fullscreenSession.exitFullscreen()) dismissBase(currentAsset?.id, currentBucketKey)
+        else if (!fullscreenSession.exitFullscreen()) dismissBase(latestCurrentAssetId, latestCurrentBucketKey)
     })
 
-    if (showSlideshowDialog) {
+    if (showSlideshowDialog && heldAnchor == null) {
         SlideshowOptionsDialog(
             onConfirm = { config ->
                 showSlideshowDialog = false
@@ -442,7 +513,8 @@ fun TimelinePhotoOverlay(
     var isCurrentPageZoomed by remember { mutableStateOf(false) }
     LaunchedEffect(currentAsset?.id) { isCurrentPageZoomed = false }
 
-    val gestureEnabled = !showDetailSheet && !isSlideshow && !autoStartPending && !singletonThumbnail && !isCoveredByStack
+    val gestureEnabled = heldAnchor == null && !showDetailSheet && !isSlideshow &&
+        !autoStartPending && !singletonThumbnail && !isCoveredByStack
 
     val isNormalVideo = !isSlideshow && !autoStartPending && !singletonThumbnail && currentAsset?.type == AssetType.VIDEO
     // Fullscreen changes are interactions: normal video reveals chrome with a fresh interval.
@@ -473,7 +545,7 @@ fun TimelinePhotoOverlay(
             // reach the grid composed beneath the overlay.
             .pointerInput(isSlideshow) { detectTapGestures { if (isSlideshow) onTap() } }
             .desktopDetailShortcuts(
-                enabled = !showDetailSheet && !showSlideshowDialog && !isCoveredByStack,
+                enabled = heldAnchor == null && !showDetailSheet && !showSlideshowDialog && !isCoveredByStack,
                 slideshowActive = isSlideshow,
                 onSlideshowInteraction = { slideshow.send { it.interact() } },
                 onPrev = {
@@ -513,11 +585,12 @@ fun TimelinePhotoOverlay(
         HorizontalPager(
             state = pagerState,
             modifier = Modifier.fillMaxSize(),
-            userScrollEnabled = !isCoveredByStack && !isSlideshow,
+            userScrollEnabled = heldAnchor == null && !isCoveredByStack && !isSlideshow,
             key = { page ->
                 timelinePagerPageKey(page, state, assetProvider).toSaveablePagerKey()
             }
         ) { page ->
+            if (heldAnchor != null) return@HorizontalPager
             val asset = resolvePageAsset(page, state, assetProvider)
             val isSettledPage = pagerState.settledPage == page
 
@@ -527,8 +600,8 @@ fun TimelinePhotoOverlay(
                     resolvePageBucket(page, latestState)
                         ?.takeUnless { bucket -> latestAssetProvider(bucket) != null }
                 }
-                    .mapNotNull { it }
                     .distinctUntilChanged()
+                    .mapNotNull { it }
                     .collect { bucket -> latestOnBucketNeeded(bucket) }
             }
 
@@ -572,13 +645,16 @@ fun TimelinePhotoOverlay(
                 } else {
                     val bucket = resolvePageBucket(page, state)
                     val status = state.bucketStatuses[bucket]
-                    if (autoStart != null && bucket != null && status in listOf(
-                            com.udnahc.immichgallery.ui.component.SlideshowCandidateStatus.CACHE_UNAVAILABLE,
-                            com.udnahc.immichgallery.ui.component.SlideshowCandidateStatus.FAILED)) {
+                    if (!isCoveredByStack && bucket != null && timelinePagerCanRetry(status)) {
                         Column(Modifier.padding(Dimens.largeSpacing),
                             horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.spacedBy(Dimens.mediumSpacing)) {
-                            Text(stringResource(Res.string.slideshow_window_cache_unavailable), color = Color.White)
+                            val message = if (autoStart != null) {
+                                Res.string.slideshow_window_cache_unavailable
+                            } else {
+                                Res.string.error_load_timeline
+                            }
+                            Text(stringResource(message), color = Color.White)
                             Button(onClick = { onRetryBucket(bucket) }) { Text(stringResource(Res.string.retry)) }
                         }
                     } else CircularProgressIndicator(color = Color.White)
@@ -586,20 +662,38 @@ fun TimelinePhotoOverlay(
             }
         }
 
+        // The nested viewer keeps its composition and owns Back until it closes.
+        if (heldAnchor != null && !isCoveredByStack) {
+            Column(
+                Modifier.align(Alignment.Center).padding(Dimens.largeSpacing),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(Dimens.mediumSpacing)
+            ) {
+                if (lookupFailed) {
+                    Text(stringResource(Res.string.error_load_timeline), color = Color.White)
+                    Button(onClick = { lookupFailed = false }) { Text(stringResource(Res.string.retry)) }
+                    Button(onClick = { dismissBase(latestCurrentAssetId, latestCurrentBucketKey) }) {
+                        Text(stringResource(Res.string.back))
+                    }
+                } else CircularProgressIndicator(color = Color.White)
+            }
+            return@Box
+        }
+
         ViewerFadeLayer(slideshowTransition)
 
         DetailTopBarOverlay(
             showTopBar = topBarVisible,
-            onCrop = if (normalPhoto && currentAsset != null && permissions != null &&
+            onCrop = if (normalPhoto && currentAsset != null && cropTools?.permissions != null && cropSession != null &&
                 environment?.loader != null && !pagerState.isScrollInProgress
             ) {
-                { editingId = currentAsset.id }
+                { cropSession.open(viewer, currentAsset.id, cropTools) }
             } else null,
             animate = !isNormalVideo,
             onMenuExpandedChange = { expanded -> chrome.setHold(ViewerChromeHold.Menu, expanded) },
             modifier = if (isNormalVideo) Modifier.viewerChromeHold(chrome, ViewerChromeHold.TopBar) else Modifier,
             title = displayFileName,
-            onBack = { dismissBase(currentAsset?.id, currentBucketKey) },
+            onBack = { dismissBase(latestCurrentAssetId, latestCurrentBucketKey) },
             onInfo = { showDetailSheet = true },
             onToggleFullscreen = if (fullscreen.isSupported) toggleFullscreen else null,
             isFullscreen = fullscreen.isFullscreen,
@@ -720,7 +814,7 @@ private fun resolvePageAsset(
     val bucket = state.buckets.getOrNull(bucketIndex) ?: return null
     val bucketStart = state.pageIndex.bucketStartPages.getOrNull(bucketIndex) ?: return null
     val localIndex = pageIndex - bucketStart
-    return assetProvider(bucket.timeBucket)?.getOrNull(localIndex)
+    return state.projectedAsset(pageIndex, assetProvider(bucket.timeBucket)?.getOrNull(localIndex))
 }
 
 private fun resolvePageBucket(

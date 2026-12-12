@@ -1,6 +1,7 @@
 package com.udnahc.immichgallery.data.repository
 
 import com.udnahc.immichgallery.data.local.entity.AssetEntity
+import com.udnahc.immichgallery.data.model.TimelineBucketColumnarResponse
 import com.udnahc.immichgallery.data.remote.TimelineApiCompatibilityException
 import com.udnahc.immichgallery.data.remote.TimelineCompatibilityCategory
 import com.udnahc.immichgallery.domain.model.TimelineBucket
@@ -17,6 +18,30 @@ import kotlin.test.assertIs
 import kotlin.test.assertTrue
 
 class TimelineBulkAssetSyncTest {
+    @Test
+    fun trashedRowsAreFilteredOnlyAfterValidatingColumnAlignment() {
+        val payload = TimelineBucketColumnarResponse(
+            id = listOf("trashed", "kept"),
+            createdAt = listOf("", ""), fileCreatedAt = listOf("", ""),
+            duration = listOf(null, null), isImage = listOf(true, false),
+            isFavorite = listOf(false, true), isTrashed = listOf(true, false),
+            livePhotoVideoId = listOf(null, null), localOffsetHours = listOf(0.0, 0.0),
+            ownerId = listOf("one", "two"), projectionType = listOf(null, null),
+            thumbhash = listOf(null, null), ratio = listOf(1f, 2f),
+            visibility = listOf("timeline", "timeline")
+        )
+        val kept = payload.toAssetResponses().single()
+        assertEquals("kept", kept.id)
+        assertEquals("VIDEO", kept.type)
+        assertTrue(kept.isFavorite)
+        assertFailsWith<IllegalArgumentException> {
+            payload.copy(ratio = listOf(2f)).toAssetResponses()
+        }
+        assertFailsWith<IllegalArgumentException> {
+            payload.copy(stack = listOf(listOf("invalid"), null)).toAssetResponses()
+        }
+    }
+
     @Test
     fun forcedWriteWithoutOrderedContentChangeIsNotChanged() {
         val before = listOf(asset("edited", isEdited = true, editsResolved = false))

@@ -863,7 +863,9 @@ internal fun BucketData.publishAssetSyncBuckets(
         cachedBuckets = cachedBuckets + successfulBucketIds,
         loadedBuckets = loadedBuckets - changedSuccessfulBucketIds,
         loadingBuckets = loadingBuckets - successfulBucketIds - failedBucketIds,
-        failedBuckets = (failedBuckets + failedBucketIds - successfulBucketIds) - cachedBuckets,
+        // A server result cannot certify that a previously unreadable Room month now renders.
+        failedBuckets = (failedBuckets intersect cachedBuckets) +
+                (failedBucketIds - successfulBucketIds - cachedBuckets),
         materializationPublishOwners = materializationPublishOwners - changedSuccessfulBucketIds,
         assetRevisions = assetRevisions.incrementRevisions(changedSuccessfulBucketIds)
     )
@@ -1052,6 +1054,9 @@ class TimelineViewModel(
     private val mosaicRenderEngine = MosaicRenderEngine()
 
     private val _bucketData = MutableStateFlow(BucketData())
+    private val verificationRequests = MutableStateFlow(0L)
+    private val _verificationFailed = MutableStateFlow(false)
+    internal val verificationFailed = _verificationFailed.asStateFlow()
     private val _uiConfig: MutableStateFlow<UiConfig>
     private val _mosaicStates =
         MutableStateFlow<Map<MosaicCacheKey, RuntimeMosaicState>>(emptyMap())
@@ -1327,6 +1332,60 @@ class TimelineViewModel(
         }
 
         viewModelScope.launch(Dispatchers.IO) {
+            verificationRequests.collectLatest { observeVerification() }
+        }
+
+        viewModelScope.launch(Dispatchers.IO) {
+            timelineManualSyncCoordinator.events.collect { event ->
+                if (event is TimelineManualSyncEvent.Started) handleManualSyncEvent(event)
+            }
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            ownedManualSyncRequestId.collectLatest { requestId ->
+                if (requestId == null) return@collectLatest
+                try {
+                    val event = timelineManualSyncCoordinator.terminalEvents
+                        .map { it[requestId] }.filterNotNull().first()
+                    handleManualSyncEvent(event)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    reportManualSyncHandlingFailure(requestId, error)
+                } finally {
+                    retireManualSyncRequest(requestId)
+                }
+            }
+        }
+
+        // Initial sync from network
+        syncFromServer()
+    }
+
+    private suspend fun observeVerification() {
+        val pendingReloads = mutableSetOf<String>()
+        while (ownerSessionEpoch == sessionOperationRunner.ownerEpochSnapshot()) {
+            val generation = sessionOperationRunner.generationSnapshot()
+            try {
+                collectVerification(pendingReloads)
+            } catch (cancelled: CancellationException) {
+                currentCoroutineContext().ensureActive()
+                val admitted = sessionOperationRunner.awaitAdmittedStamp()
+                if (admitted.ownerEpoch != ownerSessionEpoch) return
+                if (admitted.generation != generation) continue
+            } catch (error: Exception) {
+                log.e { "Timeline verification read failed" }
+            }
+            // An ended observation without a new admission needs explicit Retry.
+            if (ownerSessionEpoch == sessionOperationRunner.ownerEpochSnapshot()) {
+                _verificationFailed.value = true
+            }
+            return
+        }
+    }
+
+    // Logout cancels and joins registered readers. Keep the waiter outside that job.
+    private suspend fun collectVerification(pendingReloads: MutableSet<String>) = coroutineScope {
+        async {
             getTimelineBucketsUseCase.observeVerification().collect { verification ->
                 if (ownerSessionEpoch != sessionOperationRunner.ownerEpochSnapshot()) return@collect
                 val buckets = verification.buckets
@@ -1354,7 +1413,7 @@ class TimelineViewModel(
                                 .toSet(),
                             loadedBuckets = (data.loadedBuckets intersect bucketIds) - changed,
                             loadingBuckets = data.loadingBuckets intersect bucketIds,
-                            failedBuckets = data.failedBuckets - bucketIds,
+                            failedBuckets = (data.failedBuckets intersect data.cachedBuckets intersect bucketIds) - changed,
                             materializationRevisions = data.materializationRevisions.filterKeys { it in bucketIds },
                             materializationPublishOwners = data.materializationPublishOwners
                                 .filterKeys { it in bucketIds && it !in changed },
@@ -1363,9 +1422,18 @@ class TimelineViewModel(
                         )
                     }
                 }
-                // A local crop changes Room without a sync completion or a new viewport event.
-                val reload = changed intersect before.loadedBuckets
-                if (reload.isNotEmpty()) materializeCachedBucketsIfAvailable(reload.toList())
+                _verificationFailed.value = false
+                // A crop or a sibling transfer can change Room without a new viewport event.
+                val visible = orderedVisibleOrTargetTimelineBuckets()
+                // A cancelled read may already have published the new fingerprint.
+                pendingReloads.retainAll(bucketIds)
+                changed.filterTo(pendingReloads) {
+                    it in before.loadedBuckets || it in before.failedBuckets || it in visible
+                }
+                if (pendingReloads.isNotEmpty()) {
+                    materializeCachedBucketsIfAvailable(pendingReloads.toList())
+                    pendingReloads.clear()
+                }
                 val catalogBecameVerified = verification.catalogVerified && !before.hasVerifiedCatalog
                 if (catalogBecameVerified || !before.isSourceReady ||
                     timelineBucketsChanged(before.buckets, buckets) || changed.isNotEmpty()
@@ -1376,32 +1444,11 @@ class TimelineViewModel(
                     requestVisibleTimelineMosaicCacheRead()
                 }
             }
-        }
+        }.await()
+    }
 
-        viewModelScope.launch(Dispatchers.IO) {
-            timelineManualSyncCoordinator.events.collect { event ->
-                if (event is TimelineManualSyncEvent.Started) handleManualSyncEvent(event)
-            }
-        }
-        viewModelScope.launch(Dispatchers.IO) {
-            ownedManualSyncRequestId.collectLatest { requestId ->
-                if (requestId == null) return@collectLatest
-                try {
-                    val event = timelineManualSyncCoordinator.terminalEvents
-                        .map { it[requestId] }.filterNotNull().first()
-                    handleManualSyncEvent(event)
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (error: Exception) {
-                    reportManualSyncHandlingFailure(requestId, error)
-                } finally {
-                    retireManualSyncRequest(requestId)
-                }
-            }
-        }
-
-        // Initial sync from network
-        syncFromServer()
+    internal fun retryVerification() {
+        verificationRequests.update { it + 1L }
     }
 
     fun dismissBannerError(message: UiMessage) {
@@ -1569,7 +1616,7 @@ class TimelineViewModel(
 
     fun setTargetRowHeight(height: Float) {
         val current = _uiConfig.value
-        if (current.viewConfig.mosaicEnabled && current.viewConfig.disableZoomWhenMosaicEnabled) return
+        if (current.viewConfig.mosaicEnabled) return
         val clamped = current.rowHeightBounds.clamp(height)
         if (clamped == current.targetRowHeight) return
         val previousLayoutSpec =
@@ -2080,7 +2127,11 @@ class TimelineViewModel(
     fun retryBucket(timeBucket: String) {
         viewModelScope.launch(Dispatchers.IO) {
             log.d { "Retrying bucket: <redacted>" }
-            _bucketData.update { it.copy(failedBuckets = it.failedBuckets - timeBucket) }
+            if (_verificationFailed.value) retryVerification()
+            if (timeBucket in _bucketData.value.cachedBuckets) {
+                materializeCachedBucketIfAvailable(timeBucket)
+                return@launch
+            }
             loadBucketAssetsIfNeeded(
                 timeBucket = timeBucket,
                 force = true,
@@ -2105,36 +2156,21 @@ class TimelineViewModel(
     }
 
     suspend fun getGlobalPhotoIndex(assetId: String): Int? {
-        val s = state.value
-        s.pageIndex.loadedAssetPageIndexes[assetId]?.let { return it }
-        // Fast path: in-memory cache. The clicked photo's bucket must already
-        // be loaded (it's visible on screen), so this hits immediately and
-        // avoids a Room round-trip that delayed the shared-element transition.
-        val cached = withContext(Dispatchers.Default) {
-            var globalIndex = 0
-            for ((bucketIndex, bucket) in s.buckets.withIndex()) {
-                val assets = assetsForRender(bucket.timeBucket)
-                if (assets != null) {
-                    val localIndex = assets.indexOfFirst { it.id == assetId }
-                    if (localIndex >= 0) return@withContext globalIndex + localIndex
-                }
-                globalIndex += s.pageIndex.bucketPageCounts.getOrElse(bucketIndex) { bucket.count }
-            }
+        val pages = state.value.pageIndex
+        pages.loadedAssetPageIndexes[assetId]?.let { return it }
+        if (pages.totalPages == 0) return null
+        return runSuspendCatching { verifiedPhotoIndex(assetId) }.getOrElse {
+            _verificationFailed.value = true
             null
         }
-        if (cached != null) return cached
-        // Fallback: query Room for any buckets not in the cache (e.g. user
-        // deep-scrolled and we evicted old buckets).
-        var globalIndex = 0
-        for ((bucketIndex, bucket) in s.buckets.withIndex()) {
-            val assets = withContext(Dispatchers.IO) {
-                getBucketAssetsUseCase(bucket.timeBucket)
-            }
-            val localIndex = assets.indexOfFirst { it.id == assetId }
-            if (localIndex >= 0) return globalIndex + localIndex
-            globalIndex += s.pageIndex.bucketPageCounts.getOrElse(bucketIndex) { bucket.count }
+    }
+
+    // The open pager may choose a successor only after a successful lookup returns null.
+    internal suspend fun verifiedPhotoIndex(assetId: String): Int? {
+        val s = state.value
+        return sessionOperationRunner.runForOwner(ownerSessionEpoch) {
+            getBucketAssetsUseCase.verifiedPage(assetId, s.buckets, s.pageIndex)
         }
-        return null
     }
 
     // --- Private ---
@@ -3027,9 +3063,28 @@ class TimelineViewModel(
         val generation = expectedGeneration ?: currentBucketAssetGeneration(timeBucket)
         val origin = cacheOriginIfCurrent(timeBucket, generation) ?: return null
         bucketAssetsCache.getCurrent(timeBucket, generation)?.let { return it }
-        val fetched = getBucketAssetsUseCase.verifiedSnapshot(timeBucket)?.assets ?: return null
+        val fetched = readCachedBucketAssets(timeBucket, generation) ?: return null
         return bucketAssetsCache.putIfCurrent(origin, fetched)?.installedEntry?.assets
             ?: bucketAssetsCache.getCurrent(timeBucket, generation)
+    }
+
+    private suspend fun readCachedBucketAssets(
+        timeBucket: String,
+        generation: TimelineRuntimeBucketGenerationStamp
+    ): List<Asset>? {
+        val fingerprint = _bucketData.value.verifiedFingerprints[timeBucket] ?: return null
+        val snapshot = runSuspendCatching {
+            getBucketAssetsUseCase.verifiedSnapshot(timeBucket, fingerprint)
+        }.getOrNull()
+        if (snapshot != null) return snapshot.assets
+        log.e { "Failed to materialize cached Timeline bucket=<redacted>" }
+        publishBucketLoadFailure(
+            timeBucket = timeBucket,
+            keepCachedRows = false,
+            showRenderLoading = true,
+            expectedGeneration = generation
+        )
+        return null
     }
 
     private suspend fun cacheOriginIfCurrent(
@@ -3137,20 +3192,11 @@ class TimelineViewModel(
                         cachedAssets
                     } else {
                         roomReadCount++
-                        try {
-                            getBucketAssetsUseCase(timeBucket)
-                        } catch (e: CancellationException) {
-                            throw e
-                        } catch (e: Exception) {
-                            log.e { "Failed to materialize cached Timeline bucket=<redacted>" }
-                            emptyList()
-                        }
+                        readCachedBucketAssets(timeBucket, materializationStamp.bucketGenerationStamp) ?: continue
                     }
-                    if (assets.isNotEmpty()) {
-                        loadedAssets[timeBucket] = assets
-                        loadedAssetGenerations[timeBucket] = materializationStamp
-                        loadedAssetOrigins[timeBucket] = materializationOrigin
-                    }
+                    loadedAssets[timeBucket] = assets
+                    loadedAssetGenerations[timeBucket] = materializationStamp
+                    loadedAssetOrigins[timeBucket] = materializationOrigin
                 }
                 if (loadedAssets.isNotEmpty()) {
                     val currentGenerationSnapshot = runtimeStateStore.generationSnapshot()
@@ -3529,6 +3575,7 @@ class TimelineViewModel(
                     cachedBuckets = data.cachedBuckets + timeBucket,
                     loadingBuckets = data.loadingBuckets - timeBucket,
                     loadedBuckets = data.loadedBuckets + timeBucket,
+                    failedBuckets = data.failedBuckets - timeBucket,
                     materializationPublishOwners = data.materializationPublishOwners + (
                             timeBucket to TimelineMaterializedBucketPublishOwner(
                                 bucketGenerationStamp = expectedGeneration,
@@ -3561,7 +3608,9 @@ class TimelineViewModel(
             _bucketData.update { data ->
                 data.copy(
                     loadingBuckets = data.loadingBuckets - timeBucket,
-                    failedBuckets = if (keepCachedRows) {
+                    failedBuckets = if (keepCachedRows ||
+                        (timeBucket in data.loadedBuckets && assetsForRender(timeBucket) != null)
+                    ) {
                         data.failedBuckets - timeBucket
                     } else {
                         data.failedBuckets + timeBucket
@@ -6987,7 +7036,9 @@ class TimelineViewModel(
         for (timeBucket in failure.timeBuckets) {
             val assetRevision = failure.assetRevisions[timeBucket] ?: 0
             if (failure.groupSize == TimelineGroupSize.DAY) {
-                val assets = assetsForRender(timeBucket) ?: getBucketAssetsUseCase(timeBucket)
+                val assets = assetsForRender(timeBucket) ?: runSuspendCatching {
+                    getBucketAssetsUseCase(timeBucket)
+                }.getOrNull() ?: continue
                 dayGroupsForBucket(timeBucket, assetRevision, assets).forEach { dayGroup ->
                     updates[mosaicCacheKey(
                         timeBucket = timeBucket,

@@ -50,7 +50,7 @@ internal class SlideshowBinding(
                             sources.tryReceive().getOrNull()?.let(controller::updateSource)
                             command(controller)
                         }
-                        if (automaticTicks && controller.state.value.config != null) onTimeout(33) { }
+                        if (automaticTicks && controller.needsTicks) onTimeout(33) { }
                     }
                     if (controller.state.value.config != null) {
                         controller.tick()

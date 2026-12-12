@@ -11,6 +11,10 @@ Search, Favorites and Memories apply current edit geometry to matching
 results, including pages delivered after a save. Preserve order and filters.
 Album covers and album pickers resolve image revisions by cover asset ID.
 
+Album and People list syncs each serialize the request through commit, including
+picker refreshes. Removing an owner invalidates its in-flight page and full
+requests, even after an immediate re-add. Direct links remain usable.
+
 ## Albums List
 
 - `AlbumListViewModel` observes `GetAlbumsUseCase.observe()` as the Room-backed
@@ -59,6 +63,9 @@ Album covers and album pickers resolve image revisions by cover asset ID.
   photo-row or Mosaic controls.
 
 ## Search Requests
+
+- On picker sync cancellation, restore the current cached choices, release the
+  loading guard and propagate cancellation. A failed logout can then retry.
 
 - `ExploreRoute` replaces the old nested Search route and label while retaining
   `SearchScreen`, `SearchViewModel`, Search density, modes, pagination, saved
@@ -253,6 +260,9 @@ Album covers and album pickers resolve image revisions by cover asset ID.
   return-source preparation before the host exit.
 
 ## Memories
+
+- Only the selected memory may hide its cover and own the shared transition
+  through dismissal, even if another card has the same asset ID.
 
 - Memories opens on the local day. Previous day, Next day, a tappable date
   and Today remain available during loading, errors and empty results.

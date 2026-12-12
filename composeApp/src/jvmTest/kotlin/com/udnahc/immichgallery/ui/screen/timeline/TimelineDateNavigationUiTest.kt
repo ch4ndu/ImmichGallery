@@ -28,6 +28,7 @@ import androidx.compose.ui.graphics.toAwtImage
 import java.io.File
 import javax.imageio.ImageIO
 import com.udnahc.immichgallery.LocalAppActive
+import com.udnahc.immichgallery.data.local.entity.TimelineAssetCrossRef
 import com.udnahc.immichgallery.data.repository.ServerConfigRepository
 import com.udnahc.immichgallery.data.repository.TimelineRepository
 import com.udnahc.immichgallery.data.repository.TimelineUpgradeFixture
@@ -42,6 +43,7 @@ import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.unit.dp
 import com.udnahc.immichgallery.domain.model.AssetGroupDisplayLabel
 import com.udnahc.immichgallery.domain.model.MosaicBandItem
+import com.udnahc.immichgallery.domain.model.RowHeightScope
 import com.udnahc.immichgallery.domain.model.RowItem
 import com.udnahc.immichgallery.domain.model.TimelineBucket
 import com.udnahc.immichgallery.domain.model.TimelineDateTarget
@@ -179,6 +181,153 @@ class TimelineDateNavigationUiTest {
             } finally {
                 compose.runOnIdle { mounted = false }
                 compose.waitForIdle()
+            }
+        }
+    }
+
+    @Test
+    fun destinationRefreshMovesTheOnlyLoadedSourcePhotoEvenWhenSourceRefreshFails() {
+        TimelineUpgradeFixture().use { fixture ->
+            val destination = "2026-01"
+            val source = "2026-02"
+            val timeline = fixture.graph.koin.get<TimelineRepository>()
+            runBlocking {
+                fixture.verifyPartialTimeline()
+                val dao = fixture.database.timelineDao()
+                dao.replaceBucketRefs(destination, listOf(TimelineAssetCrossRef(destination, "before", 0)))
+                dao.replaceBucketRefs(source, listOf(TimelineAssetCrossRef(source, "after", 0)))
+                fixture.database.assetDao().refreshTimelineBucketSnapshots(listOf(destination, source))
+                timeline.markColdTimelineSyncComplete()
+            }
+            withMountedTimeline(fixture) { model ->
+                compose.waitUntil(timeoutMillis = 10_000) {
+                    model.state.value.pageIndex.bucketPageCounts == listOf(1, 1) &&
+                        model.state.value.pageIndex.loadedAssetPageIndexes.size == 2
+                }
+                runBlocking {
+                    timeline.syncBucketAssets(destination).getOrThrow()
+                    fixture.online = false
+                    assertTrue(timeline.syncBucketAssets(source).isFailure)
+                }
+                compose.waitUntil(timeoutMillis = 10_000) {
+                    model.state.value.pageIndex.bucketPageCounts == listOf(0, 2) &&
+                        model.assetsForRender(source)?.isEmpty() == true &&
+                        model.assetsForRender(destination)?.map { it.id } == listOf("after", "before")
+                }
+                assertEquals(2, model.state.value.pageIndex.totalPages)
+                assertEquals(0, runBlocking { model.getGlobalPhotoIndex("after") })
+                assertEquals(1, runBlocking { model.getGlobalPhotoIndex("before") })
+            }
+        }
+    }
+
+    @Test
+    fun warmMonthCountMismatchOffersLocalRetryAndVerifiedZeroRemainsEmpty() {
+        TimelineUpgradeFixture().use { fixture ->
+            val month = "2026-01"
+            val empty = "2026-02"
+            val refs = runBlocking {
+                fixture.verifyPartialTimeline()
+                fixture.graph.koin.get<TimelineRepository>().markColdTimelineSyncComplete()
+                val dao = fixture.database.timelineDao()
+                val refs = fixture.database.assetDao().getTimelineAssets(month).mapIndexed { index, asset ->
+                    TimelineAssetCrossRef(month, asset.id, index, asset.createdAt)
+                }
+                // The competing ref explains the empty sibling, but not the missing second photo.
+                dao.replaceBucketRefs(empty, listOf(TimelineAssetCrossRef(empty, "after", 0)))
+                dao.replaceBucketRefs(month, refs.take(1))
+                refs
+            }
+            fixture.online = false
+            fixture.reopen()
+            val requests = fixture.bucketRequests
+            withMountedTimeline(fixture) { model ->
+                val failure = "Failed to load. Tap to retry."
+                compose.waitUntil(timeoutMillis = 10_000) {
+                    compose.onAllNodes(hasText(failure)).fetchSemanticsNodes().isNotEmpty()
+                }
+                assertNull(model.assetsForRender(month))
+                assertEquals(2, model.state.value.pageIndex.totalPages)
+                model.loadBucketAssets(empty)
+                compose.waitUntil(timeoutMillis = 5_000) { model.assetsForRender(empty)?.isEmpty() == true }
+                runBlocking { fixture.database.timelineDao().replaceBucketRefs(month, refs) }
+                compose.onNodeWithText(failure).performClick()
+                compose.waitUntil(timeoutMillis = 5_000) {
+                    model.state.value.displayItems.any { it is RowItem } &&
+                        compose.onAllNodes(hasText(failure)).fetchSemanticsNodes().isEmpty()
+                }
+                assertEquals(listOf("after", "before"), model.assetsForRender(month)?.map { it.id })
+                assertEquals(requests, fixture.bucketRequests)
+            }
+        }
+    }
+
+    @Test
+    fun retryResubscribesAfterWarmVerificationReadFails() {
+        TimelineUpgradeFixture().use { fixture ->
+            runBlocking {
+                fixture.verifyPartialTimeline()
+                fixture.graph.koin.get<TimelineRepository>().markColdTimelineSyncComplete()
+            }
+            fixture.online = false
+            fixture.reopen()
+            val requests = fixture.bucketRequests
+            runBlocking {
+                fixture.database.useWriterConnection {
+                    it.execSQL("ALTER TABLE timeline_bucket_snapshots RENAME TO unavailable_snapshots")
+                }
+            }
+            withMountedTimeline(fixture) { model ->
+                compose.waitUntil(timeoutMillis = 10_000) {
+                    model.verificationFailed.value &&
+                        compose.onAllNodes(hasText("Failed to load timeline")).fetchSemanticsNodes().isNotEmpty()
+                }
+                runBlocking {
+                    fixture.database.useWriterConnection {
+                        it.execSQL("ALTER TABLE unavailable_snapshots RENAME TO timeline_bucket_snapshots")
+                    }
+                }
+                compose.onNodeWithText("Retry").performClick()
+                compose.waitUntil(timeoutMillis = 10_000) {
+                    !model.verificationFailed.value && model.state.value.displayItems.any { it is RowItem }
+                }
+                assertEquals(2, model.state.value.pageIndex.totalPages)
+                assertEquals(requests, fixture.bucketRequests)
+            }
+        }
+    }
+
+    @Test
+    fun mosaicIgnoresRowZoomEvenWithLegacyZoomEnabledAndStandardStillPersistsIt() {
+        TimelineUpgradeFixture().use { fixture ->
+            val config = fixture.graph.koin.get<ServerConfigRepository>()
+            val mosaic = ViewConfig(
+                mosaicEnabled = true,
+                cacheMosaicResults = false,
+                disableZoomWhenMosaicEnabled = false
+            )
+            config.setViewConfig(mosaic)
+            fixture.catalog = "[]"
+            withMountedTimeline(fixture) { model ->
+                compose.waitUntil(timeoutMillis = 10_000) {
+                    model.state.value.hasVerifiedCatalog && !model.isBuilding.value
+                }
+                val original = model.state.value.targetRowHeight
+                val bounds = model.state.value.rowHeightBounds
+                val target = if (original == bounds.max) bounds.min else bounds.max
+                compose.runOnIdle {
+                    model.setTargetRowHeight(target)
+                    model.setViewConfig(mosaic.copy(mosaicEnabled = false))
+                }
+                compose.waitUntil(timeoutMillis = 5_000) { !model.state.value.viewConfig.mosaicEnabled }
+                assertEquals(original, model.state.value.targetRowHeight)
+                assertFalse(config.hasTargetRowHeight(RowHeightScope.TIMELINE))
+                compose.runOnIdle { model.setTargetRowHeight(target) }
+                compose.waitUntil(timeoutMillis = 5_000) {
+                    model.state.value.targetRowHeight == target &&
+                        config.hasTargetRowHeight(RowHeightScope.TIMELINE)
+                }
+                assertEquals(target, config.getTargetRowHeight(RowHeightScope.TIMELINE))
             }
         }
     }

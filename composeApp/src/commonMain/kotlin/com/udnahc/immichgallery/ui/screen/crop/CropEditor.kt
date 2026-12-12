@@ -42,30 +42,37 @@ import org.jetbrains.compose.resources.stringResource
 
 @Composable
 internal fun CropEditor(
-    assetId: String,
-    permissions: CropPermissions,
-    tools: CropTools,
-    close: () -> Unit
+    session: CropEditorSession,
+    model: CropEditorViewModel,
+    onRetryTimelineBucket: (() -> Unit)? = null,
+    onClosed: () -> Unit
 ) {
-    var attempt by remember { mutableIntStateOf(0) }
-    val model = remember(assetId, permissions, attempt) { CropEditorViewModel(assetId, permissions, tools) }
+    val tools = LocalCropTools.current?.takeIf { it.permissions == model.permissions }
+    val latestOnClosed by rememberUpdatedState(onClosed)
+    val close: () -> Unit = {
+        if (session.editor === model) {
+            session.close(model)
+            latestOnClosed()
+        }
+    }
     val state = model.state
-    val scope = rememberCoroutineScope()
     val focus = remember { FocusRequester() }
     var editorFocus by remember { mutableStateOf<FocusState?>(null) }
     var pressed by remember { mutableStateOf<Key?>(null) }
-    LaunchedEffect(model) { model.load() }
     val draft = state.draft
     val context = LocalPlatformContext.current
     val environment = thumbnailEnvironment()
-    val loader = environment.loader
-    val published = environment.edits[assetId]?.image
+    val loader = environment.loader.takeIf { tools != null }
+    val published = environment.edits[model.id]?.image
     val accepted = state.result is CropSaveResult.Accepted
     // The write can finish a frame before the shared lookup changes. Never
     // remount the viewer or its prefetcher under the previous cache identity.
-    LaunchedEffect(accepted, published) {
-        if (accepted && published != null && published.revision != draft?.editor?.revision) close()
+    LaunchedEffect(model, accepted, published, loader) {
+        if (accepted && loader != null && published != null && published.session == model.permissions.session &&
+            published.assetId == model.id && published.revision != draft?.editor?.revision
+        ) close()
     }
+    var previewAttempt by remember(model) { mutableIntStateOf(0) }
     var preview by remember(model, loader) { mutableStateOf<Image?>(null) }
     var previewFailed by remember(model, loader) { mutableStateOf(false) }
     val active = LocalAppActive.current
@@ -79,8 +86,9 @@ internal fun CropEditor(
             if (editorFocus?.hasFocus != true) focus.requestFocus()
         }
     }
-    LaunchedEffect(draft?.editor, loader, active) {
+    LaunchedEffect(draft?.editor, loader, active, previewAttempt) {
         if (draft == null || loader == null || !active || preview != null) return@LaunchedEffect
+        previewFailed = false
         val request = ImageRequest.Builder(context).uncachedPreview(draft.editor.previewUrl).build()
         preview = withContext(Dispatchers.IO) {
             (loader.execute(request) as? SuccessResult)?.image?.takeIf { it.width > 0 && it.height > 0 }
@@ -91,7 +99,7 @@ internal fun CropEditor(
     val busy = state.saving || accepted
     val canSave = active && preview != null && draft?.canSave == true && !busy &&
         !state.confirmDiscard && !acceptedWithoutCache
-    val save: () -> Unit = { if (canSave) scope.launch { model.save() } }
+    val save: () -> Unit = { if (canSave && tools != null) session.save(model, tools) }
     val cancel: () -> Unit = {
         if (!busy) {
             if (acceptedWithoutCache) close() else model.dismiss(close)
@@ -136,13 +144,15 @@ internal fun CropEditor(
                     Text(stringResource(if (acceptedWithoutCache) Res.string.back else Res.string.cancel))
                 }
                 Spacer(Modifier.weight(1f))
-                if (busy) CircularProgressIndicator(Modifier.size(Dimens.iconSize))
+                if (busy && onRetryTimelineBucket == null) CircularProgressIndicator(Modifier.size(Dimens.iconSize))
                 Button(onClick = save, enabled = canSave) { Text(stringResource(Res.string.crop_save)) }
             }
             val image = preview
             when {
-                state.unavailable != null || previewFailed -> {
-                    val message = when (state.unavailable) {
+                onRetryTimelineBucket != null || state.unavailable != null || previewFailed -> {
+                    val message = if (onRetryTimelineBucket != null) {
+                        Res.string.error_load_timeline
+                    } else when (state.unavailable) {
                         CropUnavailable.ACCESS -> Res.string.crop_access
                         CropUnavailable.WRONG_OWNER -> Res.string.crop_owner
                         CropUnavailable.UNSUPPORTED_MEDIA -> Res.string.crop_unsupported
@@ -154,7 +164,17 @@ internal fun CropEditor(
                     Column(Modifier.fillMaxSize().padding(Dimens.screenPadding),
                         verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
                         Text(stringResource(message))
-                        TextButton(onClick = { attempt++ }) { Text(stringResource(Res.string.retry)) }
+                        // Retrying the month only restores the viewer source, even after an accepted save.
+                        TextButton(
+                            enabled = onRetryTimelineBucket != null || (tools != null && !busy),
+                            onClick = {
+                                when {
+                                    onRetryTimelineBucket != null -> onRetryTimelineBucket()
+                                    previewFailed -> previewAttempt++
+                                    tools != null -> session.retry(model, tools)
+                                }
+                            }
+                        ) { Text(stringResource(Res.string.retry)) }
                     }
                 }
                 image == null || draft == null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {

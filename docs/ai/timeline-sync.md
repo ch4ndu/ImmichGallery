@@ -19,10 +19,9 @@ without changing the warm-cache network policy.
 - `GetTimelineBucketsUseCase.sync()` refreshes bucket metadata through `TimelineRepository.syncBuckets()`.
 - `SyncAllTimelineAssetsAction` and `LoadBucketAssetsAction` refresh bucket assets through `TimelineRepository.syncBucketAssets(...)`.
 - `TimelineRepository` owns Immich API fetches, Room writes, hidden-asset filtering, edit enrichment, ordered change detection, and sync metadata.
-- `TimelineRepository` also owns persistent Timeline Mosaic invalidation for
-  changed bucket asset writes: it clears assignments, display cache, section
-  geometry, and bucket geometry in the same transaction as the asset/ref write
-  only when the final ordered visible content changed. `TimelineViewModel` owns
+- `TimelineRepository` owns transactional invalidation of assignments,
+  display cache, section geometry and bucket geometry. See the two write paths
+  in [Bucket Asset Sync](#bucket-asset-sync). `TimelineViewModel` owns
   runtime Mosaic invalidation, in-memory bucket publication, sync-time
   precompute, and cache-read scheduling after it observes changed bucket
   results.
@@ -72,8 +71,10 @@ else:
 
 Detached desktop slideshows preserve this policy. Their window-owned loader
 reconciles captured counts and the opening ID with the active session’s verified Room membership through `GetBucketAssetsUseCase`,
-without retaining the Timeline screen or invoking refresh Actions. Missing or
-partial expected rows stay cache-unavailable and require manual refresh; a retry
+without retaining the Timeline screen or invoking refresh Actions. On a transfer,
+remove incoming IDs from earlier cached months before rebuilding page starts. Missing or
+partial expected rows and mismatched fingerprints keep their slots and show
+cache-unavailable guidance until repaired. A retry
 may reread the cache but cannot silently fetch from the server. Presentation and
 window ownership are documented in `media-viewer.md`.
 
@@ -105,10 +106,8 @@ Cold sync runs until the filtered catalog and required content have completed. T
 9. Removed-bucket Mosaic rows are already cleared atomically inside the
    metadata `immediateTransaction` in `TimelineRepository.syncBuckets()` (all
    four Timeline Mosaic artifact tables, chunked by `SQLITE_IN_QUERY_CHUNK_SIZE`)
-   before the fallible asset phase begins. For changed bucket asset syncs,
-   `TimelineRepository` clears persistent Timeline Mosaic artifacts in the same
-   transaction that writes the new asset refs only when the final ordered
-   visible content changed, before returning the changed result.
+   before the fallible asset phase begins. During asset sync, apply the
+   [bucket invalidation rules](#bucket-asset-sync) in the writer transaction.
 10. If Mosaic is disabled or `cacheMosaicResults = false`:
    - skip `PrepareTimelineMosaicCacheAction`;
    - publish successful buckets as cached, not loaded;
@@ -134,6 +133,16 @@ Cold sync runs until the filtered catalog and required content have completed. T
 
 ### Bucket Asset Sync
 
+Validate parallel arrays and stack data before removing trashed entries. Before
+skipping an unchanged write, check for competing month refs. A positive response
+transfers those IDs atomically. Refresh affected counts and ordered fingerprints,
+clear stale Mosaic artifacts and keep verified zero-count sources. For old
+ambiguous duplicates, reconcile snapshots before publication and keep fallback
+refs until an authoritative response establishes membership. Reconcile only
+when the old count and fingerprint establish the complete pre-transfer rows.
+A confirmed payload repairs inconsistent verification even for an empty or
+otherwise unchanged response.
+
 For each bucket:
 
 1. Read ordered Room assets before the fetch.
@@ -155,11 +164,12 @@ For each bucket:
 5. Map the final enriched responses to candidate `AssetEntity` rows and ordered
    `TimelineAssetCrossRef` rows. Skip the write path only when:
    - ordered visible `AssetEntity` fingerprints match;
-   - ordered asset ids match;
+   - ordered asset ids match after resolving any competing month refs;
    - every known-edited asset is already `editsResolved = true` in Room.
 6. If the skip predicate passes:
    - do not upsert assets;
-   - preserve refs and record a missing month verification, including an empty list;
+   - preserve destination refs. Record missing verification for an empty list.
+     Repair a stale count or fingerprint and clear the affected Mosaic artifacts.
    - return `changed = false`.
 7. Otherwise:
    - verify inside the writer transaction that incoming persisted metadata and
@@ -168,8 +178,10 @@ For each bucket:
    - capture full metadata for IDs actually leaving this bucket and upsert final assets;
    - replace refs atomically, then prune captured IDs that no longer have any
      Timeline, Album, or Person reference;
-   - refresh the bucket fingerprint and invalidate its Mosaic artifacts only
-     when the final ordered visible content changed;
+   - refresh the bucket fingerprint. Clear destination Mosaic artifacts only
+     when ordered visible content changes. An unresolved edit can require a
+     full write that repairs verification but preserves identical visible rows
+     and their artifacts.
    - return `changed = orderedAssetsChanged(before, finalCandidates)`.
 
 Removed-bucket metadata writes use the same candidate-only pruning and clear all four Timeline Mosaic artifact tables (chunked by `SQLITE_IN_QUERY_CHUNK_SIZE`) inside their `immediateTransaction` as the sole disk-cleanup owner. Count-changed buckets retain their cached references and metadata until successful asset refresh; no global orphan sweep is performed.
@@ -339,10 +351,9 @@ Manual refresh loops through every current metadata bucket inside `TimelineManua
 1. Removed-bucket Mosaic artifacts are already cleared atomically inside the
    metadata `immediateTransaction` by `TimelineRepository.syncBuckets()` before
    asset requests start.
-2. Call `SyncAllTimelineAssetsAction` for all current buckets. Each bucket that
-   takes the write path may still write assets/refs for bookkeeping self-heal,
-   but it clears persistent Timeline Mosaic artifacts in that same transaction
-   only when final ordered visible content changed.
+2. Call `SyncAllTimelineAssetsAction` for all current buckets. Full replacement
+   clears destination artifacts only for changed ordered content. The shortcut
+   that preserves matching refs also clears them when repairing a stale snapshot.
 3. Retry ordinary failed buckets once; successful siblings still complete when
    another bucket has a compatibility failure.
 4. Compatibility failures carry the partial successful/failed/changed bucket
@@ -351,7 +362,7 @@ Manual refresh loops through every current metadata bucket inside `TimelineManua
    any changed sibling that already committed Room rows also invalidates stale
    in-memory assets, runtime Mosaic state, and layout revisions.
 5. Keep cached rows visible on failure by applying failure state only after the coordinator result returns.
-6. For unchanged buckets, suppress publication and Mosaic work.
+6. For verified no-op buckets, suppress publication and Mosaic work.
 7. The ViewModel clears `isSyncing` when the refresh finishes. Its message
    identifies whether the connection, server response, local cache access or
    Mosaic preparation failed. A successful server refresh can report
@@ -365,7 +376,10 @@ Manual refresh loops through every current metadata bucket inside `TimelineManua
 
 ## No-Op Refresh Contract
 
-A no-op bucket refresh is a successful server fetch whose ordered visible content still matches Room.
+A true no-op requires matching ordered content, consistent verification and
+resolved ownership. The shortcut can repair a stale destination snapshot and
+clear its artifacts with `changed = false`. Full replacement uses the ordered
+content comparison for invalidation. Reconcile sibling months separately.
 
 No-op refresh must not:
 
@@ -386,6 +400,14 @@ No-op refresh may:
 - keep cached rows visible.
 
 ## Failure Rules
+
+- Distinguish a verified zero from a read exception or a mismatched row count.
+  Keep displayed content on failure and expose local Retry for missing grid or
+  pager rows. Restart a failed verification observer on retry. Cache-only retry
+  cannot issue a server refresh.
+- A failed indexed lookup in an open pager preserves its selected ID. Local
+  Retry repeats that lookup even if the projection has not changed. A successful
+  lookup with no match permits selection of a neighboring photo.
 
 - A failed cold sync keeps its completion marker unset. Dismissing the error
   leaves the next Refresh eligible to retry cold sync. Failed startup metadata

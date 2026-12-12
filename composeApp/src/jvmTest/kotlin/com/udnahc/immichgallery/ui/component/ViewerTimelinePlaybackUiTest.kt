@@ -8,13 +8,17 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Text
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.hasAnyDescendant
 import androidx.compose.ui.test.hasContentDescription
@@ -27,19 +31,35 @@ import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performMouseInput
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToIndex
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performKeyInput
 import androidx.compose.ui.test.pressKey
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.unit.dp
+import coil3.ImageLoader
+import coil3.PlatformContext
+import coil3.asImage
+import coil3.decode.DataSource
+import coil3.intercept.Interceptor
+import coil3.request.SuccessResult
 import com.udnahc.immichgallery.data.repository.SessionOperationStamp
 import com.udnahc.immichgallery.domain.model.Asset
+import com.udnahc.immichgallery.domain.model.AssetCrop
+import com.udnahc.immichgallery.domain.model.AssetEditRevision
+import com.udnahc.immichgallery.domain.model.AssetEditState
+import com.udnahc.immichgallery.domain.model.CropChange
+import com.udnahc.immichgallery.domain.model.CropEditorData
+import com.udnahc.immichgallery.domain.model.CropEdits
 import com.udnahc.immichgallery.domain.model.CropPermissions
+import com.udnahc.immichgallery.domain.model.CropSaveResult
 import com.udnahc.immichgallery.domain.model.CropUnavailable
 import com.udnahc.immichgallery.domain.model.CropUnavailableException
 import com.udnahc.immichgallery.ui.screen.crop.CropTools
 import com.udnahc.immichgallery.ui.screen.crop.LocalCropTools
+import com.udnahc.immichgallery.ui.screen.crop.cropEditorSession
+import com.udnahc.immichgallery.domain.model.AssetStack
 import com.udnahc.immichgallery.domain.model.AssetStackLookup
 import com.udnahc.immichgallery.domain.model.SlideshowConfig
 import com.udnahc.immichgallery.domain.model.SlideshowMotion
@@ -55,7 +75,13 @@ import com.udnahc.immichgallery.ui.screen.timeline.TimelinePhotoOverlay
 import com.udnahc.immichgallery.ui.screen.timeline.TimelineState
 import com.udnahc.immichgallery.ui.screen.timeline.timelineSlideshowWindowSource
 import java.util.concurrent.CopyOnWriteArrayList
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import kotlinx.datetime.LocalDate
+import org.jetbrains.skia.Bitmap
 import org.junit.After
 import org.junit.Rule
 import org.junit.Test
@@ -77,6 +103,7 @@ class ViewerTimelinePlaybackUiTest {
     private val revisions = mutableMapOf<String, Int>()
     private val bucketRequests = CopyOnWriteArrayList<String>()
     private val retryRequests = CopyOnWriteArrayList<String>()
+    private val cropHistory = CopyOnWriteArrayList<Pair<String, CropSaveResult?>?>()
     private val returns = CopyOnWriteArrayList<Pair<String?, String?>>()
     private var bucketCount = 0
     private var assetsPerBucket = 1
@@ -334,6 +361,191 @@ class ViewerTimelinePlaybackUiTest {
     }
 
     @Test
+    fun failedOwnershipLookupKeepsThePhotoUntilLocalRetryAndOnlyAbsenceSelectsItsSuccessor() {
+        configureBuckets(count = 4, perBucket = 2)
+        materializeBucket(0)
+        val moved = assetId(0)
+        val sibling = assetId(1)
+        val destination = bucketKey(3)
+        val lookups = CopyOnWriteArrayList<String>()
+        val obsolete = SuspendedLookup()
+        show(resolveVerifiedPage = { id ->
+            lookups.add(id)
+            when (lookups.size) {
+                1 -> obsolete.failWhenReleased()
+                2 -> error("Room lookup unavailable")
+                3 -> 6
+                else -> null
+            }
+        })
+        compose.onNodeWithTag("media:$moved:selected").assertIsDisplayed()
+        compose.runOnIdle {
+            assetsByBucket[bucketKey(0)] = listOf(viewerFixtureAsset(sibling), viewerFixtureAsset("other"))
+            publishProjection()
+        }
+        compose.waitUntil { lookups.size == 1 }
+        compose.runOnIdle {
+            assetsByBucket[bucketKey(1)] = listOf(viewerFixtureAsset(moved), viewerFixtureAsset("second"))
+            publishProjection()
+        }
+        obsolete.releaseAndWait()
+        compose.onNodeWithTag("media:$moved:selected").assertIsDisplayed()
+        compose.onNodeWithText("Asset 3 of 8").assertIsDisplayed()
+        compose.onNodeWithContentDescription("More options").assertIsDisplayed().assertIsEnabled()
+        compose.onNodeWithText("Retry").assertDoesNotExist()
+        compose.runOnIdle {
+            assertTrue(fixture.settledIds.all { it == moved })
+            assertFalse(fixture.presentations.containsKey(sibling))
+            assetsByBucket[bucketKey(1)] = listOf(viewerFixtureAsset("second"), viewerFixtureAsset("replacement"))
+            publishProjection()
+        }
+        compose.waitUntil { compose.onAllNodesWithText("Retry").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithContentDescription("More options").assertDoesNotExist()
+        compose.runOnIdle {
+            assertEquals(listOf(moved, moved), lookups.toList())
+            assertFalse(fixture.presentations.containsKey("second"))
+            assertTrue(fixture.settledIds.all { it == moved })
+            assertFalse(destination in bucketRequests)
+            assertTrue(retryRequests.isEmpty())
+        }
+
+        // No further projection emission precedes the retry.
+        compose.onNodeWithText("Retry").performClick()
+        compose.waitUntil { destination in bucketRequests }
+        compose.runOnIdle {
+            assertEquals(listOf(moved, moved, moved), lookups.toList())
+            assertTrue(fixture.settledIds.all { it == moved })
+            assetsByBucket[destination] = listOf(viewerFixtureAsset(moved), viewerFixtureAsset("next"))
+            publishProjection()
+        }
+        compose.onNodeWithTag("media:$moved:selected").assertIsDisplayed()
+        compose.onNodeWithText("Asset 7 of 8").assertIsDisplayed()
+        compose.runOnIdle {
+            assertFalse(fixture.presentations.containsKey(sibling))
+            assertTrue(retryRequests.isEmpty())
+            assetsByBucket[destination] = listOf(viewerFixtureAsset("next"), viewerFixtureAsset("last"))
+            publishProjection()
+        }
+        compose.waitUntil { fixture.settledIds.lastOrNull() == "next" }
+        compose.onNodeWithTag("media:next:selected").assertIsDisplayed()
+        assertEquals(listOf(moved, moved, moved, moved), lookups.toList())
+    }
+
+    @Test
+    fun nestedStackKeepsItsChildUntilBackRevealsBaseLookupRetry() {
+        configureBuckets(count = 4, perBucket = 2)
+        val base = viewerFixtureAsset(assetId(0), stackCount = 2)
+        val child = viewerFixtureAsset("child")
+        val sibling = viewerFixtureAsset(assetId(1))
+        val destination = bucketKey(3)
+        assetsByBucket[bucketKey(0)] = listOf(base, sibling)
+        publishProjection()
+        val lookup = SuspendedLookup()
+        val lookups = CopyOnWriteArrayList<String>()
+        show(
+            stackLookup = AssetStackLookup.Available(AssetStack("stack", base.id, listOf(base, child))),
+            resolveVerifiedPage = { id ->
+                lookups.add(id)
+                if (lookups.size == 1) lookup.failWhenReleased()
+                6
+            }
+        )
+        selectStackChild()
+
+        compose.runOnIdle {
+            assetsByBucket[bucketKey(0)] = listOf(sibling, viewerFixtureAsset("replacement"))
+            publishProjection()
+        }
+        compose.waitUntil { lookups.size == 1 }
+        compose.onNodeWithTag("media:child:selected").assertIsDisplayed()
+        lookup.releaseAndWait()
+        compose.onNodeWithTag("media:child:selected").assertIsDisplayed()
+        assertEquals(2, fixture.bindings.size)
+        compose.onNodeWithText("Retry").assertDoesNotExist()
+        compose.onNodeWithText("Back").assertDoesNotExist()
+        compose.onNodeWithContentDescription("Back").performClick()
+        compose.onNodeWithTag("media:child:selected").assertDoesNotExist()
+        compose.onNodeWithText("Back").assertIsDisplayed()
+        assertTrue(returns.isEmpty())
+        compose.onNodeWithText("Retry").assertIsDisplayed().performClick()
+        compose.waitUntil { destination in bucketRequests }
+        compose.runOnIdle {
+            assertEquals(listOf(base.id, base.id), lookups.toList())
+            assertFalse(fixture.presentations.containsKey(sibling.id))
+            assertTrue(fixture.settledIds.all { it == base.id })
+            assetsByBucket[destination] = listOf(base, viewerFixtureAsset("next"))
+            publishProjection()
+        }
+        compose.onNodeWithTag("media:${base.id}:selected").assertIsDisplayed()
+        compose.onNodeWithContentDescription("Back").performClick()
+        compose.runOnIdle {
+            assertEquals(listOf<Pair<String?, String?>>(base.id to destination), returns.toList())
+        }
+    }
+
+    @Test
+    fun nestedDateActionReturnsTheSettledBaseAndItsVerifiedUnloadedDestination() {
+        configureBuckets(count = 4, perBucket = 2)
+        val opening = viewerFixtureAsset(assetId(0))
+        val base = viewerFixtureAsset(assetId(1), stackCount = 2)
+        val child = viewerFixtureAsset("child").copy(createdAt = "2026-09-12")
+        val destination = bucketKey(3)
+        val dates = mutableListOf<Triple<LocalDate, String?, String?>>()
+        assetsByBucket[bucketKey(0)] = listOf(opening, base)
+        publishProjection()
+        show(
+            stackLookup = AssetStackLookup.Available(AssetStack("stack", base.id, listOf(base, child))),
+            onShowInTimeline = { date, id, bucket -> dates.add(Triple(date, id, bucket)) },
+            resolveVerifiedPage = { id -> if (id == base.id) 6 else null }
+        )
+        compose.onNodeWithTag("media:${opening.id}:selected").assertIsDisplayed()
+        compose.onRoot().performKeyInput { pressKey(Key.DirectionRight) }
+        compose.onNodeWithTag("media:${base.id}:selected").assertIsDisplayed()
+        compose.waitUntil { fixture.settledIds.lastOrNull() == base.id }
+        selectStackChild()
+        compose.onNodeWithContentDescription("Show photo information").performClick()
+        compose.waitUntil { compose.onAllNodesWithText("Show in Timeline").fetchSemanticsNodes().isNotEmpty() }
+
+        // Keep Info open across the transfer so its action must use the new return target.
+        compose.runOnIdle {
+            assertFalse(destination in bucketRequests)
+            assetsByBucket[bucketKey(0)] = listOf(opening, viewerFixtureAsset("replacement"))
+            publishProjection()
+        }
+        compose.waitUntil { destination in bucketRequests }
+        compose.onNodeWithText("Show in Timeline").performScrollTo().performClick()
+        compose.runOnIdle {
+            assertEquals(Triple(LocalDate(2026, 9, 12), base.id, destination), dates.single())
+            assertTrue(returns.isEmpty())
+        }
+    }
+
+    private fun selectStackChild() {
+        compose.onNodeWithContentDescription("More options").performClick()
+        compose.onNodeWithText("View stack").performClick()
+        compose.waitUntil { fixture.bindings.size == 2 }
+        compose.onNodeWithText("Show thumbnails").performClick()
+        compose.onNodeWithContentDescription("Asset 2 of 2").performClick()
+        compose.onNodeWithTag("media:child:selected").assertIsDisplayed()
+    }
+
+    private inner class SuspendedLookup {
+        private val release = CompletableDeferred<Unit>()
+        private val returned = CompletableDeferred<Unit>()
+
+        suspend fun failWhenReleased(): Nothing {
+            withContext(Dispatchers.Default) { withTimeout(10_000) { release.await() } }
+            returned.complete(Unit)
+            error("Room lookup unavailable")
+        }
+
+        fun releaseAndWait() {
+            compose.runOnIdle { release.complete(Unit) }
+            compose.waitUntil { returned.isCompleted }
+        }
+    }
+
+    @Test
     fun failedLazyBucketRetryUsesTheExplicitRetryPathAndRecoversTheSameSlot() {
         configureBuckets(count = 3)
         bucketStatuses[bucketKey(1)] = SlideshowCandidateStatus.FAILED
@@ -435,6 +647,125 @@ class ViewerTimelinePlaybackUiTest {
     }
 
     @Test
+    fun acceptedCropRetriesOnlyTheFailedMonthAndClosesOnceWhenThePhotoReturns() = withInvalidatedCropSave { result ->
+        val id = assetId(1)
+        val bucket = bucketKey(0)
+        val image = AssetEditRevision(id, "saved", true, SessionOperationStamp(1, 2))
+        val accepted = CropSaveResult.Accepted(AssetEditState(image, null))
+        result.complete(accepted)
+        compose.waitUntil { cropHistory.lastOrNull()?.second == accepted }
+        compose.runOnIdle {
+            bucketStatuses[bucket] = SlideshowCandidateStatus.FAILED
+            publishProjection()
+        }
+        compose.onNodeWithText("Cancel").assertIsNotEnabled()
+        compose.onNodeWithText("Save").assertIsNotEnabled()
+        assertTrue(retryRequests.isEmpty())
+        compose.onNodeWithText("Retry").assertIsDisplayed().assertIsEnabled().performClick()
+        compose.runOnIdle {
+            assertEquals(listOf(bucket), retryRequests.toList())
+            bucketStatuses[bucket] = SlideshowCandidateStatus.LOADING
+            publishProjection()
+        }
+        compose.onNodeWithText("Retry").assertDoesNotExist()
+        compose.onNodeWithText("Save").assertIsNotEnabled()
+        compose.runOnIdle { materializeBucket(0) }
+        compose.waitUntil {
+            cropHistory.lastOrNull() == null &&
+                compose.onAllNodesWithText("Refresh image").fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNodeWithTag("media:$id:selected").assertIsDisplayed()
+        compose.onNodeWithText("Save").assertDoesNotExist()
+        assertEquals(listOf(id to accepted, null), cropHistory.dropWhile { it?.second != accepted })
+        assertTrue(returns.isEmpty())
+    }
+
+    @Test
+    fun cropSurvivesMonthInvalidationAndTransferDuringSaveUntilTheAssetIsRemoved() = withInvalidatedCropSave { result ->
+        compose.runOnIdle { visible = false }
+        compose.onNodeWithText("Save").assertDoesNotExist()
+        compose.runOnIdle {
+            assetsByBucket[bucketKey(0)] = listOf(viewerFixtureAsset(assetId(0)), viewerFixtureAsset("other"))
+            publishProjection()
+            visible = true
+        }
+        compose.onNodeWithText("Cancel").assertIsNotEnabled()
+        compose.runOnIdle {
+            assetsByBucket[bucketKey(1)] = listOf(viewerFixtureAsset(assetId(1)), viewerFixtureAsset(assetId(3)))
+            publishProjection()
+        }
+        result.complete(CropSaveResult.Conflict)
+        val conflict = "The photo has changed. Reopen the editor to see the latest version."
+        compose.waitUntil { compose.onAllNodesWithText(conflict).fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText("100 × 100").assertIsDisplayed()
+        compose.runOnIdle { materializeBucket(1) }
+        compose.onNodeWithText("Save").assertDoesNotExist()
+        compose.onNodeWithContentDescription("More options").assertIsDisplayed()
+    }
+
+    private fun withInvalidatedCropSave(checkResult: (CompletableDeferred<CropSaveResult>) -> Unit) {
+        configureBuckets(count = 2, perBucket = 2)
+        repeat(2) { materializeBucket(it) }
+        val loads = CopyOnWriteArrayList<String>()
+        val writes = CopyOnWriteArrayList<Pair<String, CropChange>>()
+        val edits = mutableStateMapOf<String, AssetEditState>()
+        val result = CompletableDeferred<CropSaveResult>()
+        val tools = CropTools(
+            CropPermissions(SessionOperationStamp(1, 2), "owner", false),
+            load = { id, grants ->
+                loads.add(id)
+                Result.success(CropEditorData(
+                    grants, id, "fixture://preview", 400, 200, null, "photo.jpg", "image/jpeg", "sum",
+                    CropEdits(AssetCrop(100, 50, 200, 100), emptyList()), listOf("crop"), null
+                ))
+            },
+            save = { editor, change ->
+                writes.add(editor.assetId to change)
+                result.await().also { saved ->
+                    if (saved is CropSaveResult.Accepted) edits[editor.assetId] = saved.state
+                }
+            },
+            refresh = { _, _ -> error("Unexpected refresh") }
+        )
+        val loader = ImageLoader.Builder(PlatformContext.INSTANCE).components {
+            add(Interceptor { chain ->
+                val bitmap = Bitmap().apply {
+                    allocN32Pixels(64, 32)
+                    erase(0xff223344.toInt())
+                }
+                SuccessResult(bitmap.asImage(), chain.request, DataSource.MEMORY)
+            })
+        }.memoryCache(null).diskCache(null).build()
+        try {
+            show(initialIndex = 1, cropTools = tools, cropEnvironment = ThumbnailEnvironment(2, loader, edits = edits))
+            compose.onNodeWithContentDescription("More options").performClick()
+            compose.onNodeWithText("Crop").performClick()
+            compose.waitUntil { compose.onAllNodesWithText("Square").fetchSemanticsNodes().isNotEmpty() }
+            compose.onNodeWithText("Square").performClick()
+
+            // Cache eviction precedes the projection emission.
+            compose.runOnIdle { assetsByBucket.remove(bucketKey(0)) }
+            compose.onNodeWithText("Save").assertIsNotEnabled()
+            compose.runOnIdle { publishProjection() }
+            compose.runOnIdle { materializeBucket(0) }
+            compose.waitUntil { compose.onAllNodesWithText("100 × 100").fetchSemanticsNodes().isNotEmpty() }
+            compose.onNodeWithText("Save").assertIsEnabled().performClick()
+            compose.waitUntil { writes.isNotEmpty() }
+            compose.runOnIdle {
+                assetsByBucket.clear()
+                bucketStatuses[bucketKey(0)] = SlideshowCandidateStatus.LOADING
+                publishProjection()
+            }
+            compose.onNodeWithText("Cancel").assertIsNotEnabled()
+            checkResult(result)
+            assertEquals(listOf(assetId(1)), loads.toList())
+            assertEquals(listOf(assetId(1) to CropChange.Select(AssetCrop(150, 50, 100, 100))), writes.toList())
+        } finally {
+            loader.shutdown()
+        }
+    }
+
+    @Test
     fun cropChecksTheSettledTimelinePhotoAndEscapeReturnsWithoutSaving() {
         configureBuckets(count = 2)
         repeat(2) { materializeBucket(it) }
@@ -453,6 +784,9 @@ class ViewerTimelinePlaybackUiTest {
         compose.onNodeWithText("Crop").performClick()
         val message = "Only the owner can crop this photo."
         compose.waitUntil { compose.onAllNodesWithText(message).fetchSemanticsNodes().isNotEmpty() }
+        compose.runOnIdle { visible = false }
+        compose.onNodeWithText(message).assertDoesNotExist()
+        compose.runOnIdle { visible = true }
         compose.onNodeWithText(message).assertIsDisplayed()
         compose.onRoot().performKeyInput { pressKey(Key.Escape) }
         compose.onNodeWithTag("media:timeline-1:selected").assertIsDisplayed()
@@ -463,18 +797,29 @@ class ViewerTimelinePlaybackUiTest {
     private fun show(
         initialIndex: Int = 0,
         config: SlideshowConfig = slideshowConfig(),
-        cropTools: CropTools? = null
+        cropTools: CropTools? = null,
+        cropEnvironment: ThumbnailEnvironment? = null,
+        stackLookup: AssetStackLookup = AssetStackLookup.NoStack,
+        onShowInTimeline: ((LocalDate, String?, String?) -> Unit)? = null,
+        resolveVerifiedPage: (suspend (String) -> Int?)? = null
     ) {
         fixture = ViewerOverlayUiFixture(config, fullscreenSupported = false)
         compose.mainClock.autoAdvance = true
         compose.setContent {
             fixture.Content {
                 if (visible) {
-                    val environment = if (cropTools == null) null else thumbnailEnvironment()
+                    val environment = if (cropTools == null) null else cropEnvironment ?: thumbnailEnvironment()
                     CompositionLocalProvider(
                         LocalCropTools provides cropTools,
                         LocalThumbnailEnvironment provides environment
                     ) {
+                        if (cropEnvironment != null) {
+                            val session = checkNotNull(cropEditorSession())
+                            LaunchedEffect(session) {
+                                snapshotFlow { session.editor?.let { it.id to it.state.result } }
+                                    .collect { cropHistory.add(it) }
+                            }
+                        }
                         Box(Modifier.width(480.dp).height(640.dp)) {
                             TimelinePhotoOverlay(
                                 timelineState = timeline,
@@ -482,8 +827,10 @@ class ViewerTimelinePlaybackUiTest {
                                 apiKey = "fixture-key",
                                 getAssetFileName = { _, fallback -> Result.success(fallback) },
                                 getAssetDetail = { Result.success(viewerFixtureDetail(it)) },
-                                getAssetStack = { Result.success(AssetStackLookup.NoStack) },
+                                getAssetStack = { Result.success(stackLookup) },
                                 assetProvider = { assetsByBucket[it] },
+                                onShowInTimeline = onShowInTimeline,
+                                resolveVerifiedPage = resolveVerifiedPage,
                                 onBucketNeeded = { bucketRequests.add(it) },
                                 onRetryBucket = { retryRequests.add(it) },
                                 onPersonClick = { _, _ -> },

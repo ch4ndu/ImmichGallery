@@ -14,6 +14,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
@@ -35,6 +36,8 @@ import com.udnahc.immichgallery.domain.model.AssetStackAccessException
 import com.udnahc.immichgallery.domain.model.AssetStackLookup
 import com.udnahc.immichgallery.ui.model.StackUiMessage
 import com.udnahc.immichgallery.ui.model.asText
+import com.udnahc.immichgallery.ui.screen.crop.LocalCropTools
+import com.udnahc.immichgallery.ui.screen.crop.LocalCropViewer
 import com.udnahc.immichgallery.ui.theme.Dimens
 import com.udnahc.immichgallery.ui.util.PlatformBackHandler
 import com.udnahc.immichgallery.ui.util.desktopDetailShortcuts
@@ -227,9 +230,10 @@ internal fun shouldConsumeStackSessionStatusPointerChange(isConsumed: Boolean): 
 
 internal class StackSessionController(
     private val scope: CoroutineScope,
-    private var loadAssetStack: suspend (String) -> Result<AssetStackLookup>
+    private var loadAssetStack: suspend (String) -> Result<AssetStackLookup>,
+    initialSession: StackSession.Ready? = null
 ) {
-    var state by mutableStateOf(StackBrowserState())
+    var state by mutableStateOf(StackBrowserState(session = initialSession))
         private set
 
     private var requestJob: Job? = null
@@ -289,10 +293,13 @@ internal class StackSessionController(
 
 @Composable
 internal fun rememberStackSessionController(
-    getAssetStack: suspend (String) -> Result<AssetStackLookup>
+    getAssetStack: suspend (String) -> Result<AssetStackLookup>,
+    initialSession: StackSession.Ready? = null
 ): StackSessionController {
     val scope = rememberCoroutineScope()
-    val controller = remember(scope) { StackSessionController(scope, getAssetStack) }
+    val controller = remember(scope, LocalCropTools.current?.ownerEpoch) {
+        StackSessionController(scope, getAssetStack, initialSession)
+    }
     controller.updateLoader(getAssetStack)
     DisposableEffect(controller) {
         onDispose { controller.close() }
@@ -329,21 +336,24 @@ internal fun StackSessionOverlay(
         is StackSession.Ready -> {
             val edits = LocalThumbnailEnvironment.current?.edits.orEmpty()
             val assets = remember(session.stack.assets, edits) { session.stack.assets.withEditGeometry(edits) }
-            StaticPhotoOverlay(
-                assets = assets,
-                slideshowWindowSource = SlideshowWindowSource.Snapshot(assets.toList()),
-                windowLaunch = windowLaunch,
-                initialIndex = session.stack.initialIndex(session.originAssetId),
-                apiKey = apiKey,
-                getAssetDetail = getAssetDetail,
-                getAssetStack = getAssetStack,
-                stackBrowsingEnabled = false,
-                onPersonClick = onPersonClick,
-                onShowInTimeline = onShowInTimeline?.let { showDate ->
-                    { date, _ -> showDate(date) }
-                },
-                onDismiss = { onDismiss() }
-            )
+            val viewer = LocalCropViewer.current.copy(stack = session)
+            CompositionLocalProvider(LocalCropViewer provides viewer) {
+                StaticPhotoOverlay(
+                    assets = assets,
+                    slideshowWindowSource = SlideshowWindowSource.Snapshot(assets.toList()),
+                    windowLaunch = windowLaunch,
+                    initialIndex = session.stack.initialIndex(session.originAssetId),
+                    apiKey = apiKey,
+                    getAssetDetail = getAssetDetail,
+                    getAssetStack = getAssetStack,
+                    stackBrowsingEnabled = false,
+                    onPersonClick = onPersonClick,
+                    onShowInTimeline = onShowInTimeline?.let { showDate ->
+                        { date, _ -> showDate(date) }
+                    },
+                    onDismiss = { onDismiss() }
+                )
+            }
         }
     }
 }

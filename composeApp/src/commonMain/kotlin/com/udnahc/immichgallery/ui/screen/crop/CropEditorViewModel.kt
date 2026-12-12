@@ -11,17 +11,18 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
 import kotlinx.coroutines.withContext
 
-// Owned by the editor composition, including its load/save coroutines. A
-// nested stack and its covered viewer must never share a draft or a target.
 internal class CropEditorViewModel(
-    private val id: String,
-    private val permissions: CropPermissions,
-    private val tools: CropTools
+    val id: String,
+    val permissions: CropPermissions,
+    val viewer: CropViewer = CropViewer()
 ) {
+    val baseAssetId get() = viewer.stack?.originAssetId ?: id
+
     var state by mutableStateOf(CropEditorState())
         private set
 
-    suspend fun load() {
+    suspend fun load(tools: CropTools) {
+        if (state.draft != null || tools.permissions != permissions) return
         state = CropEditorState()
         val result = withContext(Dispatchers.IO) { tools.load(id, permissions) }
         val data = result.getOrNull()
@@ -53,9 +54,9 @@ internal class CropEditorViewModel(
         state = state.copy(confirmDiscard = false)
     }
 
-    suspend fun save() {
+    suspend fun save(tools: CropTools) {
         val draft = state.draft ?: return
-        if (!draft.canSave || locked) return
+        if (!draft.canSave || locked || tools.permissions != permissions) return
         state = state.copy(saving = true, result = null)
         val result = withContext(Dispatchers.IO) { tools.save(draft.editor, draft.change) }
         state = state.copy(saving = false, result = result)

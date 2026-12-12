@@ -69,6 +69,8 @@ class ViewerTimelineDateRoutingUiTest {
     private val date = LocalDate(2024, 2, 17)
     private lateinit var root: NavHostController
     private lateinit var tabs: NavHostController
+    private var loginConfirmed by mutableStateOf(false)
+    private var protectedCompositions = 0
     private var detailRoute: Any = AlbumDetailRoute("fixture-album")
     private var actionsReady by mutableStateOf(true)
     private var viewerActive by mutableStateOf(false)
@@ -216,7 +218,32 @@ class ViewerTimelineDateRoutingUiTest {
         }
     }
 
-    private fun show() {
+    @Test
+    fun deniedEntryNeverComposesAndLoginCanExplicitlyReopenMain() {
+        val denied = AppStartupState(AppStartupDestination.Login, localNetworkAccessDenied = true)
+        show(startDestination = FavoritesRoute, startup = denied)
+        compose.onNodeWithText("Login").assertIsDisplayed()
+        compose.runOnIdle {
+            assertNull(root.previousBackStackEntry)
+            root.navigate(MainRoute)
+        }
+        compose.onNodeWithText("Login").assertIsDisplayed()
+        compose.runOnIdle {
+            assertEquals(0, protectedCompositions)
+            assertNull(root.previousBackStackEntry)
+        }
+        compose.onNodeWithText("Login").performClick()
+        compose.onNodeWithText("Open detail").assertIsDisplayed()
+        compose.runOnIdle {
+            assertTrue(protectedCompositions > 0)
+            assertNull(root.previousBackStackEntry)
+        }
+    }
+
+    private fun show(
+        startDestination: Any = MainRoute,
+        startup: AppStartupState = AppStartupState(AppStartupDestination.Main)
+    ) {
         compose.setContent {
             val windowOwner = remember { FixtureWindowOwner() }
             DisposableEffect(windowOwner) {
@@ -231,21 +258,35 @@ class ViewerTimelineDateRoutingUiTest {
             ) {
                 MaterialTheme {
                     val rootController = rememberNavController()
+                    val entry by rootController.currentBackStackEntryAsState()
+                    val allowed = rememberGalleryAccess(
+                        rootController, entry, startup.allowsThumbnailAdmission(loginConfirmed)
+                    )
                     SideEffect { root = rootController }
                     NavHost(
                         navController = rootController,
-                        startDestination = MainRoute,
+                        startDestination = startDestination,
                         modifier = Modifier.size(640.dp),
                         enterTransition = { EnterTransition.None },
                         exitTransition = { ExitTransition.None },
                         popEnterTransition = { EnterTransition.None },
                         popExitTransition = { ExitTransition.None }
                     ) {
-                        composable<MainRoute> { MainFixture(rootController) }
-                        composable<AlbumDetailRoute> { DetailFixture(rootController) }
-                        composable<PersonDetailRoute> { DetailFixture(rootController) }
-                        composable<FavoritesRoute> { DetailFixture(rootController) }
-                        composable<MemoriesRoute> { DetailFixture(rootController) }
+                        composable<LoginRoute> {
+                            Button(onClick = {
+                                compose.runOnUiThread {
+                                    loginConfirmed = true
+                                    rootController.navigate(MainRoute) {
+                                        popUpTo<LoginRoute> { inclusive = true }
+                                    }
+                                }
+                            }) { Text("Login") }
+                        }
+                        galleryDestination<MainRoute>(allowed) { MainFixture(rootController) }
+                        galleryDestination<AlbumDetailRoute>(allowed) { DetailFixture(rootController) }
+                        galleryDestination<PersonDetailRoute>(allowed) { DetailFixture(rootController) }
+                        galleryDestination<FavoritesRoute>(allowed) { DetailFixture(rootController) }
+                        galleryDestination<MemoriesRoute>(allowed) { DetailFixture(rootController) }
                     }
                 }
             }
@@ -262,6 +303,7 @@ class ViewerTimelineDateRoutingUiTest {
 
     @Composable
     private fun MainFixture(rootController: NavHostController) {
+        protectedCompositions++
         val tabController = rememberNavController()
         val tabEntry by tabController.currentBackStackEntryAsState()
         SideEffect { tabs = tabController }
@@ -324,6 +366,7 @@ class ViewerTimelineDateRoutingUiTest {
 
     @Composable
     private fun DetailFixture(rootController: NavHostController) {
+        protectedCompositions++
         val epoch = requests.sessionEpoch
         val showDate = {
             compose.runOnUiThread {

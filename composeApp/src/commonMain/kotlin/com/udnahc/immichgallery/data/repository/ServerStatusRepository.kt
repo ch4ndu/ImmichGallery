@@ -10,6 +10,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import org.koin.mp.KoinPlatformTools
 import org.koin.mp.Lockable
@@ -27,7 +28,7 @@ class ServerStatusRepository(
         KoinPlatformTools.synchronized(monitorLock) {
             if (monitoringJob?.isActive != true) {
                 monitoringJob = scope.launch(Dispatchers.IO) {
-                    val job = coroutineContext[Job]
+                    val job = coroutineContext.job
                     while (true) {
                         val online = try {
                             apiService.ping()
@@ -38,7 +39,7 @@ class ServerStatusRepository(
                             false
                         }
                         KoinPlatformTools.synchronized(monitorLock) {
-                            if (monitoringJob === job) _isOnline.value = online
+                            if (monitoringJob === job && job.isActive) _isOnline.value = online
                         }
                         delay(PING_INTERVAL_MS)
                     }
@@ -47,11 +48,16 @@ class ServerStatusRepository(
         }
     }
 
-    fun stopMonitoring() {
+    fun pauseMonitoring() = cancelMonitoring(resetStatus = false)
+
+    fun stopMonitoring() = cancelMonitoring(resetStatus = true)
+
+    private fun cancelMonitoring(resetStatus: Boolean) {
         KoinPlatformTools.synchronized(monitorLock) {
-            monitoringJob?.cancel()
+            val previous = monitoringJob
             monitoringJob = null
-            _isOnline.value = false
+            previous?.cancel()
+            if (resetStatus) _isOnline.value = false
         }
     }
 

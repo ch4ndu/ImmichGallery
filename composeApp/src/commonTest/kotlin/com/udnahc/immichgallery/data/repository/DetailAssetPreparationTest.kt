@@ -8,8 +8,36 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
+import kotlinx.coroutines.test.runTest
 
 class DetailAssetPreparationTest {
+    @Test
+    fun pickerListRequestWaitsForThePriorFetchAndCommit() = runTest {
+        val session = SessionStateRepository()
+        val requests = DetailSyncRequests(session)
+        val releaseFirst = CompletableDeferred<Unit>()
+        var listing = "cached"
+        val first = async(start = CoroutineStart.UNDISPATCHED) {
+            requests.syncList { token ->
+                releaseFirst.await()
+                session.withCommit(token) { listing = "first" }
+            }
+        }
+        val picker = async(start = CoroutineStart.UNDISPATCHED) {
+            requests.syncList { token ->
+                val previous = listing
+                session.withCommit(token) { listing = "picker after $previous" }
+            }
+        }
+        releaseFirst.complete(Unit)
+        first.await().getOrThrow()
+        picker.await().getOrThrow()
+        assertEquals("picker after first", listing)
+    }
+
     @Test
     fun supportedRawResponsesKeepSparseSortOrders() {
         val responses = listOf(

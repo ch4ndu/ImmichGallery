@@ -48,6 +48,7 @@ import com.udnahc.immichgallery.domain.usecase.search.SearchAssetsUseCase
 import com.udnahc.immichgallery.domain.usecase.settings.GetTargetRowHeightUseCase
 import com.udnahc.immichgallery.ui.model.SearchUiMessage
 import com.udnahc.immichgallery.ui.util.PhotoGridLayoutRunner
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
@@ -197,8 +198,6 @@ class SearchViewModel internal constructor(
     private var tagJob: Job? = null
     private val suggestionJobs = mutableMapOf<SearchSuggestionType, Job>()
     private val suggestionCache = MutableStateFlow<Map<SearchSuggestionRequest, List<SearchSuggestion>>>(emptyMap())
-    private var hasOpenedPeopleOptions = false
-    private var hasOpenedAlbumOptions = false
     private var hasOpenedTagOptions = false
 
     internal fun observeEdits(revisions: Flow<Map<String, AssetEditState>>) {
@@ -302,23 +301,23 @@ class SearchViewModel internal constructor(
     }
 
     fun openPeopleOptions() {
-        if (hasOpenedPeopleOptions) return
-        hasOpenedPeopleOptions = true
-        syncPeopleOptions()
+        val previous = peopleSyncJob
+        if (previous == null || previous.isCancelled) retryPeopleOptions()
     }
 
     fun retryPeopleOptions() {
-        syncPeopleOptions()
+        if (peopleSyncJob?.isCompleted == false) return
+        peopleSyncJob = syncEntityOptions(syncPeople, SearchState::peopleOptions) { copy(peopleOptions = it) }
     }
 
     fun openAlbumOptions() {
-        if (hasOpenedAlbumOptions) return
-        hasOpenedAlbumOptions = true
-        syncAlbumOptions()
+        val previous = albumSyncJob
+        if (previous == null || previous.isCancelled) retryAlbumOptions()
     }
 
     fun retryAlbumOptions() {
-        syncAlbumOptions()
+        if (albumSyncJob?.isCompleted == false) return
+        albumSyncJob = syncEntityOptions(syncAlbums, SearchState::albumOptions) { copy(albumOptions = it) }
     }
 
     fun openTagOptions() {
@@ -537,61 +536,35 @@ class SearchViewModel internal constructor(
         }
     }
 
-    private fun syncPeopleOptions() {
-        if (peopleSyncJob?.isActive == true) return
-        val previous = _state.value.peopleOptions.valueOrNull()
-        _state.update { it.copy(peopleOptions = SearchLoadState.Loading(previous)) }
-        peopleSyncJob = viewModelScope.launch(searchDispatcher) {
-            syncPeople().fold(
-                onSuccess = {
-                    _state.update { current ->
-                        current.copy(
-                            peopleOptions = SearchLoadState.Content(
-                                current.peopleOptions.valueOrNull().orEmpty()
-                            )
-                        )
-                    }
-                },
-                onFailure = { error ->
-                    log.e { "Failed to sync Search people options" }
-                    _state.update { current ->
-                        current.copy(
-                            peopleOptions = SearchLoadState.Error(
-                                current.peopleOptions.valueOrNull()
-                            )
-                        )
-                    }
+    // The session cancels and joins this job. Keep retries gated through
+    // cancellation cleanup so it cannot clear a newer attempt's loading state.
+    private fun <T> syncEntityOptions(
+        sync: suspend () -> Result<Unit>,
+        options: (SearchState) -> SearchLoadState<List<T>>,
+        publish: SearchState.(SearchLoadState<List<T>>) -> SearchState
+    ): Job {
+        _state.update { it.publish(SearchLoadState.Loading(options(it).valueOrNull())) }
+        return viewModelScope.launch(searchDispatcher) {
+            val result = try {
+                sync().also {
+                    ensureActive()
+                    val error = it.exceptionOrNull()
+                    if (error is CancellationException) throw error
                 }
-            )
-        }
-    }
-
-    private fun syncAlbumOptions() {
-        if (albumSyncJob?.isActive == true) return
-        val previous = _state.value.albumOptions.valueOrNull()
-        _state.update { it.copy(albumOptions = SearchLoadState.Loading(previous)) }
-        albumSyncJob = viewModelScope.launch(searchDispatcher) {
-            syncAlbums().fold(
-                onSuccess = {
-                    _state.update { current ->
-                        current.copy(
-                            albumOptions = SearchLoadState.Content(
-                                current.albumOptions.valueOrNull().orEmpty()
-                            )
-                        )
-                    }
-                },
-                onFailure = { error ->
-                    log.e { "Failed to sync Search album options" }
-                    _state.update { current ->
-                        current.copy(
-                            albumOptions = SearchLoadState.Error(
-                                current.albumOptions.valueOrNull()
-                            )
-                        )
-                    }
+            } catch (cancelled: CancellationException) {
+                _state.update { current ->
+                    val cached = options(current).valueOrNull()
+                    current.publish(if (cached == null) SearchLoadState.Idle else SearchLoadState.Content(cached))
                 }
-            )
+                throw cancelled
+            }
+            if (result.isFailure) log.e { "Failed to sync Search picker options" }
+            _state.update { current ->
+                val cached = options(current).valueOrNull()
+                current.publish(
+                    if (result.isSuccess) SearchLoadState.Content(cached.orEmpty()) else SearchLoadState.Error(cached)
+                )
+            }
         }
     }
 

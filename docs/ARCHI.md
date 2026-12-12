@@ -198,7 +198,8 @@ classified as local. iOS declares local-network usage and permits local-network
 HTTP through ATS. JVM has no platform permission gate.
 
 `MainScreenViewModel` owns server reachability monitoring and logout. Monitoring
-runs only while Main is composed and the platform lifecycle is active. Logout
+runs only while Main is composed and the platform lifecycle is active. Pausing
+keeps the last ping result and session cleanup clears it. Logout
 completion remains in Main's state until navigation removes that owner, so
 temporary collector absence cannot lose the transition. Root navigation is
 blocked during cleanup and after completion. Logout

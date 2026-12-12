@@ -13,7 +13,9 @@ internal class CropTools(
     val permissions: CropPermissions?,
     val load: suspend (String, CropPermissions) -> Result<CropEditorData>,
     val save: suspend (CropEditorData, CropChange) -> CropSaveResult,
-    val refresh: suspend (AssetEditRevision, suspend (String) -> Boolean) -> Boolean
+    val refresh: suspend (AssetEditRevision, suspend (String) -> Boolean) -> Boolean,
+    val ownerEpoch: Long? = permissions?.session?.ownerEpoch,
+    val permissionsPending: Boolean = false
 )
 
 internal val LocalCropTools = compositionLocalOf<CropTools?> { null }

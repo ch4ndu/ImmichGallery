@@ -95,6 +95,14 @@ internal data class MemoryOverlaySourceIdentity(
     val owners: List<MemoryOverlayOwnerSource>
 )
 
+internal data class MemoryCoverTransition(
+    val memoryId: String?,
+    val transitionAssetId: String?,
+    val hiddenAssetId: String?
+) {
+    fun forMemory(id: String): MemoryCoverTransition? = takeIf { id == memoryId }
+}
+
 internal sealed interface MemoryOverlaySourceResolution {
     data class Found(
         val memoryId: String,
@@ -155,7 +163,7 @@ private fun MemoriesForDate(
     onShowInTimeline: ((LocalDate) -> Unit)?
 ) {
     var restoredMemoryId by rememberSaveable { mutableStateOf<String?>(null) }
-    val preferredMemoryId = state.selectedMemoryId ?: restoredMemoryId
+    val preferredMemoryId = restoredMemoryId ?: state.selectedMemoryId
     val selectedMemory = state.memories.firstOrNull { it.id == preferredMemoryId }
     val overlaySource = MemoryOverlaySourceIdentity(
         requestGeneration = state.activeRequestGeneration,
@@ -194,8 +202,7 @@ private fun MemoriesForDate(
         content = { _, transitionAssetId, hiddenAssetId, onPhotoClick ->
             MemoriesContent(
                 state = state,
-                transitionAssetId = transitionAssetId,
-                hiddenAssetId = hiddenAssetId,
+                coverTransition = MemoryCoverTransition(preferredMemoryId, transitionAssetId, hiddenAssetId),
                 onMemoryClick = { memory ->
                     restoredMemoryId = memory.id
                     viewModel.selectMemory(memory.id)
@@ -322,8 +329,7 @@ private fun MemoriesDateBar(date: LocalDate, onSelect: (LocalDate) -> Unit) {
 @Composable
 private fun MemoriesContent(
     state: MemoriesState,
-    transitionAssetId: String?,
-    hiddenAssetId: String?,
+    coverTransition: MemoryCoverTransition,
     onMemoryClick: (Memory) -> Unit,
     onRetry: () -> Unit,
     sharedTransitionScope: SharedTransitionScope?
@@ -368,12 +374,13 @@ private fun MemoriesContent(
                     verticalArrangement = Arrangement.spacedBy(Dimens.largeSpacing)
                 ) {
                     items(state.memories, key = Memory::id) { memory ->
+                        val transition = coverTransition.forMemory(memory.id)
                         MemoryCard(
                             memory = memory,
                             onClick = { onMemoryClick(memory) },
                             sharedTransitionScope = sharedTransitionScope,
-                            transitionAssetId = transitionAssetId,
-                            hiddenAssetId = hiddenAssetId
+                            transitionAssetId = transition?.transitionAssetId,
+                            hiddenAssetId = transition?.hiddenAssetId
                         )
                     }
                 }

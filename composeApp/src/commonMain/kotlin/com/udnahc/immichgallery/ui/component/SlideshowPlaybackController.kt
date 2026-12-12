@@ -68,6 +68,7 @@ internal class SlideshowPlaybackController(
     private var pendingSlot: SlideshowSlot? = null
     private var pendingTarget: SlideshowTarget? = null
     private var pendingBackward = false
+    private var awaitingBucketChange = false
     private var requestedBuckets = mutableSetOf<String>()
     private var consecutiveFailures = 0
     private var environmentActive = true
@@ -78,6 +79,8 @@ internal class SlideshowPlaybackController(
     private var closed = false
     private var pauseAtEnd = false
     private var heldAtEnd = false
+
+    val needsTicks: Boolean get() = session != null && environmentActive && !pausedState && !awaitingBucketChange
 
     fun updateSource(supplier: () -> List<SlideshowSourceItem>) {
         if (closed) return
@@ -104,21 +107,31 @@ internal class SlideshowPlaybackController(
         if (changed) {
             requestedBuckets.clear()
             pendingTarget = null
-            pendingSlot = pendingSlot?.takeIf { slot -> items.any { it.slot == slot } } ?: order.current?.slot ?: items.first().slot
+            pendingSlot = pendingSlot?.takeIf { order.pageOf(it) != null } ?: order.current?.slot ?: items.first().slot
         }
-        val currentSlot = pendingSlot ?: order.current?.slot
-        val item = source.firstOrNull { it.slot == currentSlot }
+        val currentSlot = pendingSlot ?: order.current?.slot ?: return
+        val page = order.pageOf(currentSlot) ?: return
+        val item = source[page]
         val request = timing.request
-        if (state.value.failure != null && item?.asset == null &&
-            item?.status in listOf(SlideshowCandidateStatus.FAILED, SlideshowCandidateStatus.CACHE_UNAVAILABLE)) {
+        if (!changed && state.value.failure != null && request?.slot == currentSlot && item.asset == null) {
+            when (item.status) {
+                SlideshowCandidateStatus.CACHE_UNAVAILABLE ->
+                    mutableState.value = state.value.copy(failure = SlideshowFailure.MANUAL_REFRESH, canRetry = false)
+                SlideshowCandidateStatus.FAILED ->
+                    mutableState.value = state.value.copy(failure = SlideshowFailure.BUCKET, canRetry = true)
+                else -> if (awaitingBucketChange) {
+                    timing.restartWatchdog(nowMillis())
+                    mutableState.value = state.value.copy(failure = null, canRetry = false)
+                }
+            }
+            if (item.status != SlideshowCandidateStatus.FAILED) awaitingBucketChange = false
             publish()
             return
         }
-        if (pendingSlot != null || item?.asset?.id != request?.assetId || item?.asset?.let(::mediaKey) != request?.mediaKey) {
+        if (pendingSlot != null || item.asset?.id != request?.assetId || item.asset?.let(::mediaKey) != request?.mediaKey) {
             pendingSlot = currentSlot
-            resolvePending()
+            resolvePending(force = changed)
         } else {
-            val page = source.indexOfFirst { it.slot == currentSlot }
             if (changed || page != state.value.page) {
                 navigationId += 1
                 timing.setTransitionComplete(false, nowMillis())
@@ -150,6 +163,7 @@ internal class SlideshowPlaybackController(
     fun stop() {
         timing.setState(com.udnahc.immichgallery.domain.model.SlideshowPlaybackState.STOPPED, nowMillis())
         session = null
+        awaitingBucketChange = false
         pauseAtEnd = false
         heldAtEnd = false
         source = emptyList()
@@ -171,39 +185,57 @@ internal class SlideshowPlaybackController(
     // Timer and media completion are playback events, not user interaction.
     private fun advance() {
         val order = session ?: return
+        val failedSlot = timing.request?.slot
+        if (state.value.failure != null &&
+            (order.eligibleCount <= 1 || source.none { it.slot != failedSlot && !skipVideo(it) })) {
+            // Keep the failed request and its Retry action until a real replacement arrives.
+            timing.setState(com.udnahc.immichgallery.domain.model.SlideshowPlaybackState.PAUSED, nowMillis())
+            publish()
+            return
+        }
         if (currentVisitEnded) {
             timing.setState(com.udnahc.immichgallery.domain.model.SlideshowPlaybackState.RUNNING, nowMillis())
         }
-        pendingBackward = false
-        if (state.value.failure != null) pendingSlot?.let(order::exclude)
-        pendingTarget = order.upcoming()
-        pendingSlot = pendingTarget?.slot
-        if (pendingSlot == null) pauseWith(noCandidateFailure()) else resolvePending()
+        navigate(order, backward = false)
     }
 
     fun previous() {
         val order = session ?: return
         interact()
-        val previous = order.previousTarget() ?: return
-        pendingBackward = true
-        pendingTarget = previous
-        pendingSlot = previous.slot
-        resolvePending()
+        navigate(order, backward = true)
+    }
+
+    private fun navigate(order: SlideshowSession, backward: Boolean) {
+        val current = order.current?.slot
+        val loading = pendingSlot?.takeUnless { it == current }
+        // Reversing a pending move returns to the last visit. Continuing moves past the reservation.
+        val returning = loading != null && current != null && pendingBackward != backward
+        pendingTarget = when {
+            returning -> null
+            backward -> order.previousTarget(before = loading) ?: return
+            loading != null -> order.nextAfter(loading)
+            else -> order.upcoming()
+        }
+        pendingBackward = backward
+        pendingSlot = if (returning) current else pendingTarget?.slot
+        if (pendingSlot == null) pauseWith(noCandidateFailure()) else resolvePending()
     }
 
     fun retry() {
         if (!state.value.canRetry) return
         val slot = pendingSlot ?: session?.current?.slot ?: return
+        val page = session?.pageOf(slot) ?: return
+        val item = source[page]
         interact()
-        mutableState.value = state.value.copy(failure = null, canRetry = false)
         timing.setState(com.udnahc.immichgallery.domain.model.SlideshowPlaybackState.RUNNING, nowMillis())
-        if (slot is SlideshowSlot.BucketOffset && source.firstOrNull { it.slot == slot }?.asset == null) {
+        pendingSlot = slot
+        if (slot is SlideshowSlot.BucketOffset && item.asset == null) {
             requestedBuckets += slot.timeBucket
+            // A repeated cached failure may produce no StateFlow emission, even for Loading.
+            beginRequest(item, page, retainBucketFailure = item.status == SlideshowCandidateStatus.FAILED)
+            publish()
             requestBucket(slot.timeBucket, true)
-            pendingSlot = slot
-            beginRequest(source.firstOrNull { it.slot == slot } ?: return)
         } else {
-            pendingSlot = slot
             resolvePending(force = true)
         }
     }
@@ -255,7 +287,13 @@ internal class SlideshowPlaybackController(
     }
 
     fun mediaEvent(request: SlideshowMediaRequest, event: SlideshowMediaEvent) {
-        if (closed || !timing.isCurrent(request) || state.value.failure != null) return
+        if (closed || !timing.isCurrent(request) || request.assetId == null) return
+        val failure = state.value.failure
+        if (failure != null) {
+            val canRecover = failure == SlideshowFailure.TIMEOUT && (event == SlideshowMediaEvent.ImageReady ||
+                    event is SlideshowMediaEvent.Progress || event == SlideshowMediaEvent.Completed)
+            if (!canRecover) return
+        }
         val now = nowMillis()
         val success = when (event) {
             SlideshowMediaEvent.ImageReady -> timing.onImageReady(request, now)
@@ -268,14 +306,17 @@ internal class SlideshowPlaybackController(
                 false
             }
         }
-        if (success) consecutiveFailures = 0
+        if (success) {
+            consecutiveFailures = 0
+            if (failure != null) mutableState.value = state.value.copy(failure = null, canRetry = false)
+        }
         publish()
     }
 
     fun tick() {
         val config = state.value.config ?: return
         val now = nowMillis()
-        if (environmentActive && !pausedState) {
+        if (needsTicks) {
             if (state.value.failure != null) {
                 if (failureClock.elapsedMillis(now) >= FAILURE_VISIBLE_MILLIS) {
                     if (pauseAtEnd) timing.setState(com.udnahc.immichgallery.domain.model.SlideshowPlaybackState.PAUSED, now)
@@ -299,8 +340,9 @@ internal class SlideshowPlaybackController(
         val order = session ?: return
         repeat(source.size.coerceAtLeast(1)) {
             val slot = pendingSlot ?: return
-            val item = source.firstOrNull { it.slot == slot } ?: return pauseWith(SlideshowFailure.EMPTY)
-            if (state.value.config?.videoPolicy == SlideshowVideoPolicy.SKIP && item.asset?.type == AssetType.VIDEO) {
+            val page = order.pageOf(slot) ?: return pauseWith(SlideshowFailure.EMPTY)
+            val item = source[page]
+            if (skipVideo(item)) {
                 order.exclude(slot)
                 pendingTarget = if (pendingBackward) order.previousTarget(before = slot) else order.upcoming()
                 pendingSlot = pendingTarget?.slot ?: order.current?.slot.takeIf { pendingBackward }
@@ -316,7 +358,7 @@ internal class SlideshowPlaybackController(
                     pendingTarget = null
                 }
                 if (force || state.value.request == null || timing.request?.slot != slot || timing.request?.mediaKey != mediaKey(item.asset) || state.value.failure != null || item.asset != null) {
-                    beginRequest(item)
+                    beginRequest(item, page)
                 }
                 when (item.status) {
                     SlideshowCandidateStatus.FAILED -> fail(SlideshowFailure.BUCKET)
@@ -332,7 +374,8 @@ internal class SlideshowPlaybackController(
         pauseWith(noCandidateFailure())
     }
 
-    private fun beginRequest(item: SlideshowSourceItem) {
+    private fun beginRequest(item: SlideshowSourceItem, page: Int, retainBucketFailure: Boolean = false) {
+        awaitingBucketChange = retainBucketFailure
         heldAtEnd = false
         val now = nowMillis()
         val previous = state.value
@@ -349,9 +392,10 @@ internal class SlideshowPlaybackController(
         fallbackUsed = false
         navigationId += 1
         mutableState.value = state.value.copy(request = request, asset = item.asset,
-            page = source.indexOf(item), navigationId = navigationId, transitioning = true,
-            failure = null, canRetry = false, ready = false, motionProgress = 0f,
-            outgoingStill = outgoingStill)
+            page = page, navigationId = navigationId, transitioning = true,
+            failure = if (retainBucketFailure) SlideshowFailure.BUCKET else null,
+            canRetry = retainBucketFailure, ready = false, motionProgress = 0f,
+            outgoingStill = outgoingStill, upcomingAsset = null)
     }
 
     private fun prepareUpcoming() {
@@ -359,8 +403,8 @@ internal class SlideshowPlaybackController(
         val order = session ?: return
         repeat(source.size) {
             val target = order.upcoming() ?: return
-            val item = source.firstOrNull { it.slot == target.slot } ?: return
-            if (state.value.config?.videoPolicy == SlideshowVideoPolicy.SKIP && item.asset?.type == AssetType.VIDEO) {
+            val item = order.page(target)?.let(source::get) ?: return
+            if (skipVideo(item)) {
                 order.exclude(item.slot)
             } else {
                 if (item.status == SlideshowCandidateStatus.UNRESOLVED) needBucket(item)
@@ -370,6 +414,9 @@ internal class SlideshowPlaybackController(
         }
         mutableState.value = state.value.copy(upcomingAsset = null)
     }
+
+    private fun skipVideo(item: SlideshowSourceItem): Boolean =
+        state.value.config?.videoPolicy == SlideshowVideoPolicy.SKIP && item.asset?.type == AssetType.VIDEO
 
     private fun needBucket(item: SlideshowSourceItem) {
         val slot = item.slot as? SlideshowSlot.BucketOffset ?: return
@@ -396,7 +443,7 @@ internal class SlideshowPlaybackController(
     private val pausedState get() = timing.state != com.udnahc.immichgallery.domain.model.SlideshowPlaybackState.RUNNING
     private fun noCandidateFailure(): SlideshowFailure = when {
         source.isEmpty() -> SlideshowFailure.EMPTY
-        source.all { it.asset?.type == AssetType.VIDEO } -> SlideshowFailure.ALL_VIDEOS
+        session?.eligibleCount == 0 -> SlideshowFailure.ALL_VIDEOS
         else -> state.value.failure ?: SlideshowFailure.MEDIA
     }
     private fun mediaKey(asset: Asset?): String = when {
@@ -408,9 +455,14 @@ internal class SlideshowPlaybackController(
     private fun publish() {
         val config = state.value.config ?: return
         val active = environmentActive && !pausedState && state.value.failure == null
+        val order = session ?: return
+        val canReturn = pendingSlot != null && when (order.order) {
+            SlideshowOrder.SEQUENTIAL -> order.eligibleCount > 1
+            SlideshowOrder.RANDOM -> !pendingBackward && order.current != null && pendingSlot != order.current?.slot
+        }
         mutableState.value = state.value.copy(paused = pausedState, ready = timing.ready,
             playMedia = active && !state.value.transitioning, keepAwake = active && timing.ready && !state.value.transitioning,
-            motionProgress = timing.motionProgress(config, nowMillis()), canGoPrevious = session?.canGoPrevious == true,
+            motionProgress = timing.motionProgress(config, nowMillis()), canGoPrevious = canReturn || order.canGoPrevious,
             controlsVisible = state.value.controlsVisible || pausedState || state.value.failure != null)
     }
 }

@@ -94,7 +94,7 @@ publish rough partial Mosaic output.
 Zoom behavior is shared:
 
 - row-packing mode supports pinch and desktop wheel zoom;
-- Mosaic mode disables zoom when `disableZoomWhenMosaicEnabled` is true or when `cacheMosaicResults` is true;
+- Mosaic always ignores row-height zoom and preserves the standard layout preference.
 - measured width and viewport height flow back to the coordinator so row bounds and Mosaic cell size are derived from actual layout.
 
 Full Album/Person sync results may carry `completeAssets`, an independently
@@ -129,6 +129,10 @@ Person Detail owns:
 - duplicate load-more guards and sync-in-progress snackbar;
 - `DetailMosaicCacheOwnerType.PERSON`;
 - persistent Mosaic cache eligibility only when the full owner is known (`hasMore == false`).
+
+A non-advancing continuation clears `nextPage` but keeps `hasMore` true. Stop
+automatic loading and keep viewer traversal and persistent layouts incomplete.
+Only confirmed exhaustion establishes a complete owner.
 
 Both ViewModels expose the same layout callbacks:
 
@@ -219,7 +223,8 @@ Album and Person load-more rules:
 - require a positive numeric token that moves strictly forward and has not
   already been consumed; malformed, equal, backward, cyclic, or schema-overflow
   tokens fail the sync before Room writes and clear the screen's rejected cursor
-  (`hasMore=false`, `nextPage=null`) so automatic pagination cannot retry it;
+  (`hasMore=true`, `nextPage=null`) so automatic pagination stops without
+  certifying completion.
 - preserve the current cursor after a transient page failure so the explicit
   retry path remains available;
 - after a successful terminal page or full sync, read and publish the new detail `lastSyncedAt` from Room;
@@ -240,11 +245,10 @@ start/end and per-item raw ordinals fit the current Room `Int sortOrder` schema;
 otherwise the response is treated as an API compatibility failure and the
 previous refs remain intact.
 
-The footer appears only while `hasMore` is true. It displays a **Load more** button while idle and the existing progress indicator while loading. Automatic pagination is eligible only after the list can scroll backward, the user is near the end, and no request is active; this prevents a short first page or placeholder layout from starting a request. The automatic trigger attempts each owner/server-page token once, so a failed token is not retried repeatedly by the same near-end viewport condition. The explicit button remains available for short or unscrollable first pages and is the retry bypass for a still-current token.
+The footer requires both `hasMore` and a valid `nextPage`. It displays a **Load more** button while idle and the existing progress indicator while loading. Automatic pagination is eligible only after the list can scroll backward, the user is near the end, and no request is active; this prevents a short first page or placeholder layout from starting a request. The automatic trigger attempts each owner/server-page token once, so a failed token is not retried repeatedly by the same near-end viewport condition. The explicit button remains available for short or unscrollable first pages and is the retry bypass for a still-current token.
 
 Opened-owner sync is separate from Mosaic settings. Sync can change the ordered
-asset list, which may invalidate layout, but sync does not decide whether
-Mosaic, Mosaic cache results, families, columns, or zoom behavior are enabled.
+asset list, which may invalidate layout, but sync does not decide whether to enable Mosaic or caching, or which families and columns to use.
 Those choices come from persisted `ViewConfig` and the Mosaic settings dialog.
 
 ## Layout Coordinator
@@ -307,7 +311,7 @@ Settings owned by `ViewConfig`:
 - `mosaicFamilies`: chooses which Mosaic template families the engine may use.
 - `mosaicColumnCount`: fixes Mosaic cell count and therefore cell height.
 - `cacheMosaicResults`: chooses persistent artifact usage and blocking apply behavior.
-- `disableZoomWhenMosaicEnabled`: disables row-height zoom while Mosaic is enabled.
+- `disableZoomWhenMosaicEnabled` remains readable for settings compatibility only.
 
 Apply behavior:
 

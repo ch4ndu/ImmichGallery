@@ -27,11 +27,14 @@ import java.nio.file.Files
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
 import kotlinx.coroutines.Job
@@ -41,6 +44,131 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
 
 class PeopleRepositoryJvmTest {
+    @Test
+    fun removedPersonCannotBeRestoredByAPageOrFullRefreshEvenAfterReAdd() = runTest {
+        for (fullRefresh in listOf(false, true)) {
+            val resolving = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            var listed = emptyList<String>()
+            val engine = MockEngine { request ->
+                val body = when (request.url.encodedPath) {
+                    "/api/people" -> peoplePage(listed, listed.size, 0, false)
+                    "/api/search/metadata" -> """{"assets":{"items":[{
+                        "id":"late","isEdited":true,"exifInfo":{"exifImageWidth":400,"exifImageHeight":200}
+                    }]}}"""
+                    "/api/assets/late/edits" -> {
+                        resolving.complete(Unit)
+                        release.await()
+                        """{"edits":[]}"""
+                    }
+                    else -> error("Unexpected request")
+                }
+                respond(body, headers = jsonHeaders)
+            }
+            withRepository(engine) {
+                seedPeople("removed")
+                seedPersonRefs("removed", listOf("cached" to 0))
+                val pending = async {
+                    if (fullRefresh) repository.syncAllPersonAssets("removed")
+                    else repository.syncPersonAssetsPage("removed", 1)
+                }
+                resolving.await()
+                try {
+                    repository.syncPeople().getOrThrow()
+                    if (fullRefresh) {
+                        listed = listOf("removed")
+                        repository.syncPeople().getOrThrow()
+                    }
+                } finally {
+                    release.complete(Unit)
+                }
+                assertFailsWith<CancellationException> { pending.await() }
+                assertNull(repository.getPersonDetailLastSyncedAt("removed"))
+                assertTrue(database.personDao().getPersonAssetRefOrders("removed").isEmpty())
+                assertTrue(database.assetDao().getAssetsByIds(listOf("cached", "late")).isEmpty())
+            }
+        }
+    }
+
+    @Test
+    fun peopleRefreshKeepsRequestsForRetainedAndDirectlyLinkedPeople() = runTest {
+        val fetching = AtomicInteger()
+        val bothStarted = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val engine = MockEngine { request ->
+            val body = when (request.url.encodedPath) {
+                "/api/people" -> peoplePage(listOf("retained"), 1, 0)
+                "/api/search/metadata" -> {
+                    if (fetching.incrementAndGet() == 2) bothStarted.complete(Unit)
+                    release.await()
+                    searchPage(listOf("photo" to "IMAGE"))
+                }
+                else -> error("Unexpected request")
+            }
+            respond(body, headers = jsonHeaders)
+        }
+        withRepository(engine) {
+            seedPeople("removed", "retained")
+            val pending = listOf("retained", "direct").associateWith { id ->
+                async { repository.syncPersonAssetsPage(id, 1) }
+            }
+            bothStarted.await()
+            try {
+                repository.syncPeople().getOrThrow()
+            } finally {
+                release.complete(Unit)
+            }
+            for ((id, result) in pending) {
+                result.await().getOrThrow()
+                assertEquals(listOf("photo"), repository.getPersonAssets(id).map { it.id })
+            }
+        }
+    }
+
+    @Test
+    fun logoutCancelsOpenPersonAndQueuedPeopleRefresh() = runTest {
+        val fetching = CompletableDeferred<Unit>()
+        val fetchingDetail = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val requests = AtomicInteger()
+        val engine = MockEngine { request ->
+            val body = when (request.url.encodedPath) {
+                "/api/people" -> {
+                    requests.incrementAndGet()
+                    fetching.complete(Unit)
+                    peoplePage(listOf("stale"), 1, 0)
+                }
+                "/api/search/metadata" -> {
+                    fetchingDetail.complete(Unit)
+                    searchPage(listOf("old-session" to "IMAGE"))
+                }
+                else -> error("Unexpected request")
+            }
+            release.await()
+            respond(body, headers = jsonHeaders)
+        }
+        withRepository(engine) {
+            val first = async { repository.syncPeople() }
+            val detail = async { repository.syncPersonAssetsPage("stale", 1) }
+            fetching.await()
+            fetchingDetail.await()
+            val queued = async(start = CoroutineStart.UNDISPATCHED) { repository.syncPeople() }
+            try {
+                collectionLogout(session, config, repository::clearCacheForSessionMutation)().getOrThrow()
+            } finally {
+                release.complete(Unit)
+            }
+            assertFailsWith<CancellationException> { first.await() }
+            assertFailsWith<CancellationException> { queued.await() }
+            assertFailsWith<CancellationException> { detail.await() }
+            assertEquals(1, requests.get())
+            assertNull(repository.getPersonDetailLastSyncedAt("stale"))
+            assertTrue(repository.getPersonAssets("stale").isEmpty())
+            assertTrue(database.personDao().getPersonIds().isEmpty())
+            assertEquals(0, session.registeredJobCount())
+        }
+    }
+
     @Test
     fun removedPersonPrunesItsUnreferencedMetadata() = runTest {
         val engine = MockEngine {

@@ -1,9 +1,17 @@
 package com.udnahc.immichgallery.ui.component
 
 import com.udnahc.immichgallery.data.model.ImmichPaginationCompatibilityException
+import com.udnahc.immichgallery.data.model.SearchResultAssets
+import com.udnahc.immichgallery.data.model.nextPageNumberAfter
+import com.udnahc.immichgallery.ui.screen.album.AlbumDetailState
+import com.udnahc.immichgallery.ui.screen.album.afterPaginationFailure
+import com.udnahc.immichgallery.ui.screen.people.PersonDetailState
+import com.udnahc.immichgallery.ui.screen.people.afterPaginationFailure
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class PhotoGridDetailPaginationTest {
@@ -96,15 +104,20 @@ class PhotoGridDetailPaginationTest {
     }
 
     @Test
-    fun compatibilityFailureExhaustsRejectedCursor() {
-        assertEquals(
-            DetailPaginationCursor(hasMore = false, nextPage = null),
-            detailPaginationCursorAfterFailure(
-                hasMore = true,
-                nextPage = 2,
-                failure = ImmichPaginationCompatibilityException()
-            )
-        )
+    fun rejectedCursorStopsPagingWithoutCompletingEitherDetailSource() {
+        for (token in listOf("2", "1")) {
+            val failure = assertFailsWith<ImmichPaginationCompatibilityException> {
+                SearchResultAssets(nextPage = token).nextPageNumberAfter(currentPage = 2)
+            }
+            val album = AlbumDetailState(nextPage = 2).afterPaginationFailure(failure)
+            val person = PersonDetailState(nextPage = 2).afterPaginationFailure(failure)
+            assertTrue(album.hasMore)
+            assertTrue(person.hasMore)
+            assertNull(album.nextPage)
+            assertNull(person.nextPage)
+        }
+        assertEquals(3, SearchResultAssets(nextPage = "3").nextPageNumberAfter(2))
+        assertNull(SearchResultAssets().nextPageNumberAfter(2))
     }
 
     @Test

@@ -87,6 +87,7 @@ import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.seconds
 
 class TimelineMosaicSkeletonJvmTest {
     @Test
@@ -645,7 +646,7 @@ class TimelineMosaicSkeletonJvmTest {
     private val request = TimelineMosaicGeometryRequest(400f, 1000f, GRID_SPACING_DP)
 
     @Test
-    fun emptyPersistedReadsStayPendingUntilBucketObservationIsReady() = runTest {
+    fun emptyPersistedReadsStayPendingUntilBucketObservationIsReady() = runTest(timeout = 15.seconds) {
         withDatabase {
             val observations = Channel<List<TimelineBucketEntity>>()
             val reads = SkeletonReadGate()
@@ -658,7 +659,10 @@ class TimelineMosaicSkeletonJvmTest {
                     catalogVerification = catalogVerification,
                     wrapSessionRunner = reads::wrap
                 ) { viewModel, _, _, _, _ ->
-                    viewModel.requestPersistedBucketGeometryForCachedBuckets().join()
+                    // Startup metrics can supersede the first read before it publishes an identity.
+                    viewModel.requestPersistedBucketGeometryForCachedBuckets()
+                    viewModel.timelineSkeleton.first { it.identity != null }
+                    viewModel.requestPersistedBucketGeometryForCachedBuckets(onlyIfIdle = true).join()
                     val pending = viewModel.timelineSkeleton.value
                     val active = assertNotNull(pending.identity)
                     assertEquals(TimelineSkeletonLoadStatus.Loading, pending.status)

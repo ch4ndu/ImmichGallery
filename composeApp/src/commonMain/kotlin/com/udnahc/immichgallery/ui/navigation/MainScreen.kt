@@ -46,6 +46,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -326,6 +327,9 @@ private fun MainTabNavHost(
     onDateNavigationActions: (TimelineDateNavigationActions?) -> Unit,
     onShowInTimeline: ((LocalDate) -> Unit)?
 ) {
+    // Pass the callback for this admission into each retained tab. A dismissal
+    // already in progress must keep the callback it captured before logout.
+    val showInTimeline by rememberUpdatedState(onShowInTimeline)
     NavHost(
         navController = navController,
         startDestination = TimelineRoute
@@ -337,7 +341,7 @@ private fun MainTabNavHost(
                 onSyncingState = { callbacks.syncing = it },
                 onMosaicPrepareCallback = { callbacks.prepareMosaic = it },
                 onDateNavigationActions = onDateNavigationActions,
-                onShowInTimeline = onShowInTimeline,
+                onShowInTimeline = showInTimeline,
                 onOverlayActiveChange = onOverlayActiveChange,
             )
         }
@@ -361,7 +365,7 @@ private fun MainTabNavHost(
                 onFavoritesClick = onFavoritesClick,
                 onMemoriesClick = onMemoriesClick,
                 onOverlayActiveChange = onOverlayActiveChange,
-                onShowInTimeline = onShowInTimeline,
+                onShowInTimeline = showInTimeline,
             )
         }
     }

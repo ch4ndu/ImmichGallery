@@ -19,6 +19,8 @@ For the shared photo/video viewer, information sheet, slideshow, and return tran
 - The gallery supports read-only access. The sole server write is the shared
   [crop editor](media-viewer.md#photo-cropping) through `SaveAssetCropAction`.
   `AssetRepository` owns the edit and session-scoped revision map.
+  Each navigation entry retains its `CropEditorSession` in its ViewModel store.
+  The active viewer supplies the actions and consumes the result.
   Normal API auth uses
   an explicitly attached `x-api-key` header; automatic redirects are disabled.
 - Ktor 3 HTTP client with per-platform engines: OkHttp, Darwin, and Java.

@@ -88,6 +88,7 @@ import com.udnahc.immichgallery.ui.model.ConnectionUiMessage
 import com.udnahc.immichgallery.ui.model.TimelineUiMessage
 import com.udnahc.immichgallery.ui.model.UiMessage
 import com.udnahc.immichgallery.ui.model.asText
+import com.udnahc.immichgallery.ui.screen.crop.cropEditorSession
 import com.udnahc.immichgallery.ui.theme.Dimens
 import com.udnahc.immichgallery.ui.util.desktopGridZoom
 import com.udnahc.immichgallery.ui.util.ensureReturnSourceVisible
@@ -153,6 +154,7 @@ fun TimelineScreen(
     val state by viewModel.state.collectAsState()
     val isBuilding by viewModel.isBuilding.collectAsState()
     val buildError by viewModel.buildError.collectAsState()
+    val verificationFailed by viewModel.verificationFailed.collectAsState()
     val skeletonStatus by remember(viewModel) {
         viewModel.timelineSkeleton.map { it.status }.distinctUntilChanged()
     }.collectAsState(initial = viewModel.timelineSkeleton.value.status)
@@ -203,6 +205,14 @@ fun TimelineScreen(
         return
     }
     val connectionError = buildError as? ConnectionUiMessage
+    if (verificationFailed && state.displayItems.isEmpty()) {
+        LoadingErrorContent(
+            isLoading = false,
+            error = TimelineUiMessage.CacheLoadFailed.asText(),
+            onRetry = viewModel::retryVerification
+        ) {}
+        return
+    }
     val coldError = connectionError ?: buildError?.takeIf { it == TimelineUiMessage.CacheLoadFailed }
     if (coldError != null && !state.hasVerifiedCatalog) {
         LoadingErrorContent(
@@ -231,22 +241,33 @@ fun TimelineScreen(
         else -> null
     }
 
+    // Once mounted, the pager owns transfers and deletions. Crop still needs the
+    // host to locate its base photo while the pager is covered.
+    val openingKey = timelineOverlayInitialIndexKey(state) to verificationFailed
+    var mountedKey by remember(viewModel) {
+        mutableStateOf<Pair<TimelineOverlayInitialIndexKey, Boolean>?>(null)
+    }
+    val resolveInHost = cropEditorSession()?.editor != null || state.pageIndex.totalPages == 0
     PhotoOverlayHost(
-        initialIndexKey = timelineOverlayInitialIndexKey(state),
+        initialIndexKey = if (resolveInHost) openingKey else mountedKey ?: openingKey,
         onOverlayActiveChange = onOverlayActiveChange,
         resolveInitialIndex = { assetId -> viewModel.getGlobalPhotoIndex(assetId) },
         resolveInitialIndexState = { assetId ->
             timelineOverlayInitialIndexResolution(
                 index = viewModel.getGlobalPhotoIndex(assetId),
-                sourcePending = timelineOverlaySourcePending(
+                sourcePending = viewModel.verificationFailed.value || timelineOverlaySourcePending(
                     isSourceReady = state.isSourceReady,
                     isLoading = state.isLoading,
-                    hasBuckets = state.buckets.isNotEmpty(),
+                    hasBuckets = state.hasPendingMonths || state.buckets.any { it.count > 0 },
                     totalPages = state.pageIndex.totalPages
                 )
             )
         },
         content = { showOverlay, transitionAssetId, hiddenAssetId, onPhotoClick ->
+            SideEffect {
+                if (!showOverlay) mountedKey = null
+                else if (mountedKey == null || resolveInHost) mountedKey = openingKey
+            }
             // Grid is no longer wrapped in its own AnimatedVisibility — it stays
             // composed behind the overlay so drag-to-dismiss reveals it.
             // Per-cell AVs in ThumbnailCell drive the shared-element animation.
@@ -267,6 +288,7 @@ fun TimelineScreen(
                 resolveDateTarget = viewModel::resolveDateTarget,
                 datePickerYearRange = viewModel::datePickerYearRange,
                 onRetryBucket = viewModel::retryBucket,
+                onRetryVerification = if (verificationFailed) viewModel::retryVerification else null,
                 onPhotoClick = onPhotoClick,
                 onRetry = refresh,
                 onDismissBannerError = {
@@ -290,6 +312,7 @@ fun TimelineScreen(
                 getAssetDetail = viewModel::getAssetDetail,
                 getAssetStack = viewModel::getAssetStack,
                 assetProvider = viewModel::assetsForRender,
+                resolveVerifiedPage = viewModel::verifiedPhotoIndex,
                 onBucketNeeded = viewModel::loadBucketAssets,
                 onRetryBucket = viewModel::retryBucket,
                 onPersonClick = onPersonClick,
@@ -380,6 +403,7 @@ fun TimelineContent(
     onDateNavigationActions: (TimelineDateNavigationActions?) -> Unit = {},
     resolveDateTarget: suspend (LocalDate) -> Result<TimelineDateTarget?> = { Result.success(null) },
     datePickerYearRange: (LocalDate) -> IntRange = { 1900..2100 },
+    onRetryVerification: (() -> Unit)? = null,
 ) {
     val displayItems = state.displayItems
     val targetRowHeight = state.targetRowHeight
@@ -451,9 +475,7 @@ fun TimelineContent(
                         }
                     }
                 }.let { base ->
-                    if (state.viewConfig.mosaicEnabled &&
-                        (state.viewConfig.disableZoomWhenMosaicEnabled || state.viewConfig.cacheMosaicResults)
-                    ) {
+                    if (state.viewConfig.mosaicEnabled) {
                         base
                     } else {
                         base
@@ -584,7 +606,7 @@ fun TimelineContent(
                         )
                     }
 
-                    if (!showOverlay && state.hasPendingMonths) {
+                    if (!showOverlay && (onRetryVerification != null || state.hasPendingMonths)) {
                         Surface(
                             modifier = Modifier.align(Alignment.BottomCenter).padding(
                                 bottom = Dimens.bottomBarHeight + navBarPadding + Dimens.largeSpacing
@@ -592,11 +614,15 @@ fun TimelineContent(
                             shape = MaterialTheme.shapes.medium,
                             color = MaterialTheme.colorScheme.surfaceContainer
                         ) {
-                            Text(
-                                text = stringResource(Res.string.timeline_unverified_months),
-                                modifier = Modifier.padding(Dimens.largeSpacing),
-                                style = MaterialTheme.typography.bodyMedium
-                            )
+                            if (onRetryVerification != null) {
+                                ErrorCell(onRetryVerification)
+                            } else {
+                                Text(
+                                    text = stringResource(Res.string.timeline_unverified_months),
+                                    modifier = Modifier.padding(Dimens.largeSpacing),
+                                    style = MaterialTheme.typography.bodyMedium
+                                )
+                            }
                         }
                     } else if (!showOverlay && state.hasVerifiedCatalog && !state.isLoading &&
                         state.pageIndex.totalPages == 0

@@ -49,4 +49,47 @@ class SlideshowVideoEventsTest {
         }
         assertEquals(SlideshowVideoFallbackDecision.FALLBACK, policy.observe(5_000, false, false, true))
     }
+
+    @Test fun normalReadyStallFallsBackOnceThenPlaybackStallRequiresRetry() {
+        val original = NormalVideoWatchdog(canFallback = true)
+        val playback = NormalVideoWatchdog(canFallback = false)
+        fun NormalVideoWatchdog.sample(elapsed: Long, position: Long?) =
+            observe(elapsed, position, failed = false, paused = false, ended = false)
+
+        assertEquals(SlideshowVideoFallbackDecision.WAIT, original.sample(0, 0))
+        assertEquals(SlideshowVideoFallbackDecision.WAIT, original.sample(4_999, 0))
+        assertEquals(SlideshowVideoFallbackDecision.WAIT, original.sample(1, 100))
+        assertEquals(SlideshowVideoFallbackDecision.FALLBACK, original.sample(5_000, 100))
+        assertEquals(SlideshowVideoFallbackDecision.WAIT, playback.sample(4_999, null))
+        assertEquals(SlideshowVideoFallbackDecision.WAIT, playback.sample(1, 200))
+        assertEquals(SlideshowVideoFallbackDecision.WAIT, playback.sample(14_999, 200))
+        assertEquals(SlideshowVideoFallbackDecision.FAILED, playback.sample(1, 200))
+        assertEquals(SlideshowVideoFallbackDecision.FAILED, NormalVideoWatchdog(false).sample(5_000, null))
+    }
+
+    @Test fun normalPauseSeekReentryAndEndDoNotSpendThePlaybackBudget() {
+        val watchdog = NormalVideoWatchdog(canFallback = true)
+        fun sample(elapsed: Long, position: Long, paused: Boolean = false, ended: Boolean = false) =
+            watchdog.observe(elapsed, position, failed = false, paused = paused, ended = ended)
+
+        val wait = SlideshowVideoFallbackDecision.WAIT
+        assertEquals(wait, sample(0, 9_000))
+        assertEquals(wait, sample(30_000, 9_000, paused = true))
+        val oldSeek = watchdog.beginSeek()
+        val currentSeek = watchdog.beginSeek()
+        watchdog.finishSeek(oldSeek)
+        assertEquals(wait, sample(0, 9_000))
+        assertEquals(wait, sample(30_000, 9_000))
+        watchdog.finishSeek(currentSeek)
+        assertEquals(wait, sample(0, 500))
+        assertEquals(wait, sample(4_999, 500))
+        assertEquals(wait, sample(1, 600))
+        assertEquals(wait, sample(4_999, 600))
+        watchdog.resetProgress()
+        assertEquals(wait, sample(0, 600))
+        assertEquals(wait, sample(1, 600))
+        assertEquals(wait, sample(30_000, 600, ended = true))
+        assertEquals(wait, sample(0, 0))
+        assertEquals(SlideshowVideoFallbackDecision.FALLBACK, sample(5_000, 0))
+    }
 }

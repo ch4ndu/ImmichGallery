@@ -1,5 +1,6 @@
 package com.udnahc.immichgallery.ui.screen.search
 
+import com.udnahc.immichgallery.data.repository.SessionStateRepository
 import com.udnahc.immichgallery.domain.model.Album
 import com.udnahc.immichgallery.domain.model.Asset
 import com.udnahc.immichgallery.domain.model.AssetType
@@ -26,6 +27,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.flowOf
@@ -41,6 +43,7 @@ import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertSame
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertTrue
@@ -572,6 +575,55 @@ class SearchViewModelTest {
         assertIs<SearchLoadState.Error<List<Album>>>(viewModel.state.value.albumOptions)
         assertEquals(listOf("person-1"), viewModel.state.value.peopleOptions.valueOrNull()?.map(Person::id))
         assertEquals(listOf("album-1"), viewModel.state.value.albumOptions.valueOrNull()?.map(Album::id))
+    }
+
+    @Test
+    fun failedLogoutReleasesBothPickersAndReopeningRetriesWithLatestCache() = runTest(dispatcher.scheduler) {
+        val session = SessionStateRepository()
+        val people = MutableStateFlow(listOf(person("first")))
+        val albums = MutableStateFlow(listOf(album("first")))
+        val finishRetry = CompletableDeferred<Unit>()
+        var peopleSyncs = 0
+        var albumSyncs = 0
+        val viewModel = viewModel(
+            searchAssets = { _, _, _ -> error("No search submitted") },
+            observePeople = { people },
+            observeAlbums = { albums },
+            syncPeople = {
+                if (++peopleSyncs == 1) session.withOperation { awaitCancellation() }
+                finishRetry.await()
+                Result.success(Unit)
+            },
+            syncAlbums = {
+                if (++albumSyncs == 1) session.withOperation { awaitCancellation() }
+                Result.success(Unit)
+            }
+        )
+        viewModel.openPeopleOptions()
+        viewModel.openAlbumOptions()
+        runCurrent()
+        people.value = listOf(person("new"))
+        albums.value = listOf(album("new"))
+        runCurrent()
+        assertIs<SearchLoadState.Loading<*>>(viewModel.state.value.peopleOptions)
+        assertIs<SearchLoadState.Loading<*>>(viewModel.state.value.albumOptions)
+
+        assertFailsWith<IllegalStateException> { session.mutate<Unit> { error("Logout failed") } }
+        runCurrent()
+        assertEquals(SearchLoadState.Content(people.value), viewModel.state.value.peopleOptions)
+        assertEquals(SearchLoadState.Content(albums.value), viewModel.state.value.albumOptions)
+
+        viewModel.openPeopleOptions()
+        viewModel.retryPeopleOptions()
+        viewModel.openAlbumOptions()
+        runCurrent()
+        assertEquals(SearchLoadState.Loading(people.value), viewModel.state.value.peopleOptions)
+        finishRetry.complete(Unit)
+        runCurrent()
+        assertEquals(2, peopleSyncs)
+        assertEquals(2, albumSyncs)
+        assertEquals(SearchLoadState.Content(people.value), viewModel.state.value.peopleOptions)
+        assertEquals(SearchLoadState.Content(albums.value), viewModel.state.value.albumOptions)
     }
 
     @Test

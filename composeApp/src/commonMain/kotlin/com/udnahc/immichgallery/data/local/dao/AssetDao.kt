@@ -17,6 +17,9 @@ interface AssetDao {
     @Query("SELECT * FROM asset_edit_revisions")
     suspend fun getEditRevisions(): List<AssetEditRevisionEntity>
 
+    @Query("SELECT * FROM asset_edit_revisions WHERE assetId IN (:assetIds)")
+    suspend fun getEditRevisionsForAssets(assetIds: List<String>): List<AssetEditRevisionEntity>
+
     @Query(
         """
         SELECT r.assetId, r.revision, a.aspectRatio, a.isEdited
@@ -55,74 +58,86 @@ interface AssetDao {
                 chunk.filter { orderedAssetFingerprintChanged(existing[it.id], it) }
                     .map { it.id }
             }
-        upsertAssets(assets)
-        if (changedIds.isEmpty()) return
         val affectedBuckets = changedIds.chunked(SQLITE_IN_QUERY_CHUNK_SIZE)
             .flatMap { ids -> getTimelineBucketsForAssetIds(ids) }
             .distinct()
-        refreshTimelineBucketSnapshots(affectedBuckets)
+        val unreadable = checkTimelineSnapshots(affectedBuckets).unreadable
+        upsertAssets(assets)
+        refreshTimelineBucketSnapshots(affectedBuckets - unreadable)
     }
 
     @Transaction
     suspend fun refreshTimelineBucketSnapshots(timeBuckets: List<String>) {
-        if (timeBuckets.isEmpty()) return
+        timeBuckets.chunked(SQLITE_IN_QUERY_CHUNK_SIZE).forEach { chunk ->
+            upsertTimelineBucketSnapshots(buildTimelineBucketSnapshots(chunk))
+        }
+    }
+
+    suspend fun buildTimelineBucketSnapshots(timeBuckets: List<String>): List<TimelineBucketSnapshotEntity> {
+        val rows = getTimelineSnapshotAssets(timeBuckets)
         val now = kotlin.time.Clock.System.now().toEpochMilliseconds()
-        upsertTimelineBucketSnapshots(
-            timeBuckets.map { timeBucket ->
-                val assets = getTimelineAssets(timeBucket)
-                TimelineBucketSnapshotEntity(
-                    timeBucket = timeBucket,
-                    assetCount = assets.size,
-                    fingerprintHash = orderedAssetsFingerprint(assets),
-                    updatedAt = now
-                )
-            }
-        )
+        return timeBuckets.map { timeBucket ->
+            val assets = rows[timeBucket].orEmpty()
+            TimelineBucketSnapshotEntity(timeBucket, assets.size, orderedAssetsFingerprint(assets), now)
+        }
     }
 
     @Transaction
-    @Query(
-        """
-        SELECT a.id, a.type, a.fileName, COALESCE(r.captureTime, a.createdAt) AS createdAt,
-            a.isFavorite, a.stackCount, a.aspectRatio, a.isEdited, a.editsResolved
-        FROM assets a
-        INNER JOIN timeline_asset_refs r ON a.id = r.assetId
-        WHERE r.timeBucket = :timeBucket
-        ORDER BY r.sortOrder ASC
-        """
-    )
+    @Query(TIMELINE_ASSETS_QUERY)
     fun observeTimelineAssets(timeBucket: String): Flow<List<AssetEntity>>
 
     @Transaction
+    @Query(TIMELINE_ASSETS_QUERY)
+    suspend fun getTimelineAssets(timeBucket: String): List<AssetEntity>
+
+    // Snapshot construction also runs before a newly accepted month has its verification marker.
     @Query(
         """
-        SELECT a.id, a.type, a.fileName, COALESCE(r.captureTime, a.createdAt) AS createdAt,
-            a.isFavorite, a.stackCount, a.aspectRatio, a.isEdited, a.editsResolved
-        FROM assets a
-        INNER JOIN timeline_asset_refs r ON a.id = r.assetId
-        WHERE r.timeBucket = :timeBucket
-        ORDER BY r.sortOrder ASC
+        SELECT r.timeBucket, $TIMELINE_ASSET_COLUMNS
+        FROM timeline_asset_refs r JOIN assets a ON a.id = r.assetId
+        WHERE r.timeBucket IN (:timeBuckets) AND $TIMELINE_OWNER
+        ORDER BY r.timeBucket, r.sortOrder, r.assetId
         """
     )
-    suspend fun getTimelineAssets(timeBucket: String): List<AssetEntity>
+    suspend fun getTimelineSnapshotAssets(
+        timeBuckets: List<String>
+    ): Map<@MapColumn(columnName = "timeBucket") String, List<AssetEntity>>
+
+    @Query(VERIFIED_TIMELINE_SNAPSHOTS_QUERY)
+    suspend fun getVerifiedTimelineSnapshots(timeBuckets: List<String>): List<TimelineBucketSnapshotEntity>
 
     @Query(
         """
-        SELECT r.timeBucket, a.id, a.type, a.fileName, COALESCE(r.captureTime, a.createdAt) AS createdAt,
-            a.isFavorite, a.stackCount, a.aspectRatio, a.isEdited, a.editsResolved
+        SELECT r.timeBucket, $TIMELINE_ASSET_COLUMNS
+        FROM timeline_asset_refs r JOIN assets a ON a.id = r.assetId
+        WHERE r.timeBucket IN (:timeBuckets)
+        ORDER BY r.timeBucket, r.sortOrder, r.assetId
+        """
+    )
+    suspend fun getTimelineAssetsBeforeSuppression(
+        timeBuckets: List<String>
+    ): Map<@MapColumn(columnName = "timeBucket") String, List<AssetEntity>>
+
+    @Query(
+        """
+        SELECT r.timeBucket, $TIMELINE_ASSET_COLUMNS
         FROM timeline_asset_refs r
         JOIN assets a ON a.id = r.assetId
         JOIN timeline_buckets b ON b.timeBucket = r.timeBucket
+        JOIN timeline_bucket_snapshots s ON s.timeBucket = r.timeBucket
         JOIN sync_metadata m ON m.scope = '$TIMELINE_MONTH_SCOPE_PREFIX' || r.timeBucket
-        WHERE r.timeBucket IN (:timeBuckets)
-        ORDER BY r.timeBucket, r.sortOrder
+        WHERE r.timeBucket IN (:timeBuckets) AND $TIMELINE_OWNER
+        ORDER BY r.timeBucket, r.sortOrder, r.assetId
         """
     )
     suspend fun getTimelineAssetsForBuckets(
         timeBuckets: List<String>
     ): Map<@MapColumn(columnName = "timeBucket") String, List<AssetEntity>>
 
-    @Query("SELECT COUNT(*) FROM timeline_asset_refs WHERE timeBucket = :timeBucket")
+    @Query(
+        """SELECT COUNT(*) FROM timeline_asset_refs r JOIN assets a ON a.id = r.assetId
+           WHERE r.timeBucket = :timeBucket AND $TIMELINE_OWNER"""
+    )
     suspend fun getTimelineAssetCount(timeBucket: String): Int
 
     @Query("SELECT DISTINCT timeBucket FROM timeline_asset_refs")
@@ -171,3 +186,69 @@ data class CachedEditGeometry(
 )
 
 internal const val SQLITE_IN_QUERY_CHUNK_SIZE = 500
+
+internal data class TimelineSnapshotCheck(
+    val corrections: List<TimelineBucketSnapshotEntity>,
+    val unreadable: Set<String>
+)
+
+internal fun TimelineBucketSnapshotEntity.matchesAssets(assets: List<AssetEntity>): Boolean =
+    assetCount == assets.size && fingerprintHash == orderedAssetsFingerprint(assets)
+
+internal suspend fun AssetDao.changedTimelineSnapshots(
+    previous: Map<String, TimelineBucketSnapshotEntity>
+): List<TimelineBucketSnapshotEntity> {
+    if (previous.isEmpty()) return emptyList()
+    return buildTimelineBucketSnapshots(previous.keys.toList()).filter { next ->
+        val old = previous.getValue(next.timeBucket)
+        old.assetCount != next.assetCount || old.fingerprintHash != next.fingerprintHash
+    }
+}
+
+// Check before changing refs or shared rows. Only a complete pre-suppression match
+// proves that ownership alone explains a change to a verified snapshot.
+internal suspend fun AssetDao.checkTimelineSnapshots(buckets: Collection<String>): TimelineSnapshotCheck {
+    val corrections = mutableListOf<TimelineBucketSnapshotEntity>()
+    val unreadable = mutableSetOf<String>()
+    buckets.chunked(SQLITE_IN_QUERY_CHUNK_SIZE).forEach { chunk ->
+        val previous = getVerifiedTimelineSnapshots(chunk).associateBy { it.timeBucket }
+        val changed = changedTimelineSnapshots(previous)
+        if (changed.isEmpty()) return@forEach
+        val raw = getTimelineAssetsBeforeSuppression(changed.map { it.timeBucket })
+        for (next in changed) {
+            val key = next.timeBucket
+            if (previous.getValue(key).matchesAssets(raw[key].orEmpty())) {
+                corrections += next
+            } else {
+                unreadable += key
+            }
+        }
+    }
+    return TimelineSnapshotCheck(corrections, unreadable)
+}
+
+// Old caches can have two verified refs without evidence of which arrived last.
+// Keep both, but expose the first verified month key until a payload resolves ownership.
+// A writer constructing the first snapshot has no verified owner yet.
+internal const val TIMELINE_OWNER = """
+    r.timeBucket = COALESCE((
+        SELECT owner.timeBucket FROM timeline_asset_refs owner
+        JOIN timeline_buckets catalog ON catalog.timeBucket = owner.timeBucket
+        JOIN timeline_bucket_snapshots snapshot ON snapshot.timeBucket = owner.timeBucket
+        JOIN sync_metadata marker ON marker.scope = '$TIMELINE_MONTH_SCOPE_PREFIX' || owner.timeBucket
+        WHERE owner.assetId = r.assetId
+        ORDER BY owner.timeBucket LIMIT 1
+    ), r.timeBucket)
+"""
+
+private const val TIMELINE_ASSET_COLUMNS = """
+    a.id, a.type, a.fileName, COALESCE(r.captureTime, a.createdAt) AS createdAt,
+    a.isFavorite, a.stackCount, a.aspectRatio, a.isEdited, a.editsResolved
+"""
+
+private const val TIMELINE_ASSETS_QUERY = """
+    SELECT $TIMELINE_ASSET_COLUMNS
+    FROM timeline_asset_refs r JOIN assets a ON a.id = r.assetId
+    WHERE r.timeBucket = :timeBucket AND $TIMELINE_OWNER
+    ORDER BY r.sortOrder, r.assetId
+"""

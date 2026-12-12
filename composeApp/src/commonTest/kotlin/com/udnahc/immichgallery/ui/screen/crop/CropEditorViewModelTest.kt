@@ -37,17 +37,18 @@ class CropEditorViewModelTest {
             entered.complete(change)
             result.await()
         }, { _, _ -> error("Unexpected refresh") })
-        val model = CropEditorViewModel("a", permissions, tools)
-        model.load()
+        val model = CropEditorViewModel("a", permissions)
+        model.load(tools)
         val initial = assertNotNull(model.state.draft)
         val changed = initial.select(AssetCrop(0, 0, 100, 100))
         model.update(changed)
-        val pending = async { model.save() }
+        val pending = async { model.save(tools) }
         assertEquals(changed.change, entered.await())
         assertTrue(model.state.saving)
         model.update(initial)
         model.dismiss { fail("Dismissed during save") }
-        model.save()
+        model.load(tools)
+        model.save(tools)
         assertEquals(1, calls)
         result.complete(CropSaveResult.Conflict)
         pending.await()
@@ -66,10 +67,10 @@ class CropEditorViewModelTest {
     fun mismatchedLoadCannotEnableSaving() = runTest {
         val tools = CropTools(permissions, { _, _ -> Result.success(editor.copy(assetId = "b")) },
             { _, _ -> fail("Wrong asset saved") }, { _, _ -> false })
-        val model = CropEditorViewModel("a", permissions, tools)
-        model.load()
+        val model = CropEditorViewModel("a", permissions)
+        model.load(tools)
         assertEquals(CropUnavailable.SOURCE_CHANGED, model.state.unavailable)
         assertNull(model.state.draft)
-        model.save()
+        model.save(tools)
     }
 }

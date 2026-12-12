@@ -148,12 +148,12 @@ Each verified month supplies its current membership count.
    server update comes from manual refresh. If warm server refresh is enabled,
    the same visible/nearby buckets are queued for serial server refresh, with
    visible or targeted buckets ahead of stale offscreen refresh work.
-11. If a server refresh returns unchanged ordered content for an already-loaded
-   bucket, the screen keeps the existing rows/bands without bumping the bucket
+11. If a refresh confirms an already-loaded bucket’s content, ownership and
+   verification, the screen keeps the existing rows/bands without bumping the bucket
    revision or re-requesting Mosaic.
-12. If a server refresh changes ordered content, that bucket alone reloads Room
-   assets, increments its asset revision, clears stale Mosaic state for that
-   bucket, and rebuilds its display items.
+12. Each affected loaded bucket reloads changed Room content, advances its
+   revision, clears stale Mosaic state and rebuilds display items. A transfer
+   can affect both months.
 
 ```mermaid
 graph TD
@@ -184,6 +184,10 @@ already cached rows into unloaded placeholders unless that bucket's content
 actually changes or no cached rows exist.
 
 ## Cache And Invalidation Model
+
+Count a moved photo once across verified months, including previously duplicated
+caches. See [bucket ownership](ai/timeline-sync.md#bucket-asset-sync). A failed
+local read offers Retry in the grid or pager. Verified empty months stay empty.
 
 Timeline uses multiple cache layers, each with a different purpose.
 
@@ -717,6 +721,14 @@ rejects callbacks captured before that session ended. These requests are never
 persisted and do not create another Main/Timeline instance.
 
 ## Overlay And Return Targeting
+
+Resolve the asset’s owning month through the Room asset ID index, then combine
+its ordered position with the verified start page. Avoid loading unrelated months.
+The navigation entry retains an active [crop editor](ai/media-viewer.md#photo-cropping)
+through configuration changes, including the original return target. A bucket
+reload can temporarily hide that ID. Retain the draft until the target resolves
+or removal is confirmed. After an accepted save, a failed month read offers
+local Retry while the editor awaits the matching photo.
 
 `TimelineScreen` keeps the grid composed behind `TimelinePhotoOverlay` so
 drag-to-dismiss can reveal the grid. The overlay receives:

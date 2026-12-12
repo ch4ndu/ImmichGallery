@@ -22,17 +22,13 @@ import com.udnahc.immichgallery.domain.model.DetailMosaicCacheOwnerType
 import com.udnahc.immichgallery.domain.model.toAlbumEntity
 import com.udnahc.immichgallery.domain.model.toDomain
 import com.udnahc.immichgallery.domain.model.toDomainOrNull
-import com.udnahc.immichgallery.runSuspendCatching
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withContext
 
 class AlbumRepository(
@@ -46,7 +42,7 @@ class AlbumRepository(
     private val detailMosaicCacheDao: DetailMosaicCacheDao,
     private val sessionStateRepository: SessionStateRepository
 ) {
-    private val activeDetails = MutableStateFlow(emptySet<DetailRequest>())
+    private val requests = DetailSyncRequests(sessionStateRepository)
 
     private fun baseUrl(): String = serverConfigRepository.getServerUrl().trimEnd('/')
 
@@ -110,7 +106,7 @@ class AlbumRepository(
     // --- Network sync ---
 
     suspend fun syncAlbums(): Result<Unit> {
-        return sessionStateRepository.withOperation { token -> runSuspendCatching {
+        return requests.syncList { token ->
             val responses = apiService.getAlbums()
             val entities = responses.map { it.toAlbumEntity() }
             val listedIds = entities.map { it.id }.toSet()
@@ -140,12 +136,10 @@ class AlbumRepository(
                             )
                         }
                     }
-                    activeDetails.update { requests ->
-                        requests.filterTo(mutableSetOf()) { it.albumId in listedIds }
-                    }
+                    requests.invalidateDetails { it !in listedIds }
                 }
             }
-        } }
+        }
     }
 
     suspend fun syncAlbumAssetsPage(
@@ -154,7 +148,7 @@ class AlbumRepository(
         order: String? = null,
         size: Int = ALBUM_PAGE_SIZE
     ): Result<AlbumDetailSyncResult> {
-        return withDetailRequest(albumId) { token, request -> runSuspendCatching {
+        return requests.syncDetail(albumId) { request ->
             val revisions = assetDao.editRevisionSnapshot()
             val pageWindow = detailRawPageWindow(page, size)
             val baseRawOffset = pageWindow.startSortOrder
@@ -172,10 +166,7 @@ class AlbumRepository(
             }
             val skippedRawRange = detailSkippedForwardRawRange(page, nextPage, size)
             val supportedAssets = supportedDetailRawAssetResponses(rawItems, baseRawOffset)
-            sessionStateRepository.withCommit(token) {
-                ensureDetailIsCurrent(request)
-                database.ensureEditsResolutionVersion()
-            }
+            request.commit { database.ensureEditsResolutionVersion() }
             val assetEntities = prepareDetailAssetEntities(
                 supportedAssets.map { it.response },
                 assetDao,
@@ -186,8 +177,7 @@ class AlbumRepository(
             val crossRefs = albumRawCrossRefs(albumId, supportedAssets)
             var albumName = ""
             var changed = false
-            sessionStateRepository.withCommit(token) {
-                ensureDetailIsCurrent(request)
+            request.commit {
                 withContext(Dispatchers.IO) {
                     database.useWriterConnection { transactor ->
                         transactor.immediateTransaction {
@@ -238,7 +228,7 @@ class AlbumRepository(
                                 .map { it.assetId }
                         } else skippedAssetIds
                         if (skipReplacement) {
-                            assetDao.markNewlyResolvedDetailEdits(existingAssetsById, assetEntities)
+                            assetDao.updateDetailEditResolution(existingAssetsById, assetEntities)
                         } else {
                             assetDao.upsertAssetsRefreshingTimelineSnapshots(assetEntities)
                             if (rawWindowChanged) {
@@ -286,18 +276,17 @@ class AlbumRepository(
                     }
                 }
             }
-            ensureDetailIsCurrent(request)
             AlbumDetailSyncResult(
                 albumName = albumName,
                 changed = changed,
                 nextPage = nextPage,
                 order = resolvedOrder
             )
-        } }
+        }
     }
 
     suspend fun syncAllAlbumAssets(albumId: String): Result<AlbumDetailSyncResult> {
-        return withDetailRequest(albumId) { token, request -> runSuspendCatching {
+        return requests.syncDetail(albumId) { request ->
             val revisions = assetDao.editRevisionSnapshot()
             val detail = apiService.getAlbumDetail(albumId)
             val order = normalizeAlbumOrder(detail.order)
@@ -319,10 +308,7 @@ class AlbumRepository(
                 nextPage?.let { detailRawPageWindow(it, ALBUM_PAGE_SIZE) }
                 page = nextPage ?: break
             }
-            sessionStateRepository.withCommit(token) {
-                ensureDetailIsCurrent(request)
-                database.ensureEditsResolutionVersion()
-            }
+            request.commit { database.ensureEditsResolutionVersion() }
             val assetEntities = prepareDetailAssetEntities(
                 allItems.map { it.response },
                 assetDao,
@@ -333,8 +319,7 @@ class AlbumRepository(
             val crossRefs = albumRawCrossRefs(albumId, allItems)
             var changed = false
             var completeAssets: List<Asset> = emptyList()
-            sessionStateRepository.withCommit(token) {
-                ensureDetailIsCurrent(request)
+            request.commit {
                 withContext(Dispatchers.IO) {
                     database.useWriterConnection { transactor ->
                         transactor.immediateTransaction {
@@ -350,7 +335,7 @@ class AlbumRepository(
                             candidates = assetEntities
                         )
                         if (skipReplacement) {
-                            assetDao.markNewlyResolvedDetailEdits(existingAssetsById, assetEntities)
+                            assetDao.updateDetailEditResolution(existingAssetsById, assetEntities)
                         } else {
                             val removedAssetCandidates = beforeRefs.map { it.assetId }
                             assetDao.upsertAssetsRefreshingTimelineSnapshots(assetEntities)
@@ -377,7 +362,6 @@ class AlbumRepository(
                     }
                 }
             }
-            ensureDetailIsCurrent(request)
             AlbumDetailSyncResult(
                 albumName = detail.albumName,
                 changed = changed,
@@ -385,32 +369,11 @@ class AlbumRepository(
                 order = order,
                 completeAssets = completeAssets
             )
-        } }
-    }
-
-    private suspend fun <T> withDetailRequest(
-        albumId: String,
-        block: suspend (SessionOperationToken, DetailRequest) -> T
-    ): T = sessionStateRepository.withOperation { token ->
-        // Identity belongs to this operation, including across removal and re-add of the same ID.
-        val request = DetailRequest(albumId)
-        try {
-            sessionStateRepository.withCommit(token) { activeDetails.update { it + request } }
-            block(token, request)
-        } finally {
-            activeDetails.update { it - request }
         }
     }
-
-    private fun ensureDetailIsCurrent(request: DetailRequest) {
-        if (request !in activeDetails.value) {
-            throw CancellationException("Album detail was superseded by the album list")
-        }
-    }
-
-    private class DetailRequest(val albumId: String)
 
     internal suspend fun clearCacheForSessionMutation() {
+        editsEnricher.clearDetailResolutions()
         withContext(Dispatchers.IO) {
             database.useWriterConnection { transactor ->
                 transactor.immediateTransaction {

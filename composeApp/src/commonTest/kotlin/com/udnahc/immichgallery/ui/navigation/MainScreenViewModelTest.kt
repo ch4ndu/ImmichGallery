@@ -127,7 +127,7 @@ class MainScreenViewModelTest {
     }
 
     @Test
-    fun stoppingMonitoringImmediatelyClearsReachabilityAfterASuccessfulPing() = runTest(dispatcher.scheduler) {
+    fun pausingPreservesReachabilityUntilTheSessionIsCleared() = runTest(dispatcher.scheduler) {
         val config = ServerConfigRepository(TestSettings()).apply { replaceSession("https://immich.example", "key") }
         val client = HttpClientFactory.create(MockEngine {
             respond("{}", headers = headersOf(HttpHeaders.ContentType, "application/json"))
@@ -137,6 +137,8 @@ class MainScreenViewModelTest {
             MonitorServerStatusAction(status)(backgroundScope)
             GetServerStatusUseCase(status)().first { it }
             StopServerStatusMonitoringAction(status)()
+            assertTrue(GetServerStatusUseCase(status)().value)
+            ServerScopedStateClearer(listOf({ status.stopMonitoring() })).clear()
             assertFalse(GetServerStatusUseCase(status)().value)
         } finally {
             status.stopMonitoring()

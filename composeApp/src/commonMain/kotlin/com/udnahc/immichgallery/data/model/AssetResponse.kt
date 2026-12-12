@@ -103,9 +103,10 @@ data class TimelineBucketColumnarResponse(
 ) {
     fun toAssetResponses(): List<AssetResponse> {
         validateColumnLengths()
-        return id.indices.map { i ->
+        return id.indices.mapNotNull { i ->
             val isImg = isImage[i]
-            val stackTuple = stack?.getOrElse(i) { null }
+            val assetStack = stack?.get(i)?.toAssetStack(primaryAssetId = id[i])
+            if (isTrashed[i]) return@mapNotNull null
             AssetResponse(
                 id = id[i],
                 ownerId = ownerId[i],
@@ -116,7 +117,7 @@ data class TimelineBucketColumnarResponse(
                 isArchived = false,
                 thumbhash = thumbhash[i],
                 ratio = ratio[i],
-                stack = stackTuple?.toAssetStack(primaryAssetId = id[i]),
+                stack = assetStack,
                 visibility = visibility[i]
             )
         }

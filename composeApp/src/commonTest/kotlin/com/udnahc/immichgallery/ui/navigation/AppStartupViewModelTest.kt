@@ -18,6 +18,8 @@ import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class AppStartupViewModelTest {
@@ -48,6 +50,7 @@ class AppStartupViewModelTest {
 
         assertEquals(listOf("http://immich.local"), requestedOrigins)
         assertEquals(AppStartupDestination.Main, viewModel.state.value.destination)
+        assertTrue(viewModel.state.value.allowsThumbnailAdmission(loginConfirmed = false))
     }
 
     @Test
@@ -67,6 +70,8 @@ class AppStartupViewModelTest {
 
         assertEquals(emptyList(), requestedOrigins)
         assertEquals(AppStartupDestination.Login, viewModel.state.value.destination)
+        assertFalse(viewModel.state.value.allowsThumbnailAdmission(loginConfirmed = false))
+        assertTrue(viewModel.state.value.allowsThumbnailAdmission(loginConfirmed = true))
     }
 
     private fun localNetworkController(

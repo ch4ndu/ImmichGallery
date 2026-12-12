@@ -3,6 +3,8 @@ package com.udnahc.immichgallery.ui.screen.memories
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNotEquals
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 
 class MemoriesOverlaySourceTest {
     @Test
@@ -38,10 +40,17 @@ class MemoriesOverlaySourceTest {
             )
         )
 
-        assertEquals(
-            MemoryOverlaySourceResolution.Found("selected", assetIndex = 0),
-            resolveMemoryOverlaySource(source, "duplicate")
-        )
+        val selection = resolveMemoryOverlaySource(source, "duplicate")
+        assertEquals(MemoryOverlaySourceResolution.Found("selected", assetIndex = 0), selection)
+        val open = MemoryCoverTransition(source.selectedMemoryId, "duplicate", "duplicate")
+        assertNull(open.forMemory("first"))
+        assertEquals("duplicate", assertNotNull(open.forMemory("selected")).hiddenAssetId)
+
+        val returning = open.copy(hiddenAssetId = null)
+        assertNull(returning.forMemory("first"))
+        val origin = assertNotNull(returning.forMemory("selected"))
+        assertNull(origin.hiddenAssetId)
+        assertEquals("duplicate", origin.transitionAssetId)
     }
 
     @Test

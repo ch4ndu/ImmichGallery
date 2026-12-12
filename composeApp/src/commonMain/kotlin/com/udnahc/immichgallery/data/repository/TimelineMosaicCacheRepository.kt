@@ -63,6 +63,7 @@ class TimelineMosaicCacheRepository(
     private val sessionStateRepository: SessionStateRepository
 ) {
     private val log = logging("TimelineMosaicCacheRepository")
+    private val ownership = TimelineOwnership(database, sessionStateRepository)
 
     private fun baseUrl(): String = serverConfigRepository.getServerUrl().trimEnd('/')
 
@@ -80,6 +81,7 @@ class TimelineMosaicCacheRepository(
             val familiesKey = timelineMosaicFamiliesKey(families.normalizedMosaicFamilies())
             val widthKey = timelineMosaicGeometryWidthKey(geometryRequest.availableWidth)
             val rows = withContext(Dispatchers.IO) {
+                ownership.reconcile()
                 database.getTimelineSkeletonRowsForBuckets(
                     timeBuckets, groupSize.apiValue, columnCount, familiesKey, widthKey, TIMELINE_MOSAIC_GEOMETRY_VERSION
                 )

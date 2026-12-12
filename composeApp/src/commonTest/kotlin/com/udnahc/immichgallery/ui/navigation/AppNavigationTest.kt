@@ -22,6 +22,7 @@ import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
+import kotlinx.datetime.LocalDate
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -57,13 +58,35 @@ class AppNavigationTest {
             assertNull(sizes.session.value)
 
             sizes.confirmLogin()
-            assertTrue(startup.state.value.allowsThumbnailAdmission(sizes.loginConfirmed))
-            sizes.admit()
-            assertNotNull(sizes.session.value)
+            val requests = ViewerTimelineDateRequests(initiallyActive = false)
+            fun admit(current: ViewerTimelineDateRequests, acceptsNavigation: Boolean = true) {
+                val allowed = startup.state.value.allowsThumbnailAdmission(sizes.loginConfirmed)
+                updateGalleryAdmission(sizes, current, allowed, acceptsNavigation)
+            }
+            admit(requests)
+            val original = assertNotNull(sizes.session.value)
+            requests.endSession()
+            val restored = ViewerTimelineDateRequests(initiallyActive = false)
+            admit(restored)
+            assertEquals(original.admission, sizes.session.value?.admission)
+            val epoch = restored.sessionEpoch
+            val date = LocalDate(2024, 3, 10)
+            assertTrue(restored.submit(date, epoch))
+            val pending = assertNotNull(restored.pending)
+            admit(restored)
+            assertTrue(restored.isCurrent(pending.id))
+
+            admit(restored, acceptsNavigation = false)
+            assertNull(restored.pending)
+            assertNull(sizes.session.value)
+            admit(restored)
+            assertFalse(restored.submit(date, epoch))
+            assertTrue(restored.submit(date, restored.sessionEpoch))
 
             config.clear()
-            sizes.endSession()
+            updateGalleryAdmission(sizes, restored, galleryAllowed = false, acceptsNavigation = false)
             assertNull(sizes.session.value)
+            assertNull(restored.pending)
             assertFalse(startup.state.value.allowsThumbnailAdmission(sizes.loginConfirmed))
             assertFalse(startup.state.value.showLocalNetworkPermissionMessage)
         } finally {

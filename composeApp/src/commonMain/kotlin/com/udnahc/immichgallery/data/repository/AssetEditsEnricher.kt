@@ -14,7 +14,9 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import org.lighthousegames.logging.logging
 
@@ -30,6 +32,21 @@ class AssetEditsEnricher(
     private val apiService: ImmichApiService
 ) {
     private val log = logging("AssetEditsEnricher")
+    private val resolutionMutex = Mutex()
+    private val detailResolutions = linkedMapOf<String, DetailResolution>()
+
+    // Room stores only the exact result. Derivative dimensions can differ from that result.
+    internal suspend fun matchesDetailResolution(asset: AssetResponse, aspect: Float): Boolean {
+        val previous = resolutionMutex.withLock { detailResolutions[asset.id] }
+        if (previous != null) return previous == asset.detailResolution(aspect)
+        val width = asset.width?.takeIf { it > 0 } ?: return false
+        val height = asset.height?.takeIf { it > 0 } ?: return false
+        return width.toFloat() / height == aspect
+    }
+
+    internal suspend fun clearDetailResolutions() {
+        resolutionMutex.withLock { detailResolutions.clear() }
+    }
 
     /**
      * Resolves edited asset aspects without mutating Room. Detail repositories use
@@ -41,7 +58,7 @@ class AssetEditsEnricher(
         if (edited.isEmpty()) return emptyMap()
         log.d { "Enriching aspect for <redacted> edited assets" }
         val semaphore = Semaphore(EDIT_FETCH_PARALLELISM)
-        return coroutineScope {
+        val resolved = coroutineScope {
             edited.mapNotNull { asset ->
                 val (width, height) = asset.exifInfo?.orientedDimensions() ?: return@mapNotNull null
                 async(Dispatchers.IO) {
@@ -51,6 +68,17 @@ class AssetEditsEnricher(
                 .mapNotNull { it }
                 .associate { it.assetId to it.aspectRatio }
         }
+        resolutionMutex.withLock {
+            for (asset in edited) {
+                val aspect = resolved[asset.id] ?: continue
+                val resolution = asset.detailResolution(aspect) ?: continue
+                detailResolutions[asset.id] = resolution
+                if (detailResolutions.size > MAX_DETAIL_RESOLUTIONS) {
+                    detailResolutions.remove(detailResolutions.keys.first())
+                }
+            }
+        }
+        return resolved
     }
 
     // Derivatives can still describe the previous crop. During explicit sync
@@ -94,8 +122,9 @@ class AssetEditsEnricher(
 
     private suspend fun resolveAspect(assetId: String, width: Int, height: Int): ResolvedEditAspect? {
         try {
-            val edits = apiService.getAssetEdits(assetId).edits
-            return ResolvedEditAspect(assetId, calculateAspect(width, height, edits))
+            val response = apiService.getAssetEdits(assetId)
+            check(response.assetId.isEmpty() || response.assetId == assetId)
+            return ResolvedEditAspect(assetId, calculateAspect(width, height, response.edits))
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -137,7 +166,27 @@ class AssetEditsEnricher(
         val aspectRatio: Float
     )
 
+    private data class DetailResolution(
+        val width: Int?,
+        val height: Int?,
+        val ratio: Float?,
+        val thumbhash: String?,
+        val sourceSize: Pair<Int, Int>,
+        val checksum: String?,
+        val aspect: Float
+    )
+
+    private fun AssetResponse.detailResolution(aspect: Float): DetailResolution? {
+        val sourceSize = exifInfo?.orientedDimensions() ?: return null
+        // Pre-edit EXIF alone cannot distinguish two crops of the same photo.
+        val hasSize = (width ?: 0) > 0 && (height ?: 0) > 0
+        val hasRatio = ratio != null && ratio.isFinite() && ratio > 0f
+        if (!hasSize && !hasRatio && thumbhash.isNullOrBlank()) return null
+        return DetailResolution(width, height, ratio, thumbhash, sourceSize, checksum, aspect)
+    }
+
     companion object {
         private const val EDIT_FETCH_PARALLELISM = 8
+        private const val MAX_DETAIL_RESOLUTIONS = 1024
     }
 }

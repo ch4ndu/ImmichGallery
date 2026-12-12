@@ -1,8 +1,11 @@
 package com.udnahc.immichgallery.ui.component
 
 import androidx.compose.animation.ExperimentalSharedTransitionApi
+import androidx.compose.material3.Button
+import androidx.compose.material3.Text
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.geometry.Offset
@@ -20,9 +23,14 @@ import coil3.request.ImageRequest
 import coil3.request.SuccessResult
 import com.udnahc.immichgallery.data.repository.SessionOperationStamp
 import com.udnahc.immichgallery.domain.model.*
+import com.udnahc.immichgallery.ui.screen.crop.CropEditor
 import com.udnahc.immichgallery.ui.screen.crop.CropTools
+import com.udnahc.immichgallery.ui.screen.crop.CropViewer
 import com.udnahc.immichgallery.ui.screen.crop.LocalCropTools
+import com.udnahc.immichgallery.ui.screen.crop.cropEditorSession
 import java.util.concurrent.CopyOnWriteArrayList
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.awaitCancellation
 import org.jetbrains.skia.Bitmap
 import org.junit.After
 import org.junit.Rule
@@ -46,7 +54,9 @@ class CropEditorUiTest {
         })
     }.memoryCache(null).diskCache(null).build()
     private val permissions = CropPermissions(SessionOperationStamp(1, 2), "owner", canDelete = false)
+    private val loads = CopyOnWriteArrayList<String>()
     private val writes = CopyOnWriteArrayList<Pair<String, CropChange>>()
+    private var assets by mutableStateOf(listOf("a", "b", "c").map { viewerFixtureAsset(it) })
     private val preview = "fixture://b/thumbnail?size=preview&edited=false"
     private val reload = "fixture://b/thumbnail?size=preview&edited=true"
     private var edits by mutableStateOf(emptyMap<String, AssetEditState>())
@@ -157,11 +167,157 @@ class CropEditorUiTest {
         assertEquals(listOf("b" to CropChange.Remove), writes.toList())
     }
 
-    private fun show(canDelete: Boolean = false) {
-        val assets = listOf("a", "b", "c").map { viewerFixtureAsset(it) }
-        val tools = CropTools(
-            permissions.copy(canDelete = canDelete),
+    @Test
+    fun retainedSaveSurvivesRecreationAndOnlyTheReadmittedUiConsumesTheResult() {
+        val release = CompletableDeferred<Unit>()
+        val admitted = tools { release.await() }
+        val checking = tools(null)
+        val callbacks = mutableListOf<Int>()
+        var generation by mutableStateOf(0)
+        var pending by mutableStateOf(false)
+        compose.setContent {
+            fixture.Content {
+                val ui = generation
+                // Rebuild the entire editor under the fixture's retained ViewModelStore.
+                key(ui) {
+                    val access = if (pending) checking else admitted
+                    CompositionLocalProvider(
+                        LocalThumbnailEnvironment provides ThumbnailEnvironment(2, loader, edits = edits),
+                        LocalCropTools provides access
+                    ) {
+                        val session = checkNotNull(cropEditorSession())
+                        val editor = session.editor
+                        if (editor == null) {
+                            Button({ session.open(CropViewer(), "b", access) }) { Text("Open") }
+                        } else CropEditor(session, editor) { callbacks += ui }
+                    }
+                }
+            }
+        }
+        compose.onNodeWithText("Open").performClick()
+        waitForSquare()
+        compose.onNodeWithText("Square").performClick()
+        compose.onNodeWithText("Save").performClick()
+        compose.waitUntil { writes.isNotEmpty() }
+        compose.runOnIdle { generation++ }
+        waitForSquare()
+        compose.onNodeWithText("100 × 100").assertIsDisplayed()
+        compose.onNodeWithText("Save").assertIsNotEnabled()
+        press(Key.Enter)
+        compose.runOnIdle { pending = true }
+        compose.onNodeWithContentDescription("Crop selection").assertDoesNotExist()
+        release.complete(Unit)
+        compose.waitUntil { edits.isNotEmpty() }
+        compose.runOnIdle {
+            assertTrue(callbacks.isEmpty())
+            pending = false
+        }
+        compose.waitUntil { compose.onAllNodesWithText("Open").fetchSemanticsNodes().isNotEmpty() }
+        assertEquals(listOf(1), callbacks)
+        assertEquals(listOf("b"), loads.toList())
+        assertEquals(listOf("b" to CropChange.Select(AssetCrop(150, 50, 100, 100))), writes.toList())
+    }
+
+    @Test
+    fun hostRecreationRestoresTheDraftOnTheStackMemberAndReturnsToTheSettledBase() {
+        val assets = listOf(viewerFixtureAsset("a"), viewerFixtureAsset("base", stackCount = 2))
+        val stack = AssetStack("stack", "base", listOf(assets.last(), viewerFixtureAsset("b")))
+        val access = tools()
+        var mounted by mutableStateOf(true)
+        val returned = mutableListOf<String?>()
+        compose.setContent {
+            fixture.Content {
+                if (mounted) CompositionLocalProvider(
+                    LocalThumbnailEnvironment provides ThumbnailEnvironment(2, loader),
+                    LocalCropTools provides access
+                ) {
+                    PhotoOverlayHost(
+                        resolveInitialIndex = { id -> assets.indexOfFirst { it.id == id }.takeIf { it >= 0 } },
+                        onOverlayDismissed = { returned += it },
+                        content = { _, _, _, open -> Button({ open("a") }) { Text("Open") } },
+                        overlay = { initial, dismiss, changed, _, _ ->
+                            StaticPhotoOverlay(
+                                assets, initial, "", { Result.success(viewerFixtureDetail(it)) },
+                                getAssetStack = { Result.success(AssetStackLookup.Available(stack)) },
+                                onPersonClick = null, onDismiss = dismiss, onCurrentAssetChanged = changed
+                            )
+                        }
+                    )
+                }
+            }
+        }
+        compose.onNodeWithText("Open").performClick()
+        compose.onNodeWithText("Show thumbnails").performClick()
+        compose.onNodeWithContentDescription("Asset 2 of 2").performClick()
+        compose.onNodeWithTag("media:base:selected").assertIsDisplayed()
+        compose.onNodeWithContentDescription("More options").performClick()
+        compose.onNodeWithText("View stack").performClick()
+        compose.waitUntil { compose.onAllNodesWithText("Show thumbnails").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText("Show thumbnails").performClick()
+        compose.onNodeWithContentDescription("Asset 2 of 2").performClick()
+        compose.onNodeWithTag("media:b:selected").assertIsDisplayed()
+        openCrop()
+        compose.onNodeWithText("Square").performClick()
+        compose.runOnIdle { mounted = false }
+        compose.onNodeWithText("Square").assertDoesNotExist()
+        compose.runOnIdle { mounted = true }
+        waitForSquare()
+        compose.onNodeWithText("100 × 100").assertIsDisplayed()
+        compose.onNodeWithText("Cancel").performClick()
+        compose.onNodeWithText("Discard").performClick()
+        compose.onNodeWithTag("media:b:selected").assertIsDisplayed()
+        compose.onNodeWithContentDescription("Back").performClick()
+        compose.onNodeWithTag("media:base:selected").assertIsDisplayed()
+        compose.onNodeWithContentDescription("Back").performClick()
+        compose.waitUntil { returned.isNotEmpty() }
+        assertEquals(listOf<String?>("base"), returned)
+        assertEquals(listOf("b"), loads.toList())
+        assertTrue(writes.isEmpty())
+    }
+
+    @Test
+    fun replacingTheEditedPageDiscardsItsDraftEvenIfTheOldAssetReturns() {
+        show()
+        openCrop()
+        compose.onNodeWithText("Square").performClick()
+        val original = assets
+        compose.runOnIdle { assets = original.map { if (it.id == "b") viewerFixtureAsset("new") else it } }
+        compose.onNodeWithText("Save").assertDoesNotExist()
+        compose.onNodeWithTag("media:new:selected").assertIsDisplayed()
+        compose.runOnIdle { assets = original }
+        openCrop()
+        compose.onNodeWithText("200 × 100").assertIsDisplayed()
+        compose.onNodeWithText("Save").assertIsNotEnabled()
+        assertTrue(writes.isEmpty())
+    }
+
+    @Test
+    fun accountChangeCancelsPendingWorkAndDoesNotRestoreItOnReadmission() {
+        val cancelled = CompletableDeferred<Unit>()
+        var access by mutableStateOf(tools {
+            try { awaitCancellation() } finally { cancelled.complete(Unit) }
+        })
+        show { access }
+        openCrop()
+        compose.onNodeWithText("Square").performClick()
+        compose.onNodeWithText("Save").performClick()
+        compose.waitUntil { writes.isNotEmpty() }
+        compose.runOnIdle { access = tools(permissions.copy(session = SessionOperationStamp(2, 3))) }
+        compose.waitUntil { cancelled.isCompleted }
+        compose.runOnIdle { access = tools() }
+        compose.onNodeWithTag("media:b:selected").assertIsDisplayed()
+        openCrop()
+        compose.onNodeWithText("200 × 100").assertIsDisplayed()
+        compose.onNodeWithText("Save").assertIsNotEnabled()
+        assertEquals(1, writes.size)
+        assertTrue(edits.isEmpty())
+    }
+
+    private fun tools(access: CropPermissions? = permissions, beforeSave: suspend () -> Unit = {}) =
+        CropTools(
+            access,
             load = { id, grants ->
+                loads.add(id)
                 Result.success(CropEditorData(
                     grants, id, preview, 400, 200, null, "b.jpg", "image/jpeg", "sum",
                     CropEdits(AssetCrop(100, 50, 200, 100), emptyList()), listOf("crop"), null
@@ -169,7 +325,8 @@ class CropEditorUiTest {
             },
             save = { editor, change ->
                 writes.add(editor.assetId to change)
-                val image = AssetEditRevision(editor.assetId, "saved", true, permissions.session)
+                beforeSave()
+                val image = AssetEditRevision(editor.assetId, "saved", true, editor.permissions.session)
                 val saved = AssetEditState(image, SavedCropGeometry(1f, true, emptyList()))
                 edits = mapOf(editor.assetId to saved)
                 CropSaveResult.Accepted(saved)
@@ -181,12 +338,18 @@ class CropEditorUiTest {
                         edits = mapOf(image.assetId to edits.getValue(image.assetId).copy(image = next))
                     }
                 }
-            }
+            },
+            ownerEpoch = access?.session?.ownerEpoch ?: permissions.session.ownerEpoch,
+            permissionsPending = access == null
         )
+
+    private fun show(canDelete: Boolean = false, access: (() -> CropTools)? = null) {
+        val defaults = tools(permissions.copy(canDelete = canDelete))
         compose.setContent {
             fixture.Content {
+                val tools = access?.invoke() ?: defaults
                 CompositionLocalProvider(
-                    LocalThumbnailEnvironment provides ThumbnailEnvironment(2, loader, edits = edits),
+                    LocalThumbnailEnvironment provides ThumbnailEnvironment(tools.ownerEpoch, loader, edits = edits),
                     LocalCropTools provides tools
                 ) {
                     StaticPhotoOverlay(
@@ -202,8 +365,12 @@ class CropEditorUiTest {
     private fun openCrop() {
         compose.onNodeWithContentDescription("More options").performClick()
         compose.onNodeWithText("Crop").performClick()
-        compose.waitUntil { compose.onAllNodesWithText("Square").fetchSemanticsNodes().isNotEmpty() }
+        waitForSquare()
         compose.onNodeWithTag("media:b:selected").assertDoesNotExist()
+    }
+
+    private fun waitForSquare() {
+        compose.waitUntil { compose.onAllNodesWithText("Square").fetchSemanticsNodes().isNotEmpty() }
     }
 
     private fun press(key: Key) {

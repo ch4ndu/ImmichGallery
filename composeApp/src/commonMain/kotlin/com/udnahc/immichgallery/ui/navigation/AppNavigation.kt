@@ -9,6 +9,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
@@ -17,6 +18,9 @@ import androidx.compose.runtime.produceState
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.navigation.NavBackStackEntry
+import androidx.navigation.NavGraphBuilder
+import androidx.navigation.NavHostController
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
@@ -91,27 +95,20 @@ private fun AppNavigationHost(
     val navController = rememberNavController()
     val rootEntry by navController.currentBackStackEntryAsState()
     val destination = rootEntry?.destination
-    val isMainRoot = destination?.hasRoute(MainRoute::class) == true
-    val dateRequests = remember { ViewerTimelineDateRequests(initiallyActive = startDestination == MainRoute) }
+    val isMainRoot by rememberUpdatedState(destination?.hasRoute(MainRoute::class) == true)
+    val dateRequests = remember { ViewerTimelineDateRequests(initiallyActive = false) }
     val requestEpoch = dateRequests.sessionEpoch
-    val showInTimeline: (LocalDate) -> Unit = remember(dateRequests, navController, requestEpoch) {
-        { date ->
-            showViewerDateInTimeline(navController, dateRequests, requestEpoch, date)
-        }
+    val showInTimeline by rememberUpdatedState<(LocalDate) -> Unit> { date ->
+        showViewerDateInTimeline(navController, dateRequests, requestEpoch, date)
     }
     DisposableEffect(dateRequests) {
         onDispose { dateRequests.endSession() }
     }
     log.d { "AppNavigation: startDestination=<redacted>" }
 
-    val isLogin = destination?.hasRoute(LoginRoute::class) == true
-    val isAuthenticatedRoute = isMainRoot ||
-        destination?.hasRoute(AlbumDetailRoute::class) == true ||
-        destination?.hasRoute(PersonDetailRoute::class) == true ||
-        destination?.hasRoute(FavoritesRoute::class) == true ||
-        destination?.hasRoute(MemoriesRoute::class) == true
-    val mainEntry = remember(rootEntry) {
-        if (!isAuthenticatedRoute) null else try {
+    val startupAllowed = startupState.allowsThumbnailAdmission(thumbnailSizes.loginConfirmed)
+    val mainEntry = remember(rootEntry, startupAllowed) {
+        if (!startupAllowed || !rootEntry.isGalleryRoute()) null else try {
             navController.getBackStackEntry<MainRoute>()
         } catch (_: IllegalArgumentException) {
             // A restored detail can be current before Main is in the back stack.
@@ -123,19 +120,21 @@ private fun AppNavigationHost(
     } else null
     val mainState = mainViewModel?.screenState?.collectAsState()?.value
     val isLoggedIn: GetLoginStatusUseCase = koinInject()
-    val canAdmit = isAuthenticatedRoute && mainState?.acceptsNavigation != false && isLoggedIn() &&
-        startupState.allowsThumbnailAdmission(thumbnailSizes.loginConfirmed)
+    // Configuration may be transiently empty until an in-progress logout rolls back.
+    val loggingOut = mainViewModel?.screenState?.value?.isLoggingOut == true
+    val galleryAllowed = rememberGalleryAccess(
+        navController, rootEntry, startupAllowed && (loggingOut || isLoggedIn())
+    )
+    val canAdmit = galleryAllowed.value && !loggingOut && mainState?.acceptsNavigation != false
 
     val session by thumbnailSizes.session.collectAsState()
-    LaunchedEffect(rootEntry, canAdmit, session == null, thumbnailSizes) {
+    LaunchedEffect(rootEntry, galleryAllowed.value, canAdmit, session == null, thumbnailSizes) {
         if (rootEntry == null || navController.currentBackStackEntry != rootEntry) return@LaunchedEffect
-        when {
-            isLogin -> thumbnailSizes.endSession()
-            // Check the live value as logout starts before its next collected UI frame.
-            canAdmit && mainViewModel?.screenState?.value?.acceptsNavigation != false ->
-                thumbnailSizes.admit()
-            else -> thumbnailSizes.suspendAdmission()
-        }
+        // Check the live value as logout starts before its next collected UI frame.
+        updateGalleryAdmission(
+            thumbnailSizes, dateRequests, galleryAllowed.value,
+            canAdmit && mainViewModel?.screenState?.value?.acceptsNavigation != false
+        )
     }
 
     val context = LocalPlatformContext.current
@@ -150,19 +149,25 @@ private fun AppNavigationHost(
             remember(active.admission) { observe(active.ownerEpoch) }.collectAsState(initial = null).value
         }
     }
-    val permissions = admitted?.let { active ->
-        key(active.admission) {
-            produceState<CropPermissions?>(null) {
-                value = withContext(Dispatchers.IO) { access(active.ownerEpoch) }
+    val tools = admitted?.let { active ->
+        val online = mainViewModel?.isServerOnline
+        key(active.admission, online) {
+            fun cropTools(permissions: CropPermissions?, pending: Boolean) = CropTools(
+                permissions, load::invoke, save::invoke, save::refresh, active.ownerEpoch, pending
+            )
+            // A fresh lookup during recreation has not yet denied the retained editor.
+            produceState(cropTools(null, pending = true), access, load, save) {
+                val permissions = withContext(Dispatchers.IO) {
+                    if (online == null) access(active.ownerEpoch)
+                    else access.awaitPermissions(active.ownerEpoch, online)
+                }
+                value = cropTools(permissions, pending = false)
             }.value
         }
     }
     val environment = if (admitted != null && edits != null) {
         ThumbnailEnvironment(admitted.ownerEpoch, SingletonImageLoader.get(context), admitted.sizes, edits)
     } else ThumbnailEnvironment(ownerEpoch = null, loader = null)
-    val tools = remember(admitted?.admission, permissions, load, save) {
-        if (admitted == null) null else CropTools(permissions, load::invoke, save::invoke, save::refresh)
-    }
     CompositionLocalProvider(LocalThumbnailEnvironment provides environment, LocalCropTools provides tools) {
         NavHost(
             navController = navController,
@@ -178,14 +183,13 @@ private fun AppNavigationHost(
                     onPermissionMessageShown = onPermissionMessageShown,
                     onLoginSuccess = {
                         thumbnailSizes.confirmLogin()
-                        dateRequests.beginSession()
                         navController.navigate(MainRoute) {
                             popUpTo<LoginRoute> { inclusive = true }
                         }
                     }
                 )
             }
-            composable<MainRoute> {
+            galleryDestination<MainRoute>(galleryAllowed) {
                 MainScreen(
                     onAlbumClick = { albumId ->
                         navController.navigate(AlbumDetailRoute(albumId))
@@ -200,20 +204,19 @@ private fun AppNavigationHost(
                     isViewerDateRequestCurrent = dateRequests::isCurrent,
                     onShowInTimeline = showInTimeline,
                     onLogoutStarted = {
-                        thumbnailSizes.suspendAdmission()
-                        dateRequests.endSession()
+                        updateGalleryAdmission(
+                            thumbnailSizes, dateRequests, galleryAllowed = true, acceptsNavigation = false
+                        )
                     },
-                    onLogoutFailed = dateRequests::beginSession,
                     onLogout = {
-                        thumbnailSizes.endSession()
-                        dateRequests.endSession()
-                        navController.navigate(LoginRoute) {
-                            popUpTo<MainRoute> { inclusive = true }
-                        }
+                        updateGalleryAdmission(
+                            thumbnailSizes, dateRequests, galleryAllowed = false, acceptsNavigation = false
+                        )
+                        navController.returnToLogin()
                     }
                 )
             }
-            composable<AlbumDetailRoute> { backStackEntry ->
+            galleryDestination<AlbumDetailRoute>(galleryAllowed) { backStackEntry ->
                 val route = backStackEntry.toRoute<AlbumDetailRoute>()
                 AlbumDetailScreen(
                     albumId = route.albumId,
@@ -224,7 +227,7 @@ private fun AppNavigationHost(
                     },
                 )
             }
-            composable<PersonDetailRoute> { backStackEntry ->
+            galleryDestination<PersonDetailRoute>(galleryAllowed) { backStackEntry ->
                 val route = backStackEntry.toRoute<PersonDetailRoute>()
                 PersonDetailScreen(
                     personId = route.personId,
@@ -238,7 +241,7 @@ private fun AppNavigationHost(
                     },
                 )
             }
-            composable<FavoritesRoute> {
+            galleryDestination<FavoritesRoute>(galleryAllowed) {
                 FavoritesScreen(
                     onShowInTimeline = showInTimeline,
                     onBack = { navController.popBackStack() },
@@ -247,7 +250,7 @@ private fun AppNavigationHost(
                     }
                 )
             }
-            composable<MemoriesRoute> {
+            galleryDestination<MemoriesRoute>(galleryAllowed) {
                 MemoriesScreen(
                     onShowInTimeline = showInTimeline,
                     onBack = { navController.popBackStack() },
@@ -257,6 +260,54 @@ private fun AppNavigationHost(
                 )
             }
         }
+    }
+}
+
+internal fun updateGalleryAdmission(
+    thumbnailSizes: ThumbnailSizesViewModel,
+    dateRequests: ViewerTimelineDateRequests,
+    galleryAllowed: Boolean,
+    acceptsNavigation: Boolean
+) {
+    if (galleryAllowed && acceptsNavigation) {
+        thumbnailSizes.admit()
+        thumbnailSizes.session.value?.let { dateRequests.beginSession(it.admission) }
+    } else {
+        dateRequests.endSession()
+        if (galleryAllowed) thumbnailSizes.suspendAdmission() else thumbnailSizes.endSession()
+    }
+}
+
+private fun NavBackStackEntry?.isGalleryRoute() =
+    this != null && !destination.hasRoute(LoginRoute::class)
+
+@Composable
+internal fun rememberGalleryAccess(
+    navController: NavHostController,
+    entry: NavBackStackEntry?,
+    allowed: Boolean
+): State<Boolean> {
+    val isGallery = entry.isGalleryRoute()
+    LaunchedEffect(entry, allowed) {
+        if (isGallery && !allowed && navController.currentBackStackEntry == entry) navController.returnToLogin()
+    }
+    // NavHost can restore a protected entry before the root collector sees it.
+    // Redirecting alone would compose that entry for one frame.
+    return rememberUpdatedState(isGallery && allowed)
+}
+
+internal inline fun <reified T : Any> NavGraphBuilder.galleryDestination(
+    allowed: State<Boolean>,
+    crossinline content: @Composable (NavBackStackEntry) -> Unit
+) {
+    composable<T> { entry ->
+        if (allowed.value) content(entry)
+    }
+}
+
+private fun NavHostController.returnToLogin() {
+    navigate(LoginRoute) {
+        popUpTo(graph.id) { inclusive = true }
     }
 }
 
