@@ -157,7 +157,7 @@ Platform directories are `androidMain/`, `iosMain/`, and `jvmMain/`. Use `expect
 
 - Timeline assets/buckets, Album and People lists, Album/Person asset
   relationships, sync metadata, and Mosaic artifacts are cached in Room.
-  Explore Search results, Favorites, current-date Memories, the expanded
+  Explore Search results, Favorites, date-filtered Memories, the expanded
   asset-information response, and complete stack member lists are fetched live
   and are not persisted as their own Room records.
 - Album Detail and Person Detail use cached-first loading: if Room already has detail assets, render them immediately, refresh the opened detail in the background, and invalidate row/Mosaic layout only when ordered persisted asset content changes.

@@ -41,8 +41,9 @@ Videos, Live Photos, panoramas, GIFs and SVGs cannot be cropped.
   user's favorite photos and videos. Sparse partner-only pages are skipped,
   later-page failures remain explicitly retryable, and results are not cached
   in Room.
-- **Memories** — open the current local date's live Immich **On this day**
-  memories as year-labelled cover cards. Each memory keeps its server asset
+- **Memories** — browse Immich **On this day** memories as year-labelled cover
+  cards. Step a day at a time, tap the date to pick a day, or choose **Today**
+  to return to the current local date. Each memory keeps its server asset
   order and supported item count; the viewer uses width-aware animated page dots
   that follow every swipe and segmented progress when the full dot row cannot
   fit. Multiple memories from one year stay separate.
@@ -125,7 +126,7 @@ Videos, Live Photos, panoramas, GIFs and SVGs cannot be cropped.
 - Explore Search results, capabilities, preferences, Tags, and camera/location
   suggestions are destination-lifetime live data and are not stored as
   standalone Room records. Search People and Album selectors reuse their
-  existing Room caches. Favorites, current-date Memories, expanded asset
+  existing Room caches. Favorites, Memories, expanded asset
   information, and viewer stack members are also live server requests;
   Explore's entry cards do not prefetch either collection.
 - A first Timeline sync is blocking. After a complete cache exists, startup is

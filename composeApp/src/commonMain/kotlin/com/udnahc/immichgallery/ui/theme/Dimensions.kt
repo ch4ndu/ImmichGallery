@@ -21,6 +21,7 @@ object Dimens {
     val searchFilterCategoryWidth = 168.dp
     val searchOptionRowMinHeight = 64.dp
     val memoryCardHeight = 260.dp
+    val memoryDateWidth = 200.dp
     val topBarHeight = 56.dp
     val bottomBarHeight = 56.dp
     val iconSize = 24.dp

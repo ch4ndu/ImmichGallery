@@ -212,6 +212,9 @@
     <string name="explore">Explore</string>
     <string name="favorites">Favorites</string>
     <string name="memories">Memories</string>
+    <string name="memories_today">Today</string>
+    <string name="memories_previous_day">Previous day</string>
+    <string name="memories_next_day">Next day</string>
     <string name="memories_empty">No memories found for this day</string>
     <string name="memories_load_failed">Could not load memories</string>
     <string name="memories_permission_denied">This API key cannot read memories</string>

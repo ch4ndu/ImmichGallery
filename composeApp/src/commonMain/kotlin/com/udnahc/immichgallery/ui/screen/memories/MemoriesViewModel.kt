@@ -79,6 +79,8 @@ class MemoriesViewModel internal constructor(
 
     private var requestGeneration = 0L
     private var loadJob: Job? = null
+    // A null selection follows the local clock on retry, including across midnight.
+    private var selectedDate: LocalDate? = null
 
     internal fun observeEdits(revisions: Flow<Map<String, AssetEditState>>) {
         viewModelScope.launch(Dispatchers.Default) {
@@ -101,11 +103,21 @@ class MemoriesViewModel internal constructor(
         retry()
     }
 
-    fun retry() {
+    fun selectDate(date: LocalDate?) {
+        selectedDate = date
+        val requestedDate = requestDate()
+        if (requestedDate != _state.value.requestedDate) load(requestedDate)
+    }
+
+    private fun requestDate(): LocalDate =
+        selectedDate ?: now().toLocalDateTime(systemTimeZone()).date
+
+    fun retry() = load(requestDate())
+
+    private fun load(requestedDate: LocalDate) {
         loadJob?.cancel()
         requestGeneration++
         val generation = requestGeneration
-        val requestedDate = now().toLocalDateTime(systemTimeZone()).date
         _state.update {
             it.copy(
                 memories = emptyList(),

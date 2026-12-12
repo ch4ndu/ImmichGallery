@@ -1,15 +1,14 @@
 package com.udnahc.immichgallery.ui.screen.memories
 
-import com.udnahc.immichgallery.domain.model.SlideshowWindowSource
-import com.udnahc.immichgallery.ui.component.rememberSlideshowWindowLauncher
-
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.ExperimentalSharedTransitionApi
 import androidx.compose.animation.SharedTransitionScope
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
@@ -18,18 +17,30 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DatePicker
+import androidx.compose.material3.DatePickerDefaults
+import androidx.compose.material3.DatePickerDialog
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberDatePickerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -38,24 +49,42 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import com.udnahc.immichgallery.domain.model.Memory
+import com.udnahc.immichgallery.domain.model.SlideshowWindowSource
 import com.udnahc.immichgallery.ui.component.DetailTopBar
 import com.udnahc.immichgallery.ui.component.PhotoOverlayInitialIndexResolution
 import com.udnahc.immichgallery.ui.component.PhotoOverlayHost
 import com.udnahc.immichgallery.ui.component.ScrollbarOverlay
+import com.udnahc.immichgallery.ui.component.SlideshowWindowLaunch
 import com.udnahc.immichgallery.ui.component.StaticPhotoOverlay
 import com.udnahc.immichgallery.ui.component.ThumbnailCell
+import com.udnahc.immichgallery.ui.component.localizedMonthName
+import com.udnahc.immichgallery.ui.component.rememberSlideshowWindowLauncher
 import com.udnahc.immichgallery.ui.model.asText
 import com.udnahc.immichgallery.ui.theme.Dimens
 import com.udnahc.immichgallery.ui.util.PhotoOverlayReturnTarget
+import com.udnahc.immichgallery.ui.util.dateFromPickerMillis
+import com.udnahc.immichgallery.ui.util.dateToPickerMillis
 import com.udnahc.immichgallery.ui.util.systemBarFadeIn
 import com.udnahc.immichgallery.ui.util.systemBarFadeOut
 import immichgallery.composeapp.generated.resources.Res
+import immichgallery.composeapp.generated.resources.cancel
+import immichgallery.composeapp.generated.resources.date_group_day
+import immichgallery.composeapp.generated.resources.done
+import immichgallery.composeapp.generated.resources.ic_arrow_forward
+import immichgallery.composeapp.generated.resources.ic_back
 import immichgallery.composeapp.generated.resources.items_count
 import immichgallery.composeapp.generated.resources.loading_memories
 import immichgallery.composeapp.generated.resources.memories
 import immichgallery.composeapp.generated.resources.memories_empty
+import immichgallery.composeapp.generated.resources.memories_next_day
+import immichgallery.composeapp.generated.resources.memories_previous_day
+import immichgallery.composeapp.generated.resources.memories_today
 import immichgallery.composeapp.generated.resources.retry
+import kotlinx.datetime.DateTimeUnit
 import kotlinx.datetime.LocalDate
+import kotlinx.datetime.minus
+import kotlinx.datetime.plus
+import org.jetbrains.compose.resources.painterResource
 import org.jetbrains.compose.resources.stringResource
 import org.koin.compose.viewmodel.koinViewModel
 
@@ -109,6 +138,22 @@ fun MemoriesScreen(
 ) {
     val windowLaunch = rememberSlideshowWindowLauncher(viewModel)
     val state by viewModel.state.collectAsState()
+    // A restored cover and scroll position belong only to the day that supplied them.
+    key(state.requestedDate) {
+        MemoriesForDate(state, viewModel, windowLaunch, onBack, onPersonClick, onShowInTimeline)
+    }
+}
+
+@OptIn(ExperimentalSharedTransitionApi::class)
+@Composable
+private fun MemoriesForDate(
+    state: MemoriesState,
+    viewModel: MemoriesViewModel,
+    windowLaunch: SlideshowWindowLaunch?,
+    onBack: () -> Unit,
+    onPersonClick: (String, String) -> Unit,
+    onShowInTimeline: ((LocalDate) -> Unit)?
+) {
     var restoredMemoryId by rememberSaveable { mutableStateOf<String?>(null) }
     val preferredMemoryId = state.selectedMemoryId ?: restoredMemoryId
     val selectedMemory = state.memories.firstOrNull { it.id == preferredMemoryId }
@@ -191,13 +236,86 @@ fun MemoriesScreen(
                 enter = systemBarFadeIn,
                 exit = systemBarFadeOut
             ) {
-                DetailTopBar(
-                    title = stringResource(Res.string.memories),
-                    onBack = onBack
-                )
+                Column {
+                    DetailTopBar(
+                        title = stringResource(Res.string.memories),
+                        onBack = onBack,
+                        trailingContent = {
+                            TextButton(onClick = { viewModel.selectDate(null) }) {
+                                Text(stringResource(Res.string.memories_today))
+                            }
+                        }
+                    )
+                    state.requestedDate?.let { date ->
+                        MemoriesDateBar(date, viewModel::selectDate)
+                    }
+                }
             }
         }
     )
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun MemoriesDateBar(date: LocalDate, onSelect: (LocalDate) -> Unit) {
+    var showPicker by rememberSaveable { mutableStateOf(false) }
+    val previous = date.minus(1, DateTimeUnit.DAY)
+    val next = date.plus(1, DateTimeUnit.DAY)
+    Row(
+        modifier = Modifier.fillMaxWidth()
+            .height(Dimens.sectionHeaderHeight)
+            .background(MaterialTheme.colorScheme.surface),
+        horizontalArrangement = Arrangement.Center,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        IconButton(
+            enabled = previous.year in DatePickerDefaults.YearRange,
+            onClick = { onSelect(previous) }
+        ) {
+            Icon(painterResource(Res.drawable.ic_back), stringResource(Res.string.memories_previous_day))
+        }
+        TextButton(
+            onClick = { showPicker = true },
+            modifier = Modifier.weight(1f, fill = false).width(Dimens.memoryDateWidth)
+        ) {
+            Text(
+                stringResource(
+                    Res.string.date_group_day,
+                    date.day,
+                    localizedMonthName(date.month.ordinal + 1),
+                    date.year
+                )
+            )
+        }
+        IconButton(
+            enabled = next.year in DatePickerDefaults.YearRange,
+            onClick = { onSelect(next) }
+        ) {
+            Icon(painterResource(Res.drawable.ic_arrow_forward), stringResource(Res.string.memories_next_day))
+        }
+    }
+    if (showPicker) {
+        val picker = rememberDatePickerState(initialSelectedDateMillis = dateToPickerMillis(date))
+        DatePickerDialog(
+            onDismissRequest = { showPicker = false },
+            confirmButton = {
+                TextButton(
+                    enabled = picker.selectedDateMillis != null,
+                    onClick = {
+                        picker.selectedDateMillis?.let { onSelect(dateFromPickerMillis(it)) }
+                        showPicker = false
+                    }
+                ) { Text(stringResource(Res.string.done)) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showPicker = false }) { Text(stringResource(Res.string.cancel)) }
+            }
+        ) {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                DatePicker(state = picker)
+            }
+        }
+    }
 }
 
 @OptIn(ExperimentalSharedTransitionApi::class)
@@ -212,7 +330,7 @@ private fun MemoriesContent(
 ) {
     val statusBarPadding = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
     val navigationBarPadding = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
-    val contentTopPadding = statusBarPadding + Dimens.topBarHeight
+    val contentTopPadding = statusBarPadding + Dimens.topBarHeight + Dimens.sectionHeaderHeight
 
     when {
         state.isLoading -> MemoriesStatus(

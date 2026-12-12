@@ -10,12 +10,14 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
+import kotlinx.coroutines.withContext
 import kotlinx.datetime.LocalDate
 import kotlinx.datetime.TimeZone
 import kotlin.test.AfterTest
@@ -98,6 +100,57 @@ class MemoriesViewModelTest {
             listOf(LocalDate(2026, 8, 9), LocalDate(2026, 8, 10)),
             requestedDates
         )
+    }
+
+    @Test
+    fun browsingClearsTheViewerAndRetriesTheChosenDayUntilTodayIsSelected() = runTest(dispatcher.scheduler) {
+        var current = Instant.parse("2026-08-09T23:59:00Z")
+        val dates = mutableListOf<LocalDate>()
+        val chosen = LocalDate(2024, 2, 29)
+        val viewModel = viewModel(now = { current }, loadMemories = { date ->
+            dates += date
+            if (date == chosen) Result.failure(IllegalStateException("offline"))
+            else Result.success(listOf(memory("memory", 2020)))
+        })
+        advanceUntilIdle()
+        viewModel.selectMemory("memory")
+
+        viewModel.selectDate(chosen)
+        assertNull(viewModel.state.value.selectedMemoryId)
+        assertEquals(emptyList(), viewModel.state.value.overlayOwners)
+        assertEquals(emptyList(), viewModel.state.value.memories)
+        advanceUntilIdle()
+        assertEquals(MemoriesUiMessage.LoadFailed, viewModel.state.value.error)
+
+        current = Instant.parse("2026-08-10T00:01:00Z")
+        viewModel.retry()
+        advanceUntilIdle()
+        viewModel.selectDate(null)
+        advanceUntilIdle()
+        assertEquals(listOf(LocalDate(2026, 8, 9), chosen, chosen, LocalDate(2026, 8, 10)), dates)
+        assertNull(viewModel.state.value.error)
+    }
+
+    @Test
+    fun slowDayCannotOverwriteALaterSelection() = runTest(dispatcher.scheduler) {
+        val slow = LocalDate(2024, 1, 1)
+        val selected = LocalDate(2024, 1, 2)
+        val lateResponse = CompletableDeferred<Result<List<Memory>>>()
+        val viewModel = viewModel(loadMemories = { date ->
+            if (date == slow) {
+                withContext(NonCancellable) { lateResponse.await() }
+            } else Result.success(listOf(memory("current", 2022)))
+        })
+        viewModel.selectDate(slow)
+        runCurrent()
+        viewModel.selectDate(selected)
+        viewModel.selectDate(selected)
+        runCurrent()
+        lateResponse.complete(Result.success(listOf(memory("stale", 2020))))
+        advanceUntilIdle()
+        assertEquals(selected, viewModel.state.value.requestedDate)
+        assertEquals(listOf("current"), viewModel.state.value.memories.map(Memory::id))
+        assertEquals(3L, viewModel.state.value.activeRequestGeneration)
     }
 
     @Test

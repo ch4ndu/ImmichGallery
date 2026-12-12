@@ -269,6 +269,7 @@ For Timeline cold sync, warm launch, manual refresh, and no-op bucket refresh de
 - Use `kotlinx-datetime` or `kotlin.time.Clock.System.now()` for time.
 - Avoid raw day-millis literals such as `86400000L`; use date/time utilities or named constants.
 - Keep timeline bucket parsing and labels in one place when adding date grouping behavior.
-- Memories derives the request date at the ViewModel boundary from
-  `Clock.System.now()` and `TimeZone.currentSystemDefault()`. The repository and
-  API receive a `LocalDate`; explicit retry recomputes it after local midnight.
+- Memories sends a `LocalDate`. On entry and in Today mode, the ViewModel uses
+  `Clock.System.now()` and `TimeZone.currentSystemDefault()`, including on retry.
+  Day arrows and the calendar pin a date through retries. Picker milliseconds
+  encode the calendar day at UTC midnight regardless of the device time zone.

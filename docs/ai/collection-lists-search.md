@@ -254,16 +254,17 @@ Album covers and album pickers resolve image revisions by cover asset ID.
 
 ## Memories
 
-- Memories is live-only. Opening `MemoriesRoute` derives a `LocalDate` from
-  `Clock.System.now()` and `TimeZone.currentSystemDefault()`, then requests
-  `GET /api/memories?for=YYYY-MM-DD`. Retry recomputes the date; there is no
-  background midnight timer or request from Explore/Timeline.
+- Memories opens on the local day. Previous day, Next day, a tappable date
+  and Today remain available during loading, errors and empty results.
+  Retry keeps a chosen date or recalculates the local day in Today mode.
+  There is no background midnight timer or request from Explore/Timeline.
 - `GetMemoriesForDateUseCase` keeps only `on_this_day` responses with supported
   image/video assets, preserves first-occurrence asset order, and removes
   duplicate memory/asset ids. Cards are sorted by descending `data.year` while
   separate memories within one year retain server order.
-- `MemoriesViewModel` generation-guards initial and retry reads and exposes
+- `MemoriesViewModel` generation-guards every live read and exposes
   permission, unavailable-server, and transient failures as typed states.
+  Changing dates clears the cards, scroll position and viewer selection.
   Memories never writes Room or marks a memory seen, saved, hidden, or changed.
 - The screen is an above-shell lazy list of large cover cards. Each card uses
   the first supported asset and shows the year plus actual supported count.
@@ -313,6 +314,6 @@ in `media-viewer.md`.
 - Favorites excludes partner assets, crosses sparse pages, preserves typed
   retry progress, rejects stale/duplicate work, and returns to the settled
   asset's justified row.
-- Memories derives the correct local date around UTC midnight, keeps stable
-  descending-year cards, retries typed failures, and returns every pager page
-  to its cover after any nested stack closes.
+- Check local midnight, leap-day navigation, calendar selection, Today,
+  date-specific retry and late responses. Verify stable descending-year cards
+  and return to the correct cover after closing a nested stack.

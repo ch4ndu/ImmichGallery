@@ -32,7 +32,7 @@ The current user-facing feature set is:
 - Album and People collection lists;
 - cached-first paginated Album and Person detail galleries;
 - an Explore shell destination with composable text and metadata Search, plus
-  live owner-filtered Favorites and current-date OnThisDay Memories collections;
+  live owner-filtered Favorites and date-filtered OnThisDay Memories collections;
 - justified-row and optional Mosaic photo-grid layouts;
 - full-screen image/video paging, image zoom, asset information, and slideshow;
 - Android foreground notification support for explicit Timeline synchronization
@@ -42,7 +42,7 @@ The current user-facing feature set is:
 Only `IMAGE` and `VIDEO` assets enter the gallery domain. Hidden Timeline
 assets, audio, and other unsupported asset types are filtered at data
 boundaries. Explore Search results and optional capability/filter data,
-Favorites, current-date Memories, and expanded asset information are live
+Favorites, Memories, and expanded asset information are live
 server data; they are not independent Room-backed caches. Search entity
 options reuse the existing Room-backed People and Albums sources.
 
@@ -343,7 +343,7 @@ Cache ownership by feature:
   and camera/location suggestions: destination-lifetime live-only state.
   Search People and Album options reuse their existing Room list caches and
   synchronization UseCases rather than creating Search-owned tables.
-- Favorites, current-date Memories, expanded asset information, and viewer
+- Favorites, Memories, expanded asset information, and viewer
   stack member lists: live-only.
 
 See `docs/ai/data-cache-time.md` for cache and transaction invariants.
@@ -428,9 +428,9 @@ partner/unsupported pages within one logical claim, and retains both consumed
 pages and the first unconsumed retry page on failure. Favorites uses its own
 justified-row density setting and the shared static viewer/stack session.
 
-Memories derives the current date from `Clock.System.now()` in the current
-system time zone when its root destination opens or explicitly retries. It
-performs one live `/api/memories` read, keeps only supported image/video
+Memories opens on the current local day. Day arrows and the calendar select
+a date that survives retry. Today resumes using the device's local date.
+Each request reads `/api/memories` live, keeps only supported image/video
 OnThisDay memories, and orders separate cards by descending year with stable
 server order inside a year. It does not write Room, mark memories seen/saved,
 or alter Timeline cold, cached, or manual synchronization.
