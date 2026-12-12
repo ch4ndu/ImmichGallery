@@ -54,6 +54,12 @@ android {
             )
             if (releaseSigning != null) signingConfig = releaseSigning
         }
+
+        create("devRelease") {
+            initWith(getByName("release"))
+            signingConfig = signingConfigs.getByName("debug")
+            matchingFallbacks += "release"
+        }
     }
 
     compileOptions {

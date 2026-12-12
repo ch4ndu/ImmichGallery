@@ -163,7 +163,7 @@ immichGallery.loginApiKey=your-api-key
 These values are build inputs and do not bypass connection validation. Do not
 commit real credentials.
 
-Android release builds, release Apple frameworks, Xcode archives, and desktop
+The Android `release` variant, release Apple frameworks, Xcode archives, and desktop
 packages (including both regular and release Uber-JAR exports) reject embedded
 nonblank API-key defaults. For distributable builds,
 pass `-PimmichGallery.includeLocalLoginDefaults=false` to Gradle, or set
@@ -183,6 +183,18 @@ Build the installable debug application:
 ```
 
 The APK is produced under `androidApp/build/outputs/apk/debug/`.
+
+For an optimized local build with login prefill, sync Gradle and select
+**devRelease** for **:androidApp** in Android Studio’s **Build Variants** window,
+then use **Run**. The equivalent command to build the APK is
+
+```shell
+./gradlew :androidApp:assembleDevRelease
+```
+
+This variant uses Release code and resource shrinking and signs with the local
+debug key. Its APK is written under `androidApp/build/outputs/apk/devRelease/`.
+Keep this APK local when it contains your development API key.
 
 To build a release APK (`:androidApp:assembleRelease -PimmichGallery.includeLocalLoginDefaults=false`),
 optional release signing inputs can be supplied via Gradle properties,

@@ -660,6 +660,9 @@ keystore inputs (`immichGallery.releaseStoreFile`,
 environment variables) are supplied locally. Packaging or store release work
 must treat signing as an explicit external release step.
 
+Android’s `devRelease` variant uses the same R8 and resource shrinking rules
+for local runs. It signs with the debug key and allows development login prefill.
+
 ## 18. Testing And Verification Strategy
 
 The automated test dependencies are `kotlin.test`, JUnit 4.13.2,

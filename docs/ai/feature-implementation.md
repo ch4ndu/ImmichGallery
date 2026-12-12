@@ -100,6 +100,10 @@ For a new persisted cache entity or schema change:
   `-PimmichGallery.includeLocalLoginDefaults=false` generates blank defaults
   without editing local credentials. The gate reads only a generated presence
   marker and never logs the key; ordinary development builds retain prefill.
+- Android’s `devRelease` build type inherits Release shrinking rules, signs
+  with the debug key, and accepts local login defaults for an optimized local
+  run. Build it with `:androidApp:assembleDevRelease` or select `devRelease`
+  in Android Studio. The `release` build type retains distribution verification.
 - The shared iOS `iosApp Dev Release` scheme uses a Release-derived
   `DevRelease` configuration with `KOTLIN_FRAMEWORK_BUILD_TYPE=Release` for
   Run/Profile. Non-archive DevRelease builds explicitly enable local defaults

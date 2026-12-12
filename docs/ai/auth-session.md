@@ -227,6 +227,10 @@ check and rebuild/embed the verified framework, even with Debug archive
 configuration or the IDE framework-build override, so an earlier credential-
 bearing IDE framework cannot be reused after defaults are disabled.
 
+For local Android testing with release optimization, select `devRelease` in
+Android Studio. It uses the usual development login defaults and signs with
+the local debug key. The regular `release` build checks for an embedded API key.
+
 For local iOS testing with release optimization, select the shared
 `iosApp Dev Release` scheme. Run/Profile use `DevRelease`, cloned from Release
 with `KOTLIN_FRAMEWORK_BUILD_TYPE=Release`. Non-archive DevRelease builds
