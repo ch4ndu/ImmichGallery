@@ -51,6 +51,10 @@ chunkEndIndex = candidate.sourceStartIndex + candidate.sourceCount
 
 ## Timeline Queue
 
+- For cached layouts, check geometry readiness when the worker starts, including
+  work resumed after scrolling. While both groupings rebuild, defer render
+  demand to the existing visible-bucket waiter. A competing single-group
+  repair can otherwise invalidate the full load's bucket epoch.
 - Timeline queues work by `timeBucket`, not by section.
 - `requestTimelineMosaicCacheReadForBuckets(...)` filters requests to loaded buckets and splits them into runnable versus deferred buckets based on scroll state, visible/target buckets, and `cacheMosaicResults`.
 - Timeline Mosaic work carries an explicit source:

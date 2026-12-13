@@ -32,13 +32,18 @@ internal fun ImageRequest.Builder.uncachedPreview(url: String): ImageRequest.Bui
         .diskCachePolicy(CachePolicy.DISABLED)
         .httpHeaders(NetworkHeaders.Builder().set("Cache-Control", "no-cache, no-store").build())
 
+// Match Immich's cache-busting query for HTTP caches and URL-keyed tile decoders.
+internal fun String.withImageRevision(revision: AssetEditRevision?): String =
+    if (revision == null || revision.needsRefresh) this
+    else this + (if ('?' in this) "&c=" else "?c=") + revision.revision
+
 internal fun ImageRequest.Builder.editedOriginal(url: String, revision: AssetEditRevision?): ImageRequest.Builder {
     if (revision == null) return data(url)
     if (revision.needsRefresh) {
         return uncachedPreview(url.substringBeforeLast("/original") + "/thumbnail?size=preview&edited=true")
     }
-    val identity = "$url|revision=${revision.revision}"
-    return data(url).diskCacheKey(identity).memoryCacheKey(identity)
+    val identity = url.withImageRevision(revision)
+    return data(identity).diskCacheKey(identity).memoryCacheKey(identity)
 }
 
 internal data class ViewerImagePrefetchTarget(

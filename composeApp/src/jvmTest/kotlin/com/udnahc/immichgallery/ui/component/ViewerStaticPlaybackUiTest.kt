@@ -16,6 +16,7 @@ import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.unit.dp
 import com.udnahc.immichgallery.LocalAppActive
 import com.udnahc.immichgallery.domain.model.*
+import com.udnahc.immichgallery.ui.model.StackUiMessage
 import com.udnahc.immichgallery.ui.util.PhotoOverlayReturnTarget
 import com.udnahc.immichgallery.ui.util.ViewerWindowPlacement
 import java.util.concurrent.atomic.AtomicReference
@@ -59,6 +60,46 @@ class ViewerStaticPlaybackUiTest {
             assertEquals(listOf(source to "a"), launches)
             assertNull(fixture.state.config)
         }
+    }
+
+    @Test fun firstMenuOpenKeepsActionsVisibleWhileResolvingStackAndStillOffersRetry() {
+        var availability by mutableStateOf<StackAvailability>(StackAvailability.Unknown)
+        var retried = false
+        compose.setContent {
+            DetailTopBarOverlay(
+                showTopBar = true, title = "Photo", onBack = {}, onInfo = {}, onCrop = {},
+                stackAvailability = availability,
+                onStackMenuOpened = { availability = StackAvailability.Checking(1L) },
+                onRetryStackCheck = { retried = true }
+            )
+        }
+        compose.mainClock.autoAdvance = false
+        fun openMenu() {
+            compose.onNodeWithContentDescription("More options").performClick()
+            compose.mainClock.advanceTimeBy(96)
+            compose.runOnIdle { assertIs<StackAvailability.Checking>(availability) }
+            compose.onNodeWithText("Crop").assertExists()
+            compose.onNodeWithText("Info").assertExists()
+            compose.onNodeWithText("Checking stack…").assertDoesNotExist()
+        }
+        openMenu()
+        compose.runOnIdle { availability = StackAvailability.NoStack }
+        compose.mainClock.advanceTimeBy(400)
+        compose.onNodeWithText("Checking stack…").assertDoesNotExist()
+        compose.onNodeWithText("Info").performClick()
+        compose.mainClock.advanceTimeBy(400)
+
+        compose.runOnIdle { availability = StackAvailability.Unknown }
+        compose.mainClock.advanceTimeByFrame()
+        openMenu()
+        compose.mainClock.advanceTimeBy(400)
+        val info = compose.onNodeWithText("Info").fetchSemanticsNode().boundsInRoot
+        val checking = compose.onNodeWithText("Checking stack…").fetchSemanticsNode().boundsInRoot
+        assertTrue(checking.top >= info.bottom)
+        compose.runOnIdle { availability = StackAvailability.Failed(StackUiMessage.RequestFailed) }
+        compose.mainClock.autoAdvance = true
+        compose.onNodeWithText("Retry stack check").performClick()
+        compose.runOnIdle { assertTrue(retried) }
     }
 
     @Test fun stackLoadsOffTheUiThreadAndEscapeReturnsFromLoadingAndFailure() {

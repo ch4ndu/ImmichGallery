@@ -38,6 +38,7 @@ import com.udnahc.immichgallery.domain.usecase.asset.ObserveAssetEditsUseCase
 import com.udnahc.immichgallery.domain.usecase.auth.GetLoginStatusUseCase
 import com.udnahc.immichgallery.ui.screen.crop.CropTools
 import com.udnahc.immichgallery.ui.screen.crop.LocalCropTools
+import com.udnahc.immichgallery.ui.screen.crop.RefreshPendingCrops
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
 import kotlinx.coroutines.withContext
@@ -169,6 +170,7 @@ private fun AppNavigationHost(
         ThumbnailEnvironment(admitted.ownerEpoch, SingletonImageLoader.get(context), admitted.sizes, edits)
     } else ThumbnailEnvironment(ownerEpoch = null, loader = null)
     CompositionLocalProvider(LocalThumbnailEnvironment provides environment, LocalCropTools provides tools) {
+        RefreshPendingCrops(online = mainViewModel?.isServerOnline?.collectAsState()?.value == true)
         NavHost(
             navController = navController,
             startDestination = startDestination,

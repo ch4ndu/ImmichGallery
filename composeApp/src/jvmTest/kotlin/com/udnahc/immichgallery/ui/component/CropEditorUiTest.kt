@@ -1,6 +1,9 @@
 package com.udnahc.immichgallery.ui.component
 
 import androidx.compose.animation.ExperimentalSharedTransitionApi
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.size
 import androidx.compose.material3.Button
 import androidx.compose.material3.Text
 import androidx.compose.runtime.CompositionLocalProvider
@@ -8,11 +11,16 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.graphics.toPixelMap
 import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.unit.dp
 import coil3.ImageLoader
 import coil3.PlatformContext
 import coil3.asImage
@@ -27,11 +35,13 @@ import com.udnahc.immichgallery.ui.screen.crop.CropEditor
 import com.udnahc.immichgallery.ui.screen.crop.CropTools
 import com.udnahc.immichgallery.ui.screen.crop.CropViewer
 import com.udnahc.immichgallery.ui.screen.crop.LocalCropTools
+import com.udnahc.immichgallery.ui.screen.crop.RefreshPendingCrops
 import com.udnahc.immichgallery.ui.screen.crop.cropEditorSession
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.awaitCancellation
 import org.jetbrains.skia.Bitmap
+import org.jetbrains.skia.IRect
 import org.junit.After
 import org.junit.Rule
 import org.junit.Test
@@ -47,8 +57,9 @@ class CropEditorUiTest {
         add(Interceptor { chain ->
             requests.add(chain.request)
             val bitmap = Bitmap().apply {
-                allocN32Pixels(64, 32)
+                allocN32Pixels(64, if (chain.request.data == reload) 64 else 32)
                 erase(0xff223344.toInt())
+                if (chain.request.data == preview) erase(0xff00aa00.toInt(), IRect.makeXYWH(24, 8, 16, 16))
             }
             SuccessResult(bitmap.asImage(), chain.request, DataSource.MEMORY)
         })
@@ -110,6 +121,87 @@ class CropEditorUiTest {
         compose.onNodeWithText("Save").assertIsNotEnabled()
         press(Key.Escape)
         compose.onNodeWithTag("media:b:selected").assertIsDisplayed()
+        assertTrue(writes.isEmpty())
+    }
+
+    @Test
+    fun saveShowsSelectedPixelsInViewerAndGridUntilAutomaticRefreshCompletes() {
+        val release = CompletableDeferred<Unit>()
+        val access = tools(beforeRefresh = { release.await() })
+        compose.setContent {
+            fixture.Content {
+                CompositionLocalProvider(
+                    LocalThumbnailEnvironment provides ThumbnailEnvironment(2, loader, edits = edits),
+                    LocalCropTools provides access,
+                    LocalViewerPlaybackEnvironment provides null
+                ) {
+                    RefreshPendingCrops(online = true)
+                    val session = checkNotNull(cropEditorSession())
+                    val editor = session.editor
+                    when {
+                        editor != null -> CropEditor(session, editor) {}
+                        edits.isEmpty() -> Button({ session.open(CropViewer(), "b", access) }) { Text("Open") }
+                        else -> Row {
+                            Box(Modifier.size(160.dp).testTag("viewer")) {
+                                AssetPage(assets[1], apiKey = "", isCurrentPage = true, onTap = {})
+                            }
+                            ThumbnailCell(assets[1], {}, Modifier.size(96.dp).testTag("grid"))
+                        }
+                    }
+                }
+            }
+        }
+        compose.onNodeWithText("Open").performClick()
+        waitForSquare()
+        compose.onNodeWithText("Square").performClick()
+        compose.onNodeWithText("Save").performClick()
+        compose.waitUntil { compose.onAllNodesWithTag("grid").fetchSemanticsNodes().isNotEmpty() }
+        try {
+            for (tag in listOf("viewer", "grid")) {
+                val pixels = compose.onNodeWithTag(tag).captureToImage().toPixelMap()
+                // The square selected in the editor is green. Its surroundings are dark.
+                assertEquals(0xff00aa00.toInt(), pixels[pixels.width / 5, pixels.height / 2].toArgb(), tag)
+            }
+            assertTrue(requests.none { it.data == reload })
+        } finally {
+            release.complete(Unit)
+        }
+        compose.waitUntil(5_000) { edits["b"]?.image?.needsRefresh == false }
+        compose.waitUntil(5_000) { requests.any { it.data == "fixture://b/thumbnail?c=saved" } }
+        compose.onNodeWithContentDescription("Edited photo", useUnmergedTree = true).assertIsDisplayed()
+        compose.runOnIdle { access.refreshRequest++ }
+        compose.waitUntil(5_000) {
+            requests.any { it.data == "fixture://b/thumbnail?c=saved" && it.diskCachePolicy == CachePolicy.WRITE_ONLY }
+        }
+        assertEquals(1, requests.count { it.data == reload })
+        assertEquals(1, writes.size)
+    }
+
+    @Test
+    fun galleryRefreshCanRestartAPendingEditWithNoViewerOrEditor() {
+        val image = AssetEditRevision("b", "restored", true, permissions.session)
+        edits = mapOf("b" to AssetEditState(image, SavedCropGeometry(1f, true, emptyList())))
+        val started = CompletableDeferred<Unit>()
+        val access = tools(beforeRefresh = { if (started.complete(Unit)) awaitCancellation() })
+        compose.setContent {
+            fixture.Content {
+                CompositionLocalProvider(
+                    LocalThumbnailEnvironment provides ThumbnailEnvironment(2, loader, edits = edits),
+                    LocalCropTools provides access
+                ) {
+                    RefreshPendingCrops(online = true)
+                    ThumbnailCell(assets[1], {}, Modifier.size(96.dp))
+                }
+            }
+        }
+        compose.waitUntil { started.isCompleted }
+        compose.runOnIdle { access.refreshRequest++ }
+        compose.waitUntil(5_000) {
+            compose.onAllNodesWithContentDescription("Edited photo", useUnmergedTree = true)
+                .fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNodeWithContentDescription("Preview may be out of date").assertDoesNotExist()
+        assertTrue(requests.any { it.data == "fixture://b/thumbnail?c=restored" })
         assertTrue(writes.isEmpty())
     }
 
@@ -200,12 +292,13 @@ class CropEditorUiTest {
         compose.onNodeWithText("Save").performClick()
         compose.waitUntil { writes.isNotEmpty() }
         compose.runOnIdle { generation++ }
-        waitForSquare()
-        compose.onNodeWithText("100 × 100").assertIsDisplayed()
+        compose.onNodeWithContentDescription("b.jpg").assertIsDisplayed()
+        compose.onNodeWithContentDescription("Crop selection").assertDoesNotExist()
         compose.onNodeWithText("Save").assertIsNotEnabled()
         press(Key.Enter)
         compose.runOnIdle { pending = true }
         compose.onNodeWithContentDescription("Crop selection").assertDoesNotExist()
+        compose.onNodeWithContentDescription("b.jpg").assertDoesNotExist()
         release.complete(Unit)
         compose.waitUntil { edits.isNotEmpty() }
         compose.runOnIdle {
@@ -313,7 +406,11 @@ class CropEditorUiTest {
         assertTrue(edits.isEmpty())
     }
 
-    private fun tools(access: CropPermissions? = permissions, beforeSave: suspend () -> Unit = {}) =
+    private fun tools(
+        access: CropPermissions? = permissions,
+        beforeRefresh: suspend () -> Unit = {},
+        beforeSave: suspend () -> Unit = {}
+    ) =
         CropTools(
             access,
             load = { id, grants ->
@@ -332,9 +429,10 @@ class CropEditorUiTest {
                 CropSaveResult.Accepted(saved)
             },
             refresh = { image, fetch ->
+                beforeRefresh()
                 fetch(reload).also { success ->
                     if (success) {
-                        val next = image.copy(revision = "refreshed", needsRefresh = false)
+                        val next = image.copy(needsRefresh = false)
                         edits = mapOf(image.assetId to edits.getValue(image.assetId).copy(image = next))
                     }
                 }

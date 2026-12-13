@@ -29,6 +29,8 @@ internal val LocalCropViewer = compositionLocalOf { CropViewer() }
 internal class CropEditorSession : ViewModel() {
     var editor by mutableStateOf<CropEditorViewModel?>(null)
         private set
+    var savingPreview by mutableStateOf<CropPreview?>(null)
+        private set
     private var operation: Job? = null
 
     fun open(viewer: CropViewer, id: String, tools: CropTools) {
@@ -44,14 +46,16 @@ internal class CropEditorSession : ViewModel() {
         operation = viewModelScope.launch { model.load(tools) }
     }
 
-    fun save(model: CropEditorViewModel, tools: CropTools) {
+    fun save(model: CropEditorViewModel, tools: CropTools, preview: CropPreview) {
         if (editor !== model || operation?.isActive == true) return
+        savingPreview = preview
         operation = viewModelScope.launch { model.save(tools) }
     }
 
     fun close(model: CropEditorViewModel) {
         if (editor !== model) return
         editor = null
+        savingPreview = null
         operation?.cancel()
         operation = null
     }

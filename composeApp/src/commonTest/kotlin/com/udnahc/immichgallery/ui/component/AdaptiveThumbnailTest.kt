@@ -39,6 +39,8 @@ class AdaptiveThumbnailTest {
         val before = assertNotNull(asset.thumbnailSource(refreshed).select(target, true, sizes))
         val after = assertNotNull(asset.thumbnailSource(next).select(target, true, sizes))
         assertNotEquals(before.diskKey, after.diskKey)
+        assertTrue(before.url.endsWith("&c=first"))
+        assertTrue(after.url.endsWith("&c=second"))
         assertNotEquals(before.memoryKey, after.memoryKey)
         val assets = listOf(asset.copy(id = "other"), asset)
         val projected = assets.withEditGeometry(mapOf("a" to refreshed))

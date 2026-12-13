@@ -11,7 +11,8 @@ read `docs/ai/timeline-sync.md`.
 
 A crop in the normal viewer updates the matching asset and its affected
 bucket snapshots. Reload changed materialized buckets from Room. A recrop
-with unchanged layout inputs refreshes image identity only. See the
+with unchanged layout inputs refreshes image identity only. Keep the viewer
+open during layout repair. Gallery Refresh also retries pending edits. See the
 [shared editor rules](ai/media-viewer.md#photo-cropping).
 
 Desktop **Start slideshow in new window** uses a separate window-owned loader

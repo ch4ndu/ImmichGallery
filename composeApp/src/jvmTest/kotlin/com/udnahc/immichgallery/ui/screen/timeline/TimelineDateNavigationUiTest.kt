@@ -2,6 +2,7 @@ package com.udnahc.immichgallery.ui.screen.timeline
 
 import androidx.lifecycle.viewModelScope
 import androidx.room.execSQL
+import androidx.room.immediateTransaction
 import androidx.room.useWriterConnection
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -28,8 +29,10 @@ import androidx.compose.ui.graphics.toAwtImage
 import java.io.File
 import javax.imageio.ImageIO
 import com.udnahc.immichgallery.LocalAppActive
+import com.udnahc.immichgallery.data.local.entity.AssetEditRevisionEntity
 import com.udnahc.immichgallery.data.local.entity.TimelineAssetCrossRef
 import com.udnahc.immichgallery.data.repository.ServerConfigRepository
+import com.udnahc.immichgallery.data.repository.TimelineMosaicCacheRepository
 import com.udnahc.immichgallery.data.repository.TimelineRepository
 import com.udnahc.immichgallery.data.repository.TimelineUpgradeFixture
 import com.udnahc.immichgallery.ui.navigation.MainScreen
@@ -48,11 +51,15 @@ import com.udnahc.immichgallery.domain.model.RowItem
 import com.udnahc.immichgallery.domain.model.TimelineBucket
 import com.udnahc.immichgallery.domain.model.TimelineDateTarget
 import com.udnahc.immichgallery.domain.model.TimelineDisplayIndex
+import com.udnahc.immichgallery.domain.model.TimelineGroupSize
 import com.udnahc.immichgallery.domain.model.TimelinePageIndex
 import com.udnahc.immichgallery.domain.model.ViewConfig
 import com.udnahc.immichgallery.ui.model.ConnectionUiMessage
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.job
 import kotlinx.coroutines.runBlocking
 import org.koin.compose.KoinIsolatedContext
@@ -328,6 +335,71 @@ class TimelineDateNavigationUiTest {
                         config.hasTargetRowHeight(RowHeightScope.TIMELINE)
                 }
                 assertEquals(target, config.getTargetRowHeight(RowHeightScope.TIMELINE))
+            }
+        }
+    }
+
+    @Test
+    fun cropInLoadedMonthRebuildsBothMosaicGroupsWithoutRetry() {
+        val month = "2026-01"
+        TimelineUpgradeFixture().use { fixture ->
+            fixture.catalog = """[{"timeBucket":"$month","count":2}]"""
+            runBlocking {
+                val timeline = fixture.graph.koin.get<TimelineRepository>()
+                timeline.syncBuckets().getOrThrow()
+                timeline.syncBucketAssets(month).getOrThrow()
+                timeline.markColdTimelineSyncComplete()
+            }
+            fixture.online = false
+            fixture.reopen()
+            fixture.graph.koin.get<ServerConfigRepository>().setViewConfig(ViewConfig())
+            withMountedTimeline(fixture) { model ->
+                fun renderedPhoto() = model.state.value.displayItems.firstNotNullOfOrNull { item ->
+                    when (item) {
+                        is RowItem -> item.photos.firstOrNull { it.asset.id == "after" }
+                        is MosaicBandItem -> item.tiles.firstOrNull { it.photo.asset.id == "after" }?.photo
+                        else -> null
+                    }
+                }?.asset
+                compose.waitUntil(timeoutMillis = 10_000) {
+                    model.timelineSkeleton.value.status == TimelineSkeletonLoadStatus.Loaded && renderedPhoto() != null
+                }
+                val failure = model.viewModelScope.async(Dispatchers.Unconfined) {
+                    model.timelineSkeleton.first { it.status == TimelineSkeletonLoadStatus.Failed }
+                }
+                repeat(20) { i ->
+                    val ratio = if (i % 2 == 0) 0.5f else 1.5f
+                    // Mirror the crop commit while the original photo is already visible.
+                    runBlocking {
+                        val dao = fixture.database.assetDao()
+                        fixture.database.useWriterConnection { writer ->
+                            writer.immediateTransaction {
+                                val original = dao.getAssetsByIds(listOf("after")).single()
+                                dao.upsertAssetsRefreshingTimelineSnapshots(
+                                    listOf(original.copy(aspectRatio = ratio, isEdited = true, editsResolved = true))
+                                )
+                                dao.upsertEditRevision(AssetEditRevisionEntity(original.id, "crop-$i", true))
+                            }
+                        }
+                    }
+                    compose.waitUntil(timeoutMillis = 10_000) {
+                        assertFalse(failure.isCompleted, "Crop entered Mosaic layout failure")
+                        model.timelineSkeleton.value.status == TimelineSkeletonLoadStatus.Loaded &&
+                            renderedPhoto()?.let { it.isEdited && it.aspectRatio == ratio } == true
+                    }
+                    val identity = assertNotNull(model.timelineSkeleton.value.identity)
+                    val cache = fixture.graph.koin.get<TimelineMosaicCacheRepository>()
+                    runBlocking {
+                        for (group in listOf(TimelineGroupSize.MONTH, TimelineGroupSize.DAY)) {
+                            val skeleton = cache.getTimelineMosaicSkeleton(
+                                group, identity.columnCount, model.state.value.viewConfig.mosaicFamilies,
+                                identity.geometryRequest, setOf(month)
+                            ).getOrThrow()
+                            assertEquals(2, skeleton.buckets[month]?.assetCount)
+                        }
+                    }
+                }
+                assertFalse(failure.isCompleted)
             }
         }
     }

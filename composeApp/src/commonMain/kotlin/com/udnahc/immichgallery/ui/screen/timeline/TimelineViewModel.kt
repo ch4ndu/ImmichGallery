@@ -1397,6 +1397,9 @@ class TimelineViewModel(
                     old != null && old != verification.fingerprints[key]
                 }
                 mutateTimelineRuntime {
+                    // The next materialization suspends. Retire an older full
+                    // read before it can report failure for the new fingerprint.
+                    if (changed.isNotEmpty()) cancelSkeletonLoadLocked()
                     (changed + removed).forEach { invalidateRuntimeMosaicAssignmentsLocked(it) }
                     if (removed.isNotEmpty()) {
                         invalidatePreparedSkeletonBucketsLocked(removed, removedBuckets = removed)
@@ -1965,9 +1968,7 @@ class TimelineViewModel(
                         )
             if (!invalidatesMosaic) return@mutateTimelineRuntime false
 
-            skeletonLoadJob?.cancel()
-            skeletonLoadJob = null
-            skeletonLoadGeneration++
+            cancelSkeletonLoadLocked()
             mosaicPublication.repairRequired.value = emptySet()
             mosaicPublication.recomputedRepair.value = emptySet()
             advanceTimelineMosaicRuntimeGeneration("applied-config")
@@ -5387,6 +5388,12 @@ class TimelineViewModel(
         return restored
     }
 
+    private fun cancelSkeletonLoadLocked() {
+        skeletonLoadGeneration++
+        skeletonLoadJob?.cancel()
+        skeletonLoadJob = null
+    }
+
     internal suspend fun requestPersistedBucketGeometryForCachedBuckets(
         sessionStamp: SessionOperationStamp =
             sessionOperationRunner.stampForOwner(ownerSessionEpoch),
@@ -6002,6 +6009,13 @@ class TimelineViewModel(
         }
         val config = _uiConfig.value
         if (config.viewConfig.cacheMosaicResults) {
+            // A rematerialized crop or scroll resume can request a render
+            // while both groupings are rebuilding. A single-group runtime
+            // repair would advance the bucket epoch and invalidate that work.
+            if (request.source == TimelineMosaicWorkSource.RenderDemand && !timelineGeometryReady.value) {
+                requestVisibleTimelineMosaicCacheRead(request.sessionStamp)
+                return
+            }
             loadPersistedMosaicAssignmentsForBuckets(
                 timeBuckets = setOf(timeBucket),
                 expectedWorkToken = token,

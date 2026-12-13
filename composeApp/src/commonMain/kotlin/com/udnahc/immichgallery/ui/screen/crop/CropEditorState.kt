@@ -1,6 +1,12 @@
 package com.udnahc.immichgallery.ui.screen.crop
 
 import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import coil3.Image
 import com.udnahc.immichgallery.domain.model.AssetCrop
 import com.udnahc.immichgallery.domain.model.AssetEditRevision
 import com.udnahc.immichgallery.domain.model.CropChange
@@ -8,6 +14,7 @@ import com.udnahc.immichgallery.domain.model.CropEditorData
 import com.udnahc.immichgallery.domain.model.CropPermissions
 import com.udnahc.immichgallery.domain.model.CropSaveResult
 import com.udnahc.immichgallery.domain.model.CropUnavailable
+import kotlinx.coroutines.Job
 
 internal class CropTools(
     val permissions: CropPermissions?,
@@ -16,7 +23,19 @@ internal class CropTools(
     val refresh: suspend (AssetEditRevision, suspend (String) -> Boolean) -> Boolean,
     val ownerEpoch: Long? = permissions?.session?.ownerEpoch,
     val permissionsPending: Boolean = false
-)
+) {
+    // At most the last bounded editor preview, scoped to this gallery admission.
+    var savedPreview by mutableStateOf<Pair<AssetEditRevision, CropPreview>?>(null)
+    var refreshRequest by mutableIntStateOf(0)
+    val refreshing = mutableStateMapOf<AssetEditRevision, Job>()
+
+    fun previewFor(image: AssetEditRevision): CropPreview? =
+        savedPreview?.takeIf { (saved, _) ->
+            saved.assetId == image.assetId && saved.session == image.session && saved.revision == image.revision
+        }?.second
+}
+
+internal class CropPreview(val source: Image, val draft: CropDraft)
 
 internal val LocalCropTools = compositionLocalOf<CropTools?> { null }
 

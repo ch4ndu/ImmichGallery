@@ -31,6 +31,8 @@ class AssetPageContentTest {
         val state = initial.copy(revision = refreshed)
         val updated = state.imageRequest(context) { null }
         val prefetched = target.copy(revision = refreshed).imageRequest(context)
+        assertEquals("original?c=refreshed", updated.data)
+        assertEquals(updated.data, prefetched.data)
         assertNotEquals(firstRequest.diskCacheKey, updated.diskCacheKey)
         assertNotEquals(firstRequest.memoryCacheKey, updated.memoryCacheKey)
         assertEquals(prefetched.diskCacheKey, updated.diskCacheKey)

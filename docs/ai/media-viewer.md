@@ -25,9 +25,13 @@ video playback, or desktop viewer shortcuts.
   dismissal. Save or Enter commits one changed selection. Remove crop needs
   explicit Save. PUT any remaining transforms. Only DELETE a sole crop with
   delete permission. Expanding to full frame cannot bypass removal checks.
-- Return to the same asset. Mark the preview provisional until **Refresh image**
-  decodes an uncached image. Keep refresh available for locally edited photos.
-  A successful decode cannot prove that Immich finished regenerating pixels.
+- Show the selected region and a spinner during Save. Return to the same
+  asset and use the bounded editor image for the latest local preview while
+  Immich generates replacements. Clip the transformed selection in both the
+  viewer and grid. Match the asset, session and revision before drawing.
+- The foreground gallery refreshes pending edits independently of the viewer.
+  Keep **Refresh image** available for manual recovery. Neither action repeats
+  the edit. A decode alone cannot establish pixel freshness.
 
 ## Viewer Owners
 
@@ -130,6 +134,9 @@ video playback, or desktop viewer shortcuts.
   A zero count is unknown because sparse metadata-search responses can omit
   nested stack data; opening the overflow menu starts one lazy authoritative
   `GetAssetStackUseCase` preflight for that asset.
+- Keep the regular menu actions above the stack rows. Start the lookup on
+  tap and defer newly resolving rows through the opening animation. Known
+  stack actions appear immediately.
 - Preflight state is explicit and viewer-local: `Unknown`, `Checking`,
   `Available`, `NoStack`, or retryable `Failed`. Only a successful current
   asset response without a stack publishes `NoStack`; permission, unavailable,

@@ -35,6 +35,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -259,7 +260,8 @@ class AssetRepository(
             checksum = checksum,
             edits = edits,
             editIds = response.edits.map { it.id },
-            revision = revision
+            revision = revision,
+            thumbhash = asset.thumbhash?.takeIf { it.isNotBlank() }
         )
     }
 
@@ -279,7 +281,8 @@ class AssetRepository(
                             error is IllegalArgumentException
                         ) CropSaveResult.Conflict else CropSaveResult.Failed
                     }
-                if (fresh != editor) return@withOperationForStamp CropSaveResult.Conflict
+                // An earlier edit's thumbnail can finish while the editor is open.
+                if (fresh.copy(thumbhash = editor.thumbhash) != editor) return@withOperationForStamp CropSaveResult.Conflict
                 currentCoroutineContext().ensureActive()
                 val failure = submitEdits(editor, replacement)
                 if (failure != null) return@withOperationForStamp failure
@@ -287,7 +290,7 @@ class AssetRepository(
                 runSuspendCatching {
                     sessionStateRepository.withCommit(token) {
                         currentCoroutineContext().ensureActive()
-                        val state = commitCrop(editor, replacement)
+                        val state = commitCrop(fresh, replacement)
                         CropSaveResult.Accepted(state)
                     }
                 }.getOrElse { CropSaveResult.AcceptedCacheFailed }
@@ -356,13 +359,31 @@ class AssetRepository(
                 SavedCropGeometry(aspect, replacement.isEdited, buckets)
             }
         }
-        val state = AssetEditState(image, geometry)
+        val state = AssetEditState(image, geometry, previousThumbhash = editor.thumbhash)
         editStates.value = editStates.value.orEmpty() + (id to state)
         return state
     }
 
-    // The viewer supplies one uncached decode. Success only means an image
-    // loaded, and never establishes that Immich has regenerated its pixels.
+    // Immich queues derivative generation after accepting the write. Avoid
+    // caching the previous crop, even for a move with the same aspect ratio.
+    private suspend fun loadEditedPreview(state: AssetEditState, reload: suspend (String) -> Boolean): Boolean {
+        val image = state.image
+        val waits = if (image.needsRefresh) listOf(400L, 900L, 1800L, 3600L) else listOf(0L)
+        for ((attempt, wait) in waits.withIndex()) {
+            delay(wait)
+            if (editStates.value?.get(image.assetId)?.image != image) return false
+            // Tiny edits can have identical hashes. On the last attempt rely
+            // on the decoded dimensions, as we also do for restored edits.
+            if (state.previousThumbhash != null && attempt < waits.lastIndex) {
+                val info = runSuspendCatching { apiService.getAssetInfo(image.assetId) }.getOrNull()
+                if (info?.thumbhash == state.previousThumbhash) continue
+            }
+            val url = previewUrl(image.assetId, edited = true) + "&c=" + Uuid.random()
+            if (reload(url)) return true
+        }
+        return false
+    }
+
     internal suspend fun refreshCrop(
         expected: AssetEditRevision,
         reload: suspend (previewUrl: String) -> Boolean
@@ -374,14 +395,17 @@ class AssetRepository(
                 editStates.value?.get(id)
             }
             if (current == null || current.image != expected) return@runSuspendCatching false
-            if (!reload(previewUrl(id, edited = true))) return@runSuspendCatching false
+            if (!loadEditedPreview(current, reload)) return@runSuspendCatching false
             sessionStateRepository.withCommit(token) {
                 currentCoroutineContext().ensureActive()
                 val latest = editStates.value?.get(id)
                 if (latest == null || latest.image != expected) return@withCommit false
-                val image = expected.copy(revision = Uuid.random().toString(), needsRefresh = false)
+                // Pending previews bypass both caches. Keep the save's revision
+                // stable for page fetches and editors already using that crop.
+                val image = if (expected.needsRefresh) expected.copy(needsRefresh = false)
+                    else expected.copy(revision = Uuid.random().toString())
                 database.assetDao().upsertEditRevision(AssetEditRevisionEntity(id, image.revision, false))
-                editStates.value = editStates.value.orEmpty() + (id to latest.copy(image = image))
+                editStates.value = editStates.value.orEmpty() + (id to latest.copy(image = image, previousThumbhash = null))
                 true
             }
         }.getOrDefault(false)

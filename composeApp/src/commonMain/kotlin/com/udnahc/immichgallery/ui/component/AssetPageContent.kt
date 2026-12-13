@@ -81,6 +81,8 @@ import coil3.request.crossfade
 import com.github.panpf.zoomimage.CoilZoomAsyncImage
 import com.github.panpf.zoomimage.rememberCoilZoomState
 import com.udnahc.immichgallery.LocalAppActive
+import com.udnahc.immichgallery.ui.screen.crop.CroppedPreview
+import com.udnahc.immichgallery.ui.screen.crop.LocalCropTools
 import com.udnahc.immichgallery.canDrawGalleryImages
 import com.udnahc.immichgallery.domain.model.Asset
 import com.udnahc.immichgallery.domain.model.AssetType
@@ -845,6 +847,8 @@ private fun ThumbnailImageLayer(
     }
 }
 
+private const val STACK_MENU_REVEAL_DELAY_MS = 250L
+
 @Composable
 internal fun DetailTopBarOverlay(
     showTopBar: Boolean,
@@ -907,6 +911,14 @@ internal fun DetailTopBarOverlay(
                 }
                 Box {
                     var menuExpanded by remember { mutableStateOf(false) }
+                    var deferStackRows by remember { mutableStateOf(false) }
+                    // Keep a quick Checking → NoStack lookup from resizing the opening popup.
+                    if (menuExpanded && deferStackRows) {
+                        LaunchedEffect(Unit) {
+                            delay(STACK_MENU_REVEAL_DELAY_MS)
+                            deferStackRows = false
+                        }
+                    }
                     // Closing or disposing an open menu always reports the release.
                     DisposableEffect(menuExpanded) {
                         val expanded = menuExpanded
@@ -915,6 +927,8 @@ internal fun DetailTopBarOverlay(
                     }
                     IconButton(
                         onClick = {
+                            deferStackRows = stackAvailability is StackAvailability.Checking ||
+                                (stackAvailability == StackAvailability.Unknown && stackCount == 0 && onStackMenuOpened != null)
                             onStackMenuOpened?.invoke()
                             menuExpanded = true
                         },
@@ -930,6 +944,50 @@ internal fun DetailTopBarOverlay(
                         expanded = menuExpanded,
                         onDismissRequest = { menuExpanded = false }
                     ) {
+                        if (onCrop != null) {
+                            DropdownMenuItem(
+                                modifier = Modifier.padding(horizontal = Dimens.smallSpacing),
+                                text = { Text(stringResource(Res.string.crop_photo)) },
+                                leadingIcon = { Icon(painterResource(Res.drawable.ic_crop), contentDescription = null) },
+                                onClick = {
+                                    menuExpanded = false
+                                    onCrop()
+                                }
+                            )
+                        }
+                        if (onSlideshowInNewWindow != null) {
+                            DropdownMenuItem(
+                                modifier = Modifier.padding(horizontal = Dimens.smallSpacing),
+                                text = { Text(stringResource(Res.string.slideshow_new_window)) },
+                                onClick = { menuExpanded = false; onSlideshowInNewWindow() },
+                                leadingIcon = { Icon(painterResource(Res.drawable.ic_play), contentDescription = null) }
+                            )
+                        }
+                        if (onSlideshow != null) {
+                            DropdownMenuItem(
+                                modifier = Modifier.padding(horizontal = Dimens.smallSpacing),
+                                text = { Text(stringResource(Res.string.detail_slideshow)) },
+                                onClick = { menuExpanded = false; onSlideshow() },
+                                leadingIcon = {
+                                    Icon(
+                                        painterResource(Res.drawable.ic_play),
+                                        contentDescription = null
+                                    )
+                                }
+                            )
+                        }
+                        DropdownMenuItem(
+                            modifier = Modifier.padding(horizontal = Dimens.smallSpacing),
+                            text = { Text(stringResource(Res.string.detail_info)) },
+                            onClick = { menuExpanded = false; onInfo() },
+                            leadingIcon = {
+                                Icon(
+                                    painterResource(Res.drawable.ic_info),
+                                    contentDescription = null
+                                )
+                            }
+                        )
+                        if (deferStackRows) return@DropdownMenu
                         when (
                             val stackPresentation = stackMenuPresentation(
                                 stackCount,
@@ -991,49 +1049,6 @@ internal fun DetailTopBarOverlay(
 
                             StackMenuPresentation.Hidden -> Unit
                         }
-                        if (onCrop != null) {
-                            DropdownMenuItem(
-                                modifier = Modifier.padding(horizontal = Dimens.smallSpacing),
-                                text = { Text(stringResource(Res.string.crop_photo)) },
-                                leadingIcon = { Icon(painterResource(Res.drawable.ic_crop), contentDescription = null) },
-                                onClick = {
-                                    menuExpanded = false
-                                    onCrop()
-                                }
-                            )
-                        }
-                        if (onSlideshowInNewWindow != null) {
-                            DropdownMenuItem(
-                                modifier = Modifier.padding(horizontal = Dimens.smallSpacing),
-                                text = { Text(stringResource(Res.string.slideshow_new_window)) },
-                                onClick = { menuExpanded = false; onSlideshowInNewWindow() },
-                                leadingIcon = { Icon(painterResource(Res.drawable.ic_play), contentDescription = null) }
-                            )
-                        }
-                        if (onSlideshow != null) {
-                            DropdownMenuItem(
-                                modifier = Modifier.padding(horizontal = Dimens.smallSpacing),
-                                text = { Text(stringResource(Res.string.detail_slideshow)) },
-                                onClick = { menuExpanded = false; onSlideshow() },
-                                leadingIcon = {
-                                    Icon(
-                                        painterResource(Res.drawable.ic_play),
-                                        contentDescription = null
-                                    )
-                                }
-                            )
-                        }
-                        DropdownMenuItem(
-                            modifier = Modifier.padding(horizontal = Dimens.smallSpacing),
-                            text = { Text(stringResource(Res.string.detail_info)) },
-                            onClick = { menuExpanded = false; onInfo() },
-                            leadingIcon = {
-                                Icon(
-                                    painterResource(Res.drawable.ic_info),
-                                    contentDescription = null
-                                )
-                            }
-                        )
                     }
                 }
             }
@@ -1107,6 +1122,13 @@ private fun ImageContent(
         mutableStateOf(false)
     }
 
+    val localCrop = if (canDraw && loader != null && !hasAcceptedImage && loadState.revision != null) {
+        LocalCropTools.current?.previewFor(loadState.revision)
+    } else null
+    if (localCrop != null) {
+        CroppedPreview(localCrop, modifier.fillMaxSize().clickable(onClick = onTap))
+        if (loadState.revision?.needsRefresh == true || !isActive) return
+    }
     if (loadState.hasError) {
         ErrorState(
             message = stringResource(Res.string.detail_failed_image),

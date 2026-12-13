@@ -222,17 +222,9 @@ fun TimelineScreen(
         ) {}
         return
     }
-    if (state.hasVerifiedCatalog && state.viewConfig.mosaicEnabled && state.viewConfig.cacheMosaicResults &&
+    val gridLayoutFailed = state.hasVerifiedCatalog && state.viewConfig.mosaicEnabled && state.viewConfig.cacheMosaicResults &&
         skeletonStatus == TimelineSkeletonLoadStatus.Failed && state.pageIndex.totalPages > 0 &&
         state.displayItems.none { it is RowItem || it is MosaicBandItem || it is PhotoItem }
-    ) {
-        LoadingErrorContent(
-            isLoading = false,
-            error = TimelineUiMessage.MosaicLayoutFailed.asText(),
-            onRetry = viewModel::retryMosaicLayout
-        ) {}
-        return
-    }
 
     val coldBanner = when {
         connectionError != null && state.hasVerifiedCatalog -> connectionError
@@ -263,10 +255,19 @@ fun TimelineScreen(
                 )
             )
         },
-        content = { showOverlay, transitionAssetId, hiddenAssetId, onPhotoClick ->
+        content = grid@{ showOverlay, transitionAssetId, hiddenAssetId, onPhotoClick ->
             SideEffect {
                 if (!showOverlay) mountedKey = null
                 else if (mountedKey == null || resolveInHost) mountedKey = openingKey
+            }
+            // A grid-only cache failure must never tear down an open viewer or editor.
+            if (gridLayoutFailed && !showOverlay) {
+                LoadingErrorContent(
+                    isLoading = false,
+                    error = TimelineUiMessage.MosaicLayoutFailed.asText(),
+                    onRetry = viewModel::retryMosaicLayout
+                ) {}
+                return@grid
             }
             // Grid is no longer wrapped in its own AnimatedVisibility — it stays
             // composed behind the overlay so drag-to-dismiss reveals it.

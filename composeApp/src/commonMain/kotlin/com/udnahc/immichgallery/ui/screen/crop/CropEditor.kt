@@ -22,11 +22,14 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.toSize
 import coil3.Image
+import coil3.ImageLoader
+import coil3.PlatformContext
 import coil3.compose.LocalPlatformContext
 import coil3.compose.asPainter
 import coil3.request.ImageRequest
 import coil3.request.SuccessResult
 import com.udnahc.immichgallery.LocalAppActive
+import com.udnahc.immichgallery.canDrawGalleryImages
 import com.udnahc.immichgallery.domain.model.*
 import com.udnahc.immichgallery.ui.component.thumbnailEnvironment
 import com.udnahc.immichgallery.ui.component.uncachedPreview
@@ -35,7 +38,11 @@ import com.udnahc.immichgallery.ui.util.PlatformBackHandler
 import immichgallery.composeapp.generated.resources.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import org.jetbrains.compose.resources.painterResource
 import org.jetbrains.compose.resources.stringResource
@@ -70,7 +77,14 @@ internal fun CropEditor(
     LaunchedEffect(model, accepted, published, loader) {
         if (accepted && loader != null && published != null && published.session == model.permissions.session &&
             published.assetId == model.id && published.revision != draft?.editor?.revision
-        ) close()
+        ) {
+            val saved = (state.result as? CropSaveResult.Accepted)?.state?.image
+            val preview = session.savingPreview
+            if (tools != null && saved?.revision == published.revision && preview != null) {
+                tools.savedPreview = published to preview
+            }
+            close()
+        }
     }
     var previewAttempt by remember(model) { mutableIntStateOf(0) }
     var preview by remember(model, loader) { mutableStateOf<Image?>(null) }
@@ -86,8 +100,9 @@ internal fun CropEditor(
             if (editorFocus?.hasFocus != true) focus.requestFocus()
         }
     }
-    LaunchedEffect(draft?.editor, loader, active, previewAttempt) {
-        if (draft == null || loader == null || !active || preview != null) return@LaunchedEffect
+    val savingPreview = session.savingPreview?.takeIf { state.saving || accepted }
+    LaunchedEffect(draft?.editor, loader, active, previewAttempt, savingPreview) {
+        if (draft == null || loader == null || !active || preview != null || savingPreview != null) return@LaunchedEffect
         previewFailed = false
         val request = ImageRequest.Builder(context).uncachedPreview(draft.editor.previewUrl).build()
         preview = withContext(Dispatchers.IO) {
@@ -99,7 +114,12 @@ internal fun CropEditor(
     val busy = state.saving || accepted
     val canSave = active && preview != null && draft?.canSave == true && !busy &&
         !state.confirmDiscard && !acceptedWithoutCache
-    val save: () -> Unit = { if (canSave && tools != null) session.save(model, tools) }
+    val save: () -> Unit = {
+        val image = preview
+        if (canSave && tools != null && image != null && draft != null) {
+            session.save(model, tools, CropPreview(image, draft))
+        }
+    }
     val cancel: () -> Unit = {
         if (!busy) {
             if (acceptedWithoutCache) close() else model.dismiss(close)
@@ -149,6 +169,14 @@ internal fun CropEditor(
             }
             val image = preview
             when {
+                savingPreview != null && canDrawGalleryImages && environment.ownerEpoch == model.permissions.session.ownerEpoch &&
+                    LocalCropTools.current?.permissionsPending != true -> {
+                    CroppedPreview(savingPreview, Modifier.fillMaxWidth().weight(1f),
+                        description = savingPreview.draft.editor.fileName)
+                    if (onRetryTimelineBucket != null) {
+                        TextButton(onClick = onRetryTimelineBucket) { Text(stringResource(Res.string.retry)) }
+                    }
+                }
                 onRetryTimelineBucket != null || state.unavailable != null || previewFailed -> {
                     val message = if (onRetryTimelineBucket != null) {
                         Res.string.error_load_timeline
@@ -321,28 +349,65 @@ internal fun ProvisionalThumbnail(image: AssetEditRevision, allowRefresh: Boolea
     }
 }
 
+// One refresh per pending revision, independent of the viewer and lazy grid
+// lifetimes. Restoring several unfinished edits must not flood the image loader.
+@Composable
+internal fun RefreshPendingCrops(online: Boolean) {
+    if (!LocalAppActive.current) return
+    val tools = LocalCropTools.current ?: return
+    val environment = thumbnailEnvironment()
+    val loader = environment.loader ?: return
+    val context = LocalPlatformContext.current
+    val permits = remember(tools) { Semaphore(2) }
+    for (edit in environment.edits.values) {
+        val image = edit.image
+        if (!image.needsRefresh || image.session.ownerEpoch != environment.ownerEpoch) continue
+        key(image) {
+            LaunchedEffect(tools, loader, online, tools.refreshRequest, edit.geometry?.aspectRatio) {
+                permits.withPermit { tools.refreshPreview(edit, loader, context) }
+            }
+        }
+    }
+}
+
+private suspend fun CropTools.refreshPreview(edit: AssetEditState, loader: ImageLoader, context: PlatformContext): Boolean {
+    val image = edit.image
+    if (refreshing[image]?.isActive == true) return false
+    val job = currentCoroutineContext().job
+    refreshing[image] = job
+    try {
+        return withContext(Dispatchers.IO) {
+            refresh(image) { url ->
+                val result = loader.execute(ImageRequest.Builder(context).uncachedPreview(url).build())
+                if (result !is SuccessResult) return@refresh false
+                val width = result.image.width
+                val height = result.image.height
+                val aspect = edit.geometry?.aspectRatio
+                // A stale server fallback can decode successfully. Allow integer
+                // rounding when Immich or Coil scales the preview.
+                width > 0 && height > 0 && (aspect == null ||
+                    kotlin.math.abs(width - height * aspect) <= 2f * maxOf(1f, aspect))
+            }
+        }
+    } finally {
+        if (refreshing[image] === job) refreshing.remove(image)
+    }
+}
+
 @Composable
 private fun RefreshImageButton(image: AssetEditRevision, tools: CropTools, compact: Boolean) {
-    val loader = thumbnailEnvironment().loader ?: return
+    val environment = thumbnailEnvironment()
+    val loader = environment.loader ?: return
     val context = LocalPlatformContext.current
     val scope = rememberCoroutineScope()
-    var pending by remember(image) { mutableStateOf(false) }
+    val pending = image in tools.refreshing
     var failed by remember(image) { mutableStateOf(false) }
     val active = LocalAppActive.current
     val refresh: () -> Unit = {
         if (active && !pending) {
-            pending = true
             scope.launch {
-                try {
-                    failed = !withContext(Dispatchers.IO) {
-                        tools.refresh(image) { url ->
-                            val result = loader.execute(ImageRequest.Builder(context).uncachedPreview(url).build())
-                            result is SuccessResult && result.image.width > 0 && result.image.height > 0
-                        }
-                    }
-                } finally {
-                    pending = false
-                }
+                val edit = environment.edits[image.assetId] ?: return@launch
+                if (edit.image == image) failed = !tools.refreshPreview(edit, loader, context)
             }
         }
     }

@@ -49,7 +49,8 @@ internal data class CropEditorData(
     val checksum: String,
     val edits: CropEdits,
     val editIds: List<String>,
-    val revision: String?
+    val revision: String?,
+    val thumbhash: String? = null
 ) {
     val fullFrame get() = AssetCrop(0, 0, width, height)
     val initialSelection get() = edits.crop ?: fullFrame
@@ -90,7 +91,8 @@ internal data class SavedCropGeometry(
 
 internal data class AssetEditState(
     val image: AssetEditRevision,
-    val geometry: SavedCropGeometry?
+    val geometry: SavedCropGeometry?,
+    val previousThumbhash: String? = null
 )
 
 internal sealed interface CropSaveResult {

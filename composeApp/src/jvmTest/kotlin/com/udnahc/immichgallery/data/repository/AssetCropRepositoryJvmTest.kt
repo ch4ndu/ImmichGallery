@@ -285,6 +285,43 @@ class AssetCropRepositoryJvmTest {
     }
 
     @Test
+    fun sameAspectMoveWaitsForNewThumbhashAndRetriesOnlyThePreview() = runTest {
+        var writes = 0
+        var checks = 0
+        val engine = MockEngine { request ->
+            val body = when (request.url.encodedPath) {
+                "/api/api-keys/me" -> grants
+                "/api/users/me" -> """{"id":"owner"}"""
+                "/api/assets/legacy" -> if (writes > 0 && ++checks >= 2) source.replace("same", "new") else source
+                "/api/assets/legacy/edits" -> {
+                    if (request.method == HttpMethod.Put) writes++
+                    edits(if (writes == 0) crop else moved)
+                }
+                else -> error("Unexpected request")
+            }
+            respond(body, headers = json)
+        }
+        TimelineUpgradeFixture(version = 4, engine = engine).use { fixture ->
+            val graph = fixture.graph.koin
+            val access = assertNotNull(graph.get<GetCropPermissionsUseCase>()(0))
+            val editor = graph.get<GetCropEditorDataUseCase>()("legacy", access).getOrThrow()
+            val save = graph.get<SaveAssetCropAction>()
+            val image = assertIs<CropSaveResult.Accepted>(save(editor, recrop)).state.image
+            val urls = mutableListOf<String>()
+            assertTrue(save.refresh(image) { url ->
+                assertTrue(checks >= 2)
+                urls.add(url)
+                urls.size == 2
+            })
+            assertEquals(2, urls.distinct().size)
+            assertEquals(1, writes)
+            val row = assertNotNull(fixture.database.assetDao().getEditRevision("legacy"))
+            assertEquals(image.revision, row.revision)
+            assertFalse(row.needsRefresh)
+        }
+    }
+
+    @Test
     fun saveWinsAgainstOlderAlbumPageAndSameAspectRecropKeepsSnapshots() = runTest {
         val started = CompletableDeferred<Unit>()
         val release = CompletableDeferred<Unit>()
@@ -362,7 +399,7 @@ class AssetCropRepositoryJvmTest {
             assertEquals(observed, observe(0).first().getValue("legacy"))
             assertTrue(save.refresh(observed.image) { true })
             val refreshed = observe(0).first().getValue("legacy")
-            assertNotEquals(observed.image.revision, refreshed.image.revision)
+            assertEquals(observed.image.copy(needsRefresh = false), refreshed.image)
             assertEquals(observed.geometry, refreshed.geometry)
 
             actions = ""
@@ -472,7 +509,7 @@ class AssetCropRepositoryJvmTest {
             assertFalse(late.await())
             val refreshed = current()
             assertFalse(refreshed.needsRefresh)
-            assertNotEquals(accepted.revision, refreshed.revision)
+            assertEquals(accepted.revision, refreshed.revision)
             assertFalse(action.refresh(accepted) { error("Superseded refresh") })
             assertTrue(action.refresh(refreshed) { url -> client.get(url).bodyAsText() == "same old pixels" })
             assertNotEquals(refreshed.revision, current().revision)

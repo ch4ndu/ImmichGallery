@@ -69,6 +69,7 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.udnahc.immichgallery.LocalAppActive
+import com.udnahc.immichgallery.ui.screen.crop.LocalCropTools
 import com.udnahc.immichgallery.domain.model.TimelineGroupSize
 import com.udnahc.immichgallery.domain.model.ViewConfig
 import com.udnahc.immichgallery.ui.component.MosaicSettingsDialog
@@ -140,6 +141,7 @@ fun MainScreen(
     onLogoutFailed: () -> Unit = {}
 ) {
     val isAppActive = LocalAppActive.current
+    val cropTools = LocalCropTools.current
     val screenState by viewModel.screenState.collectAsState()
     DisposableEffect(viewModel, isAppActive, screenState.acceptsNavigation) {
         if (isAppActive && screenState.acceptsNavigation) viewModel.startServerStatusMonitoring()
@@ -261,7 +263,10 @@ fun MainScreen(
             isServerOnline = isServerOnline,
             isSyncing = activeTab?.syncing == true,
             showRefresh = !isExploreTab,
-            onRefresh = { activeTab?.refresh?.invoke() },
+            onRefresh = {
+                if (cropTools != null) cropTools.refreshRequest++
+                activeTab?.refresh?.invoke()
+            },
             onLogout = {
                 timelineDateNavigationActions?.cancel()
                 onLogoutStarted()

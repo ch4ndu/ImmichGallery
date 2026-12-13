@@ -6,6 +6,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -27,6 +28,8 @@ import coil3.fetch.Fetcher
 import coil3.memory.MemoryCache
 import coil3.network.CacheNetworkResponse
 import coil3.network.HttpException
+import coil3.network.NetworkHeaders
+import coil3.network.httpHeaders
 import coil3.request.CachePolicy
 import coil3.request.ErrorResult
 import coil3.request.ImageRequest
@@ -42,6 +45,8 @@ import com.udnahc.immichgallery.domain.model.AssetEditRevision
 import com.udnahc.immichgallery.domain.model.AssetEditState
 import com.udnahc.immichgallery.domain.model.withEditGeometry
 import com.udnahc.immichgallery.ui.screen.crop.ProvisionalThumbnail
+import com.udnahc.immichgallery.ui.screen.crop.CroppedPreview
+import com.udnahc.immichgallery.ui.screen.crop.LocalCropTools
 import com.udnahc.immichgallery.domain.model.ThumbnailSizes
 import com.udnahc.immichgallery.runSuspendCatching
 import kotlinx.coroutines.Dispatchers
@@ -167,7 +172,7 @@ internal fun Asset.thumbnailSource(edit: AssetEditState? = null): ThumbnailSourc
     val current = withEditGeometry(edit)
     val revision = edit?.image?.takeIf { it.assetId == id }
     return ThumbnailSource(
-        url = thumbnailUrl,
+        url = thumbnailUrl.withImageRevision(revision),
         identity = current.thumbnailCacheKey(revision),
         aspectRatio = current.aspectRatio,
         assetId = id,
@@ -186,8 +191,8 @@ internal fun Asset.currentThumbnailSource(): ThumbnailSource {
 internal fun albumCoverSource(url: String, id: String?): ThumbnailSource {
     val revision = if (id == null) null else LocalThumbnailEnvironment.current?.edits?.get(id)?.image
     return ThumbnailSource(
-        url = url,
-        identity = if (revision == null) url else "$url|revision=${revision.revision}",
+        url = url.withImageRevision(revision),
+        identity = url.withImageRevision(revision),
         assetId = id,
         revision = revision
     )
@@ -217,7 +222,8 @@ internal data class ThumbnailVariant(
 internal suspend fun ImageLoader.executeThumbnailVariant(
     context: PlatformContext,
     source: ThumbnailSource,
-    variant: ThumbnailVariant
+    variant: ThumbnailVariant,
+    refresh: Boolean = false
 ): DisplayedThumbnail? {
     val request = ImageRequest.Builder(context)
         .data(variant.url)
@@ -228,6 +234,11 @@ internal suspend fun ImageLoader.executeThumbnailVariant(
         .scale(variant.scale)
         .precision(Precision.INEXACT)
         .apply {
+            if (refresh) {
+                memoryCachePolicy(CachePolicy.WRITE_ONLY)
+                diskCachePolicy(CachePolicy.WRITE_ONLY)
+                httpHeaders(NetworkHeaders.Builder().set("Cache-Control", "no-cache").build())
+            }
             if (variant.rendition != ThumbnailRendition.SINGLE) {
                 fetcherFactory(GeneratedThumbnailFetcher)
             }
@@ -440,17 +451,21 @@ internal fun AdaptiveThumbnail(
         if (viewerFallback) source.viewerFallback(sizes) else source.select(target, crop, sizes)
     } else null
     val displayed = state.displayed
-    LaunchedEffect(loader, source, request, state) {
+    val refreshRequest = if (source.revision != null) LocalCropTools.current?.refreshRequest ?: 0 else 0
+    var lastRefresh by remember(state) { mutableIntStateOf(refreshRequest) }
+    LaunchedEffect(loader, source, request, state, refreshRequest) {
         if (loader == null || request == null) return@LaunchedEffect
-        if (displayed?.variant?.covers(request, source, sizes) == true) return@LaunchedEffect
-        if (displayed != null) snapshotFlow { measured }.debounce(UPGRADE_SETTLE_MS).first()
+        val refresh = refreshRequest != lastRefresh
+        if (!refresh && displayed?.variant?.covers(request, source, sizes) == true) return@LaunchedEffect
+        if (!refresh && displayed != null) snapshotFlow { measured }.debounce(UPGRADE_SETTLE_MS).first()
 
-        val loaded = loader.executeThumbnailVariant(context, source, request)
+        val loaded = loader.executeThumbnailVariant(context, source, request, refresh)
             ?: if (displayed == null && request.rendition == ThumbnailRendition.PREVIEW) {
                 source.select(measured, crop, sizes, thumbnailOnly = true)?.let {
-                    loader.executeThumbnailVariant(context, source, it)
+                    loader.executeThumbnailVariant(context, source, it, refresh)
                 }
             } else null
+        lastRefresh = refreshRequest
         if (loaded != null) {
             ensureActive()
             state.displayed = loaded
@@ -461,7 +476,12 @@ internal fun AdaptiveThumbnail(
     val measure = if (viewerFallback) Modifier else Modifier.onSizeChanged { measured = it }
     Box(modifier.then(measure)) {
         val provisional = source.revision?.takeIf { it.needsRefresh }
-        if (canDraw && hasSource && provisional != null) {
+        val preview = if (canDraw && hasSource && displayed == null && source.revision != null) {
+            LocalCropTools.current?.previewFor(source.revision)
+        } else null
+        if (preview != null) {
+            CroppedPreview(preview, Modifier.matchParentSize(), contentScale, contentDescription)
+        } else if (canDraw && hasSource && provisional != null) {
             ProvisionalThumbnail(provisional, allowRefresh = !viewerFallback && source.aspectRatio == null && gridState == null)
         } else if (canDraw && hasSource && displayed != null) {
             ThumbnailBitmap(displayed.image, contentDescription, contentScale, Modifier.matchParentSize())

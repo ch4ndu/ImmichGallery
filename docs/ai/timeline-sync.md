@@ -8,8 +8,9 @@ For Timeline rendering, overlay, scrollbar, and Mosaic display behavior, also re
 
 Compare edit revisions across page fetch and commit so a late response
 cannot overwrite a new crop. A local crop can change a bucket snapshot
-without a server sync. Rematerialize changed loaded buckets from Room
-without changing the warm-cache network policy.
+without a server sync. Retire the previous skeleton read when invalidating
+the fingerprint, before suspending for Room rematerialization. Rebuild both
+groupings without changing the warm-cache network policy.
 
 ## Sync Ownership
 

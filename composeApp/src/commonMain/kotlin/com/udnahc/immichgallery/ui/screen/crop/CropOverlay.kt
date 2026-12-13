@@ -1,6 +1,7 @@
 package com.udnahc.immichgallery.ui.screen.crop
 
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculateCentroid
@@ -8,29 +9,80 @@ import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathFillType
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.painter.Painter
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.isSecondaryPressed
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import coil3.compose.LocalPlatformContext
+import coil3.compose.asPainter
 import com.udnahc.immichgallery.ui.theme.Dimens
 import immichgallery.composeapp.generated.resources.*
 import org.jetbrains.compose.resources.stringResource
+
+// Reuse the decoded editor input. Clip in output space so no pixels
+// outside the selection appear in the viewer or the grid.
+@Composable
+internal fun CroppedPreview(
+    preview: CropPreview,
+    modifier: Modifier,
+    contentScale: ContentScale = ContentScale.Fit,
+    description: String? = null
+) {
+    val context = LocalPlatformContext.current
+    val painter = remember(preview, context) {
+        val source = preview.source.asPainter(context)
+        val editor = preview.draft.editor
+        val crop = preview.draft.selection
+        val geometry = CropGeometry(editor.width, editor.height, editor.edits.transforms,
+            Size(editor.width.toFloat(), editor.height.toFloat()))
+        val selection = geometry.display(crop)
+        object : Painter() {
+            override val intrinsicSize = selection.size
+
+            override fun DrawScope.onDraw() {
+                clipRect {
+                    withTransform({
+                        scale(size.width / selection.width, size.height / selection.height, Offset.Zero)
+                        translate(-selection.left, -selection.top)
+                    }) { drawCropSource(source, geometry) }
+                }
+            }
+        }
+    }
+    Image(painter, description, modifier, contentScale = contentScale)
+}
+
+private fun DrawScope.drawCropSource(painter: Painter, geometry: CropGeometry) {
+    withTransform({
+        translate(geometry.center.x, geometry.center.y)
+        rotate(geometry.angle.toFloat(), Offset.Zero)
+        scale(geometry.flipX, geometry.flipY, Offset.Zero)
+        translate(-geometry.sourceSize.width / 2, -geometry.sourceSize.height / 2)
+    }) {
+        with(painter) { draw(geometry.sourceSize) }
+    }
+}
 
 @Composable
 internal fun CropOverlay(
@@ -122,14 +174,7 @@ internal fun CropOverlay(
             }
         }
     ) {
-        withTransform({
-            translate(geometry.center.x, geometry.center.y)
-            rotate(geometry.angle.toFloat(), Offset.Zero)
-            scale(geometry.flipX, geometry.flipY, Offset.Zero)
-            translate(-geometry.sourceSize.width / 2, -geometry.sourceSize.height / 2)
-        }) {
-            with(painter) { draw(geometry.sourceSize) }
-        }
+        drawCropSource(painter, geometry)
         val surround = Path().apply {
             fillType = PathFillType.EvenOdd
             addRect(Rect(Offset.Zero, size))

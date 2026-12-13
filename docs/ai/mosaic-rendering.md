@@ -11,6 +11,8 @@ For the broader Album Detail and Person Detail screen experience around cached-f
 Keep per-photo image revisions out of Mosaic fingerprints. A recrop with
 the same layout inputs invalidates cached images only. A change to the
 ordered geometry uses the existing owner and fingerprint invalidation path.
+Keep Timeline cache failures scoped to the grid so an open viewer or crop
+editor survives a rebuild. See [runtime scheduling](mosaic-runtime.md#timeline-queue).
 
 ## Ownership
 

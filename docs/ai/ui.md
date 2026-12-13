@@ -59,6 +59,10 @@ previews. Do not fetch asset details solely for this indicator.
 
 ## Photo And Media UI
 
+- Refresh pending crops once per revision at the gallery level, including
+  after restoration. Rebinding grid cells must not launch uncached preview
+  reads. Gallery Refresh retries unfinished edits and reloads visible local
+  edits while retaining their displayed pixels until replacement.
 - Shared thumbnail requests use measured physical pixels, source aspect and Fit/Crop to select the smallest sufficient Immich rendition. Face images keep their dedicated endpoint. Round decode targets upward after rendition selection and bound them to 4096 pixels per edge and four million pixels.
 - On resize, keep the displayed image while a larger target settles for 150 ms. Reuse a sufficient image on shrink. A remounted grid cell can recover its most recent decoded image from the screen’s grid keys and Coil memory cache.
 - Android Coil image loading must not use the shared Ktor `HttpClient`; Lazy item disposal cancels image requests from Compose, and Ktor/OkHttp response cleanup can run on the cancelling main thread. Use the Android OkHttp Coil fetcher with the same `x-api-key` header so cancellation cleanup stays out of Compose-owned Ktor jobs.

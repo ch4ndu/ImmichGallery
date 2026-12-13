@@ -17,6 +17,14 @@ For Timeline cold sync, warm launch, manual refresh, and no-op bucket refresh de
   Reconcile ambiguous replies with one read, without retrying the mutation.
   Commit the revision, existing asset geometry and affected Timeline snapshots
   together under the session guard. Never create membership for a crop.
+- Immich generates edited images asynchronously. Use bounded read attempts
+  with an uncached edited preview. A previous thumbhash can delay an early
+  read of the old pixels. Accept only a positive decode matching known
+  geometry within rounding tolerance. A same-shape edit can share a hash.
+- Save assigns a new revision. Clearing its pending flag keeps that revision
+  stable for concurrent metadata reads because pending images bypass caches.
+  Explicitly refreshing an already loaded image rotates the revision again.
+  Include the revision in ready image URLs and Coil keys.
 - `AppDatabase` uses schema version 5. Android, iOS and desktop register the
   same explicit migrations. Version 1→2 preserves the schema. Version 2→3
   upgrades Timeline geometry and adds bucket snapshots. Version 3→4 rebuilds
