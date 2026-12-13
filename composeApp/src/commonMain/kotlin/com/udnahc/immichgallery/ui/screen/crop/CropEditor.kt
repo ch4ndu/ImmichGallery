@@ -320,32 +320,32 @@ private fun CropPreset.label() = when (this) {
 }
 
 @Composable
-internal fun CropRefreshBar(image: AssetEditRevision, showControls: Boolean, modifier: Modifier = Modifier) {
+internal fun CropRefreshStatus(image: AssetEditRevision, normalPhoto: Boolean, modifier: Modifier = Modifier) {
     val tools = LocalCropTools.current
-    if (tools == null || !showControls) {
-        if (image.needsRefresh) {
-            Text(stringResource(Res.string.crop_pending), color = Color.White,
-                style = MaterialTheme.typography.labelSmall,
-                modifier = modifier.background(Color.Black.copy(alpha = .76f)).padding(Dimens.smallSpacing))
-        }
-        return
-    }
-    Row(modifier.fillMaxWidth().background(Color.Black.copy(alpha = .76f))
-        .padding(horizontal = Dimens.mediumSpacing), verticalAlignment = Alignment.CenterVertically) {
+    val refreshing = normalPhoto && tools != null && image in tools.refreshing
+    if (!image.needsRefresh && !refreshing) return
+    Row(modifier.background(Color.Black.copy(alpha = .76f)).padding(Dimens.smallSpacing),
+        horizontalArrangement = Arrangement.spacedBy(Dimens.smallSpacing),
+        verticalAlignment = Alignment.CenterVertically) {
+        if (refreshing) CircularProgressIndicator(Modifier.size(Dimens.iconSize))
         if (image.needsRefresh) Text(
-            stringResource(Res.string.crop_saved), color = Color.White,
-            style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f)
-        ) else Spacer(Modifier.weight(1f))
-        RefreshImageButton(image, tools, compact = false)
+            stringResource(if (normalPhoto && tools != null) Res.string.crop_saved else Res.string.crop_pending),
+            color = Color.White, style = MaterialTheme.typography.bodySmall
+        )
     }
 }
 
 @Composable
 internal fun ProvisionalThumbnail(image: AssetEditRevision, allowRefresh: Boolean) {
-    val tools = LocalCropTools.current
+    val refresh = if (allowRefresh) rememberImageRefresh(image) else null
     Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surfaceVariant), contentAlignment = Alignment.Center) {
-        if (allowRefresh && tools != null) RefreshImageButton(image, tools, compact = true)
-        else Icon(painterResource(Res.drawable.ic_crop), stringResource(Res.string.crop_pending))
+        when {
+            refresh == null -> Icon(painterResource(Res.drawable.ic_crop), stringResource(Res.string.crop_pending))
+            refresh.refreshing -> CircularProgressIndicator(Modifier.size(Dimens.iconSize))
+            else -> IconButton(enabled = refresh.enabled, onClick = refresh.onClick) {
+                Icon(painterResource(Res.drawable.ic_refresh), refresh.label)
+            }
+        }
     }
 }
 
@@ -394,31 +394,30 @@ private suspend fun CropTools.refreshPreview(edit: AssetEditState, loader: Image
     }
 }
 
+internal class ImageRefreshAction(
+    val label: String,
+    val refreshing: Boolean,
+    val enabled: Boolean,
+    val onClick: () -> Unit
+)
+
+// The viewer owns the request so closing the popup cannot cancel the decode.
 @Composable
-private fun RefreshImageButton(image: AssetEditRevision, tools: CropTools, compact: Boolean) {
+internal fun rememberImageRefresh(image: AssetEditRevision): ImageRefreshAction? {
+    val tools = LocalCropTools.current ?: return null
     val environment = thumbnailEnvironment()
-    val loader = environment.loader ?: return
+    val loader = environment.loader ?: return null
+    val edit = environment.edits[image.assetId]?.takeIf { it.image == image } ?: return null
     val context = LocalPlatformContext.current
     val scope = rememberCoroutineScope()
     val pending = image in tools.refreshing
     var failed by remember(image) { mutableStateOf(false) }
     val active = LocalAppActive.current
-    val refresh: () -> Unit = {
-        if (active && !pending) {
-            scope.launch {
-                val edit = environment.edits[image.assetId] ?: return@launch
-                if (edit.image == image) failed = !tools.refreshPreview(edit, loader, context)
-            }
-        }
-    }
-    when {
-        pending -> CircularProgressIndicator(Modifier.size(Dimens.iconSize))
-        compact -> IconButton(enabled = active, onClick = refresh) {
-            Icon(painterResource(Res.drawable.ic_refresh),
-                stringResource(if (failed) Res.string.crop_refresh_failed else Res.string.crop_refresh))
-        }
-        else -> TextButton(enabled = active, onClick = refresh) {
-            Text(stringResource(if (failed) Res.string.crop_refresh_failed else Res.string.crop_refresh), color = Color.White)
-        }
+    return ImageRefreshAction(
+        label = stringResource(if (failed) Res.string.crop_refresh_failed else Res.string.crop_refresh),
+        refreshing = pending,
+        enabled = active && !pending
+    ) {
+        scope.launch { failed = !tools.refreshPreview(edit, loader, context) }
     }
 }

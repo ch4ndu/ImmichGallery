@@ -83,6 +83,7 @@ import com.github.panpf.zoomimage.rememberCoilZoomState
 import com.udnahc.immichgallery.LocalAppActive
 import com.udnahc.immichgallery.ui.screen.crop.CroppedPreview
 import com.udnahc.immichgallery.ui.screen.crop.LocalCropTools
+import com.udnahc.immichgallery.ui.screen.crop.rememberImageRefresh
 import com.udnahc.immichgallery.canDrawGalleryImages
 import com.udnahc.immichgallery.domain.model.Asset
 import com.udnahc.immichgallery.domain.model.AssetType
@@ -112,6 +113,7 @@ import immichgallery.composeapp.generated.resources.ic_back
 import immichgallery.composeapp.generated.resources.ic_info
 import immichgallery.composeapp.generated.resources.ic_more_vert
 import immichgallery.composeapp.generated.resources.ic_play
+import immichgallery.composeapp.generated.resources.ic_refresh
 import immichgallery.composeapp.generated.resources.ic_stack
 import immichgallery.composeapp.generated.resources.ic_fullscreen
 import immichgallery.composeapp.generated.resources.ic_fullscreen_exit
@@ -860,6 +862,7 @@ internal fun DetailTopBarOverlay(
     stackCount: Int = 0,
     stackAvailability: StackAvailability = StackAvailability.Unknown,
     onCrop: (() -> Unit)? = null,
+    refreshImage: AssetEditRevision? = null,
     onStackMenuOpened: (() -> Unit)? = null,
     onViewStack: (() -> Unit)? = null,
     onRetryStackCheck: (() -> Unit)? = null,
@@ -870,6 +873,7 @@ internal fun DetailTopBarOverlay(
     modifier: Modifier = Modifier
 ) {
     val latestOnMenuExpandedChange by rememberUpdatedState(onMenuExpandedChange)
+    val refresh = refreshImage?.let { rememberImageRefresh(it) }
     AnimatedVisibility(
         visible = showTopBar,
         modifier = modifier,
@@ -952,6 +956,18 @@ internal fun DetailTopBarOverlay(
                                 onClick = {
                                     menuExpanded = false
                                     onCrop()
+                                }
+                            )
+                        }
+                        if (refresh != null) {
+                            DropdownMenuItem(
+                                modifier = Modifier.padding(horizontal = Dimens.smallSpacing),
+                                text = { Text(refresh.label) },
+                                leadingIcon = { Icon(painterResource(Res.drawable.ic_refresh), contentDescription = null) },
+                                enabled = refresh.enabled,
+                                onClick = {
+                                    menuExpanded = false
+                                    refresh.onClick()
                                 }
                             )
                         }

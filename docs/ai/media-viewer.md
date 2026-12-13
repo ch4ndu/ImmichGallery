@@ -30,8 +30,10 @@ video playback, or desktop viewer shortcuts.
   Immich generates replacements. Clip the transformed selection in both the
   viewer and grid. Match the asset, session and revision before drawing.
 - The foreground gallery refreshes pending edits independently of the viewer.
-  Keep **Refresh image** available for manual recovery. Neither action repeats
-  the edit. A decode alone cannot establish pixel freshness.
+  Offer **More options → Refresh image** on a settled photo with a local edit
+  revision. The viewer owns the request so dismissing the menu lets it finish.
+  Disable the action while refreshing. Neither path repeats the edit.
+  A decode alone cannot establish pixel freshness.
 
 ## Viewer Owners
 

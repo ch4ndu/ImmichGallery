@@ -207,18 +207,27 @@ class CropEditorUiTest {
 
     @Test
     fun enterWritesOnlyTheSettledAssetAndRefreshDecodesWithoutResubmission() {
-        show()
+        val release = CompletableDeferred<Unit>()
+        val access = tools(beforeRefresh = { release.await() })
+        show(access = { access })
         openCrop()
         compose.onNodeWithText("Square").performClick()
         compose.onNodeWithText("100 × 100").assertIsDisplayed()
         compose.onNodeWithText("Save").assertIsEnabled()
         press(Key.Enter)
-        compose.waitUntil { compose.onAllNodesWithText("Refresh image").fetchSemanticsNodes().isNotEmpty() }
+        waitForSavedPhoto()
         compose.onNodeWithTag("media:b:selected").assertIsDisplayed()
-        compose.onNodeWithText("Crop saved. Immich may still be updating the preview.").assertIsDisplayed()
-        compose.onNodeWithText("Refresh image").performClick()
+        compose.onNodeWithText("Refresh image").assertDoesNotExist()
+        compose.onNodeWithContentDescription("More options").performClick()
+        compose.onNodeWithText("Refresh image").assertIsEnabled().performClick()
+        compose.onNodeWithText("Crop").assertDoesNotExist()
+        compose.onNodeWithText("Refresh image").assertDoesNotExist()
+        compose.onNodeWithContentDescription("More options").performClick()
+        compose.onNodeWithText("Refresh image").assertIsNotEnabled()
+        release.complete(Unit)
         compose.waitUntil { edits["b"]?.image?.needsRefresh == false }
-        compose.onNodeWithText("Refresh image").assertIsDisplayed()
+        compose.onNodeWithText(savedMessage).assertDoesNotExist()
+        compose.onNodeWithText("Refresh image").assertIsDisplayed().assertIsEnabled()
         assertEquals(listOf("b" to CropChange.Select(AssetCrop(150, 50, 100, 100))), writes.toList())
         for (url in listOf(preview, reload)) {
             val request = requests.single { it.data.toString() == url }
@@ -241,7 +250,7 @@ class CropEditorUiTest {
         compose.onNodeWithText("100 × 100").assertIsDisplayed()
         assertTrue(writes.isEmpty())
         press(Key.Enter)
-        compose.waitUntil { compose.onAllNodesWithText("Refresh image").fetchSemanticsNodes().isNotEmpty() }
+        waitForSavedPhoto()
         assertEquals(listOf("b" to CropChange.Select(AssetCrop(150, 50, 100, 100))), writes.toList())
     }
 
@@ -255,7 +264,7 @@ class CropEditorUiTest {
         assertTrue(writes.isEmpty())
         compose.onNodeWithText("Remove crop").performClick()
         compose.onNodeWithText("Save").performClick()
-        compose.waitUntil { compose.onAllNodesWithText("Refresh image").fetchSemanticsNodes().isNotEmpty() }
+        waitForSavedPhoto()
         assertEquals(listOf("b" to CropChange.Remove), writes.toList())
     }
 
@@ -462,9 +471,17 @@ class CropEditorUiTest {
 
     private fun openCrop() {
         compose.onNodeWithContentDescription("More options").performClick()
+        compose.onNodeWithText("Refresh image").assertDoesNotExist()
         compose.onNodeWithText("Crop").performClick()
         waitForSquare()
         compose.onNodeWithTag("media:b:selected").assertDoesNotExist()
+    }
+
+    private val savedMessage = "Crop saved. Immich may still be updating the preview."
+
+    private fun waitForSavedPhoto() {
+        compose.waitUntil { compose.onAllNodesWithText(savedMessage).fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText(savedMessage).assertIsDisplayed()
     }
 
     private fun waitForSquare() {

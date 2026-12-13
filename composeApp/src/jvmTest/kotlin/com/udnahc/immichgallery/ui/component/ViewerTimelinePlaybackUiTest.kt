@@ -670,12 +670,20 @@ class ViewerTimelinePlaybackUiTest {
         compose.onNodeWithText("Retry").assertDoesNotExist()
         compose.onNodeWithText("Save").assertIsNotEnabled()
         compose.runOnIdle { materializeBucket(0) }
+        val savedMessage = "Crop saved. Immich may still be updating the preview."
         compose.waitUntil {
             cropHistory.lastOrNull() == null &&
-                compose.onAllNodesWithText("Refresh image").fetchSemanticsNodes().isNotEmpty()
+                compose.onAllNodesWithText(savedMessage).fetchSemanticsNodes().isNotEmpty()
         }
         compose.onNodeWithTag("media:$id:selected").assertIsDisplayed()
         compose.onNodeWithText("Save").assertDoesNotExist()
+        compose.onNodeWithText("Refresh image").assertDoesNotExist()
+        compose.onNodeWithContentDescription("More options").performClick()
+        compose.onNodeWithText("Refresh image").assertIsEnabled().performClick()
+        compose.waitUntil { compose.onAllNodesWithText(savedMessage).fetchSemanticsNodes().isEmpty() }
+        compose.onNodeWithText("Crop").assertDoesNotExist()
+        compose.onNodeWithText("Refresh image").assertDoesNotExist()
+        compose.onNodeWithTag("media:$id:selected").assertIsDisplayed()
         assertEquals(listOf(id to accepted, null), cropHistory.dropWhile { it?.second != accepted })
         assertTrue(returns.isEmpty())
     }
@@ -725,7 +733,14 @@ class ViewerTimelinePlaybackUiTest {
                     if (saved is CropSaveResult.Accepted) edits[editor.assetId] = saved.state
                 }
             },
-            refresh = { _, _ -> error("Unexpected refresh") }
+            refresh = { image, fetch ->
+                fetch("fixture://edited").also { success ->
+                    if (success) {
+                        val edit = edits.getValue(image.assetId)
+                        edits[image.assetId] = edit.copy(image = image.copy(needsRefresh = false))
+                    }
+                }
+            }
         )
         val loader = ImageLoader.Builder(PlatformContext.INSTANCE).components {
             add(Interceptor { chain ->
@@ -739,6 +754,7 @@ class ViewerTimelinePlaybackUiTest {
         try {
             show(initialIndex = 1, cropTools = tools, cropEnvironment = ThumbnailEnvironment(2, loader, edits = edits))
             compose.onNodeWithContentDescription("More options").performClick()
+            compose.onNodeWithText("Refresh image").assertDoesNotExist()
             compose.onNodeWithText("Crop").performClick()
             compose.waitUntil { compose.onAllNodesWithText("Square").fetchSemanticsNodes().isNotEmpty() }
             compose.onNodeWithText("Square").performClick()

@@ -22,7 +22,7 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
 import com.udnahc.immichgallery.ui.screen.crop.CropEditor
-import com.udnahc.immichgallery.ui.screen.crop.CropRefreshBar
+import com.udnahc.immichgallery.ui.screen.crop.CropRefreshStatus
 import com.udnahc.immichgallery.ui.screen.crop.LocalCropTools
 import com.udnahc.immichgallery.ui.screen.crop.LocalCropViewer
 import com.udnahc.immichgallery.ui.screen.crop.cropEditorSession
@@ -485,8 +485,12 @@ fun StaticPhotoOverlay(
 
         ViewerFadeLayer(slideshowTransition)
 
+        val editedImage = if (!isCoveredByStack && currentAsset?.type == AssetType.IMAGE) {
+            environment?.edits?.get(currentAsset.id)?.image
+        } else null
         DetailTopBarOverlay(
             showTopBar = topBarVisible,
+            refreshImage = if (normalPhoto && !pagerState.isScrollInProgress) editedImage else null,
             onCrop = if (normalPhoto && currentAsset != null && cropTools?.permissions != null && cropSession != null &&
                 environment?.loader != null && !pagerState.isScrollInProgress
             ) {
@@ -528,13 +532,11 @@ fun StaticPhotoOverlay(
             } else null
         )
 
-        if (!isCoveredByStack && currentAsset?.type == AssetType.IMAGE) {
-            environment?.edits?.get(currentAsset.id)?.image?.let { image ->
-                CropRefreshBar(
-                    image, showControls = normalPhoto && (topBarVisible || image.needsRefresh),
-                    modifier = Modifier.align(Alignment.TopCenter).statusBarsPadding().padding(top = Dimens.bottomBarHeight)
-                )
-            }
+        if (editedImage != null) {
+            CropRefreshStatus(
+                editedImage, normalPhoto,
+                modifier = Modifier.align(Alignment.TopCenter).statusBarsPadding().padding(top = Dimens.bottomBarHeight)
+            )
         }
 
         if (normalFooterVisible) {
