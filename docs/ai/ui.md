@@ -125,6 +125,7 @@ previews. Do not fetch asset details solely for this indicator.
   composable body. Keep request, preset, and measured structural state outside
   that layer callback.
 - Grid ViewModels own row-height bounds, effective target height, persisted view config, and photo-grid display items.
+- When resizing a cached Timeline, keep the grid mounted. Show layout progress below the toolbar and offer local retry over retained photos if preparation fails. Hide both while the viewer is open.
 - Mosaic assignment, progress chunks, fallback projection, and geometry belong behind `MosaicRenderEngine`; composables should only render display items. Timeline can load valid persisted artifacts or schedule current-config render-demand runtime work for visible/target materialized buckets. It does not continuously calculate assignments during active scroll. Keep detailed queue, cache-miss, repair, and publication rules in `docs/ai/mosaic-runtime.md` and Timeline interaction rules in `docs/timeline.md`.
 - When Mosaic is enabled, keep it available at all zoom densities for every supported Mosaic density value; do not add target-row-height or group-mode UI gates.
 - Mosaic density settings map to internal `ViewConfig.mosaicColumnCount` values from 2 through 6 on normal screens and 4 through 8 on large screens; keep the settings dialog labels, `ViewConfig` normalization, and layout-spec validation in sync with those supported ranges.

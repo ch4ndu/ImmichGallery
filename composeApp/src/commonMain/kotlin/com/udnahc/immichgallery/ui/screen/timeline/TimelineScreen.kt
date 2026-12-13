@@ -29,6 +29,7 @@ import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -222,8 +223,10 @@ fun TimelineScreen(
         ) {}
         return
     }
-    val gridLayoutFailed = state.hasVerifiedCatalog && state.viewConfig.mosaicEnabled && state.viewConfig.cacheMosaicResults &&
-        skeletonStatus == TimelineSkeletonLoadStatus.Failed && state.pageIndex.totalPages > 0 &&
+    val cachedMosaic = state.viewConfig.mosaicEnabled && state.viewConfig.cacheMosaicResults
+    val mosaicLayoutFailed = state.hasVerifiedCatalog && cachedMosaic &&
+        skeletonStatus == TimelineSkeletonLoadStatus.Failed && state.pageIndex.totalPages > 0
+    val gridLayoutFailed = mosaicLayoutFailed &&
         state.displayItems.none { it is RowItem || it is MosaicBandItem || it is PhotoItem }
 
     val coldBanner = when {
@@ -274,6 +277,7 @@ fun TimelineScreen(
             // Per-cell AVs in ThumbnailCell drive the shared-element animation.
             TimelineContent(
                 state = if (coldBanner == null) state else state.copy(bannerError = coldBanner),
+                preparingMosaic = cachedMosaic && skeletonStatus == TimelineSkeletonLoadStatus.Loading,
                 listState = listState,
                 showOverlay = showOverlay,
                 transitionAssetId = transitionAssetId,
@@ -289,7 +293,11 @@ fun TimelineScreen(
                 resolveDateTarget = viewModel::resolveDateTarget,
                 datePickerYearRange = viewModel::datePickerYearRange,
                 onRetryBucket = viewModel::retryBucket,
-                onRetryVerification = if (verificationFailed) viewModel::retryVerification else null,
+                onRetryCache = when {
+                    verificationFailed -> viewModel::retryVerification
+                    mosaicLayoutFailed -> viewModel::retryMosaicLayout
+                    else -> null
+                },
                 onPhotoClick = onPhotoClick,
                 onRetry = refresh,
                 onDismissBannerError = {
@@ -404,7 +412,8 @@ fun TimelineContent(
     onDateNavigationActions: (TimelineDateNavigationActions?) -> Unit = {},
     resolveDateTarget: suspend (LocalDate) -> Result<TimelineDateTarget?> = { Result.success(null) },
     datePickerYearRange: (LocalDate) -> IntRange = { 1900..2100 },
-    onRetryVerification: (() -> Unit)? = null,
+    onRetryCache: (() -> Unit)? = null,
+    preparingMosaic: Boolean = false,
 ) {
     val displayItems = state.displayItems
     val targetRowHeight = state.targetRowHeight
@@ -512,6 +521,10 @@ fun TimelineContent(
                     val latestOnScrollbarDragInProgressChanged by rememberUpdatedState(
                         onScrollbarDragInProgressChanged
                     )
+                    DisposableEffect(scrollbarTargetTracker) {
+                        // Activity recreation can remove the thumb before its drag-stop callback.
+                        onDispose { latestOnScrollbarDragInProgressChanged(false) }
+                    }
                     val scrollToFractionTarget = remember<(Float, Boolean) -> Unit> {
                         { fraction, commit ->
                             latestCancelDateNavigation()
@@ -607,7 +620,7 @@ fun TimelineContent(
                         )
                     }
 
-                    if (!showOverlay && (onRetryVerification != null || state.hasPendingMonths)) {
+                    if (!showOverlay && (onRetryCache != null || state.hasPendingMonths)) {
                         Surface(
                             modifier = Modifier.align(Alignment.BottomCenter).padding(
                                 bottom = Dimens.bottomBarHeight + navBarPadding + Dimens.largeSpacing
@@ -615,8 +628,8 @@ fun TimelineContent(
                             shape = MaterialTheme.shapes.medium,
                             color = MaterialTheme.colorScheme.surfaceContainer
                         ) {
-                            if (onRetryVerification != null) {
-                                ErrorCell(onRetryVerification)
+                            if (onRetryCache != null) {
+                                ErrorCell(onRetryCache)
                             } else {
                                 Text(
                                     text = stringResource(Res.string.timeline_unverified_months),
@@ -648,6 +661,11 @@ fun TimelineContent(
                         onDismissBannerSuccess = onDismissBannerSuccess,
                         modifier = Modifier.align(Alignment.TopCenter)
                     )
+                    if (preparingMosaic && !showOverlay && displayItems.isNotEmpty()) {
+                        LinearProgressIndicator(
+                            modifier = Modifier.fillMaxWidth().padding(top = statusBarPadding + Dimens.topBarHeight)
+                        )
+                    }
                 }
             }
         }

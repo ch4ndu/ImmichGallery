@@ -7,6 +7,7 @@ import androidx.room.useWriterConnection
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -20,7 +21,9 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.test.hasProgressBarRangeInfo
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.captureToImage
@@ -54,6 +57,7 @@ import com.udnahc.immichgallery.domain.model.TimelineDisplayIndex
 import com.udnahc.immichgallery.domain.model.TimelineGroupSize
 import com.udnahc.immichgallery.domain.model.TimelinePageIndex
 import com.udnahc.immichgallery.domain.model.ViewConfig
+import com.udnahc.immichgallery.domain.model.rowHeightBoundsForViewport
 import com.udnahc.immichgallery.ui.model.ConnectionUiMessage
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -340,6 +344,79 @@ class TimelineDateNavigationUiTest {
     }
 
     @Test
+    fun cachedMosaicResizeKeepsVisiblePhotosWithoutScrollOrRefresh() {
+        val month = "2026-01"
+        TimelineUpgradeFixture().use { fixture ->
+            val ids = List(8) { "photo-$it" }
+            fixture.verifiedPhotos = ids.mapIndexed { index, id -> id to "2026-01-15T12:00:0${ids.lastIndex - index}Z" }
+            fixture.catalog = """[{"timeBucket":"$month","count":${ids.size}}]"""
+            runBlocking {
+                val timeline = fixture.graph.koin.get<TimelineRepository>()
+                assertEquals(month, timeline.syncBuckets().getOrThrow().buckets.single().timeBucket)
+                assertTrue(timeline.syncBucketAssets(month).getOrThrow().changed)
+                timeline.markColdTimelineSyncComplete()
+            }
+            fixture.online = false
+            fixture.reopen()
+            fixture.graph.koin.get<ServerConfigRepository>().setViewConfig(ViewConfig())
+            var viewport by mutableStateOf(Modifier.requiredSize(360.dp, 720.dp))
+            withMountedTimeline(fixture, viewport = { viewport }) { model ->
+                fun TimelineState.hasPhotos() = displayIndex.assetDisplayIndexById.keys.containsAll(ids)
+                fun awaitPhotos(width: Int, height: Int) {
+                    val bounds = rowHeightBoundsForViewport(height.toFloat())
+                    compose.waitUntil(timeoutMillis = 10_000) {
+                        val skeleton = model.timelineSkeleton.value
+                        skeleton.status == TimelineSkeletonLoadStatus.Loaded &&
+                            skeleton.identity?.geometryRequest?.availableWidth == width.toFloat() &&
+                            model.state.value.rowHeightBounds == bounds && model.state.value.hasPhotos()
+                    }
+                    val band = model.state.value.displayItems.filterIsInstance<MosaicBandItem>().first()
+                    assertEquals(width.toFloat(), band.tiles.maxOf { it.x + it.width }, 0.01f)
+                }
+                awaitPhotos(360, 720)
+                val requests = fixture.bucketRequests
+                val blank = model.viewModelScope.async(Dispatchers.Unconfined) {
+                    model.state.first { !it.hasPhotos() }
+                }
+                // Hold the new layout's Room write so even a tiny library has a visible rebuild interval.
+                val progress = hasProgressBarRangeInfo(ProgressBarRangeInfo.Indeterminate)
+                runBlocking {
+                    fixture.database.useWriterConnection { writer ->
+                        writer.immediateTransaction {
+                            compose.runOnIdle { viewport = Modifier.requiredSize(760.dp, 680.dp) }
+                            compose.waitUntil(timeoutMillis = 10_000) {
+                                model.timelineSkeleton.value.status == TimelineSkeletonLoadStatus.Loading &&
+                                    compose.onAllNodes(progress).fetchSemanticsNodes().isNotEmpty()
+                            }
+                            compose.onNode(progress).assertIsDisplayed()
+                            assertTrue(model.state.value.hasPhotos())
+                        }
+                    }
+                }
+                awaitPhotos(760, 680)
+                compose.onNode(progress).assertDoesNotExist()
+                // A real cache failure must leave local Retry reachable over the held photos.
+                fixture.rejectMosaicWrites()
+                compose.runOnIdle { viewport = Modifier.requiredSize(680.dp, 760.dp) }
+                val retry = "Failed to load. Tap to retry."
+                compose.waitUntil(timeoutMillis = 10_000) {
+                    model.timelineSkeleton.value.status == TimelineSkeletonLoadStatus.Failed &&
+                        compose.onAllNodes(hasText(retry)).fetchSemanticsNodes().isNotEmpty()
+                }
+                assertTrue(model.state.value.hasPhotos())
+                fixture.allowMosaicWrites()
+                compose.onNodeWithText(retry).assertIsDisplayed().performClick()
+                awaitPhotos(680, 760)
+                compose.onNodeWithText(retry).assertDoesNotExist()
+                compose.runOnIdle { viewport = Modifier.requiredSize(360.dp, 720.dp) }
+                awaitPhotos(360, 720)
+                assertFalse(blank.isCompleted, "Resize replaced a loaded month with placeholders")
+                assertEquals(requests, fixture.bucketRequests)
+            }
+        }
+    }
+
+    @Test
     fun cropInLoadedMonthRebuildsBothMosaicGroupsWithoutRetry() {
         val month = "2026-01"
         TimelineUpgradeFixture().use { fixture ->
@@ -495,6 +572,21 @@ class TimelineDateNavigationUiTest {
         }
     }
 
+    private fun TimelineUpgradeFixture.rejectMosaicWrites() = runBlocking {
+        database.useWriterConnection { writer ->
+            writer.execSQL(
+                """CREATE TRIGGER reject_mosaic_layout BEFORE INSERT ON timeline_bucket_geometry
+                    BEGIN SELECT RAISE(ABORT, 'test Mosaic write failure'); END"""
+            )
+        }
+    }
+
+    private fun TimelineUpgradeFixture.allowMosaicWrites() = runBlocking {
+        database.useWriterConnection { writer ->
+            writer.execSQL("DROP TRIGGER reject_mosaic_layout")
+        }
+    }
+
     private fun checkOfflineMosaicLayoutRetry(
         fixture: TimelineUpgradeFixture,
         month: String,
@@ -504,14 +596,7 @@ class TimelineDateNavigationUiTest {
         fixture.online = false
         fixture.reopen()
         fixture.graph.koin.get<ServerConfigRepository>().setViewConfig(ViewConfig())
-        runBlocking {
-            fixture.database.useWriterConnection { writer ->
-                writer.execSQL(
-                    """CREATE TRIGGER reject_first_mosaic_layout BEFORE INSERT ON timeline_bucket_geometry
-                        BEGIN SELECT RAISE(ABORT, 'test Mosaic write failure'); END"""
-                )
-            }
-        }
+        fixture.rejectMosaicWrites()
 
         withMountedTimeline(fixture) { model ->
             beforeFailure(model)
@@ -528,11 +613,7 @@ class TimelineDateNavigationUiTest {
                 assertEquals(TimelineSkeletonLoadStatus.Failed, model.timelineSkeleton.value.status)
             }
 
-            runBlocking {
-                fixture.database.useWriterConnection { writer ->
-                    writer.execSQL("DROP TRIGGER reject_first_mosaic_layout")
-                }
-            }
+            fixture.allowMosaicWrites()
             compose.onNodeWithText("Retry").performClick()
             compose.waitUntil(timeoutMillis = 10_000) {
                 model.state.value.displayItems.any { it is RowItem || it is MosaicBandItem }
@@ -707,7 +788,11 @@ class TimelineDateNavigationUiTest {
         }
     }
 
-    private fun withMountedTimeline(fixture: TimelineUpgradeFixture, exercise: (TimelineViewModel) -> Unit) {
+    private fun withMountedTimeline(
+        fixture: TimelineUpgradeFixture,
+        viewport: () -> Modifier = { Modifier },
+        exercise: (TimelineViewModel) -> Unit
+    ) {
         var timelineViewModel: TimelineViewModel? = null
         var mounted by mutableStateOf(true)
         compose.setContent {
@@ -717,7 +802,7 @@ class TimelineDateNavigationUiTest {
                         MaterialTheme {
                             val viewModel: TimelineViewModel = koinViewModel()
                             SideEffect { timelineViewModel = viewModel }
-                            TimelineScreen(viewModel = viewModel)
+                            Box(viewport()) { TimelineScreen(viewModel = viewModel) }
                         }
                     }
                 }

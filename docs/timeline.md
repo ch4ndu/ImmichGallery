@@ -621,6 +621,16 @@ Timeline launch reports measured width, viewport height, and Mosaic column count
 through one combined ViewModel update so the first normal render does not clear
 layout/Mosaic state three times. When Mosaic is disabled, launch metric changes
 only rebuild RowPacking display state and do not request Mosaic reads.
+
+With **Cache results** enabled, rotating or unfolding keeps the last verified
+photos on screen while Timeline loads or prepares Day and Month layouts for
+the new viewport. A progress bar below the toolbar indicates pending layout
+work. Completed assignments can be projected at the new size once the exact
+ranges are ready. Visible months resume without a scroll or server refresh.
+If preparation fails, the grid keeps its photos and offers a local retry.
+Removing the scrollbar releases any interrupted drag so it cannot keep the
+replacement screen paused.
+
 The ViewModel also caches the derived page index, scrollbar data, and display
 index by their input identities. Launch-time state emissions that do not change
 bucket counts, loaded asset identities, labels, or display items reuse those

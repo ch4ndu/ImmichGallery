@@ -158,10 +158,12 @@ chunkEndIndex = candidate.sourceStartIndex + candidate.sourceCount
   time.
 - Blocking Mosaic config preparation uses a preserve reset: it cancels and
   joins obsolete work and removes transient partial chunks while keeping the
-  previously completed layout visible. Applying a prepared config uses a full
-  reset and clears the completed layout because its width/config identity is no
-  longer current. A failed reset completes its waiter exceptionally; callers
-  must not schedule post-reset reads after a failed clear. `TimelineViewModel`
+  previously completed layout visible. Applying a different grouping, column
+  count, family set or cache policy clears published sections. A viewport-only
+  reset with caching enabled retains completed assignments through both reset
+  stages. It discards partial chunks, display records and old geometry. A
+  failed reset completes its waiter exceptionally. Callers must not schedule
+  post-reset reads after a failed clear. `TimelineViewModel`
   registers with an instance-unique owner key and synchronizes reset-closed
   checks, waiter registration + queue send, and `onCleared()` queue closure +
   waiter completion under one non-suspending `Lockable` lock so concurrent

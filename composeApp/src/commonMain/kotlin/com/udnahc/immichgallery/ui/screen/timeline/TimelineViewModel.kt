@@ -1948,32 +1948,31 @@ class TimelineViewModel(
     private suspend fun applyTimelineMosaicConfigMutation(
         transform: (UiConfig) -> UiConfig
     ): Boolean {
-        val invalidated = mutateTimelineRuntime {
+        val resetMode = mutateTimelineRuntime {
             var current: UiConfig
             var next: UiConfig
             do {
                 current = _uiConfig.value
                 next = transform(current)
-                if (next == current) return@mutateTimelineRuntime false
+                if (next == current) return@mutateTimelineRuntime null
             } while (!_uiConfig.compareAndSet(current, next))
 
-            val invalidatesMosaic =
-                activeMosaicConfigFor(current) != activeMosaicConfigFor(next) ||
-                        timelineMosaicGeometryRequest(
-                            current,
-                            current.mosaicColumnCount
-                        ) != timelineMosaicGeometryRequest(
-                            next,
-                            next.mosaicColumnCount
-                        )
-            if (!invalidatesMosaic) return@mutateTimelineRuntime false
+            val configChanged = activeMosaicConfigFor(current) != activeMosaicConfigFor(next)
+            if (!configChanged && timelineMosaicGeometryRequest(current) == timelineMosaicGeometryRequest(next)) {
+                return@mutateTimelineRuntime null
+            }
+            val mode = if (!configChanged && next.viewConfig.mosaicEnabled && next.viewConfig.cacheMosaicResults) {
+                TimelineMosaicRuntimeResetMode.ReprojectReady
+            } else {
+                TimelineMosaicRuntimeResetMode.ClearPublished
+            }
 
             cancelSkeletonLoadLocked()
             mosaicPublication.repairRequired.value = emptySet()
             mosaicPublication.recomputedRepair.value = emptySet()
             advanceTimelineMosaicRuntimeGeneration("applied-config")
             progressiveMosaicBuffer.clearAll()
-            _mosaicStates.value = emptyMap()
+            _mosaicStates.value = timelineMosaicStatesAfterReset(_mosaicStates.value, mode)
             _mosaicGeometryStates.value = emptyMap()
             _bucketGeometryStates.value = emptyMap()
             _bucketData.update { data ->
@@ -1982,12 +1981,12 @@ class TimelineViewModel(
             if (!restorePreparedSkeletonForActiveConfigLocked()) {
                 timelineGeometryReady.value = timelineSkeletonIdentity(next) == null
             }
-            true
+            mode
         }
-        if (invalidated) {
+        if (resetMode != null) {
             while (true) {
                 try {
-                    beginTimelineMosaicRuntimeReset(TimelineMosaicRuntimeResetMode.ClearPublished)
+                    beginTimelineMosaicRuntimeReset(resetMode)
                     break
                 } catch (_: StaleSessionOperationException) {
                     // A failed session mutation keeps this owner mounted. Wait
@@ -2000,7 +1999,7 @@ class TimelineViewModel(
                 if (admittedStamp.ownerEpoch != ownerSessionEpoch) return false
             }
         }
-        return invalidated
+        return resetMode != null
     }
 
     private suspend fun cancelObsoleteTimelineMosaicWorkForConfigPrepare() {
@@ -2035,7 +2034,7 @@ class TimelineViewModel(
                     _mosaicStates.update { states ->
                         timelineMosaicStatesAfterReset(states, resetMode)
                     }
-                    if (resetMode == TimelineMosaicRuntimeResetMode.ClearPublished) {
+                    if (resetMode != TimelineMosaicRuntimeResetMode.PreservePublished) {
                         _mosaicGeometryStates.value = emptyMap()
                         _bucketGeometryStates.value = emptyMap()
                         _bucketData.update { data ->
@@ -3680,7 +3679,11 @@ class TimelineViewModel(
             readyMosaicMemoByKey.pruneObsoleteRevisions(data.assetRevisions)
             memoAssetRevisions = data.assetRevisions
         }
-        if (!timelineSkeletonGateOpen(geometry.skeleton, skeletonIdentity, requiredSkeletonBuckets)) {
+        // Config is debounced, but clearing geometry emits immediately. Never publish
+        // a projection built by combining a retired viewport with the new runtime.
+        if ((skeletonIdentity != null && skeletonIdentity != timelineSkeletonIdentity(_uiConfig.value)) ||
+            !timelineSkeletonGateOpen(geometry.skeleton, skeletonIdentity, requiredSkeletonBuckets)
+        ) {
             return heldTimelineState(data, config, geometry.skeleton)
         }
         val mark = TimeSource.Monotonic.markNow()
@@ -7036,7 +7039,7 @@ class TimelineViewModel(
         actual: UiConfig
     ): Boolean =
         expected.groupSize == actual.groupSize &&
-                expected.availableWidth == actual.availableWidth &&
+                timelineMosaicLayoutWidth(expected) == timelineMosaicLayoutWidth(actual) &&
                 expected.rowHeightBounds.max == actual.rowHeightBounds.max &&
                 expected.mosaicColumnCount == actual.mosaicColumnCount &&
                 expected.viewConfig.mosaicEnabled == actual.viewConfig.mosaicEnabled &&

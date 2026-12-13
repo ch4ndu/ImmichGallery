@@ -557,6 +557,10 @@ internal class TimelineUpgradeFixture(
     private val directory = Files.createTempDirectory("timeline-upgrade").toFile()
     private val file = directory.resolve("gallery.db")
     var online = true
+    var verifiedPhotos = listOf(
+        "after" to "2026-01-15T00:15:00-06:00",
+        "before" to "2026-01-15T05:45:00"
+    )
     var catalog = """[
         {"timeBucket":"$PENDING_MONTH","count":80},
         {"timeBucket":"$EMPTY_MONTH","count":70},
@@ -569,8 +573,8 @@ internal class TimelineUpgradeFixture(
             "/api/timeline/bucket" -> when (val month = request.url.parameters["timeBucket"]) {
                 EMPTY_MONTH -> members(emptyList(), emptyList())
                 verifiedMonthKey -> members(
-                    listOf("after", "before"),
-                    listOf("2026-01-15T00:15:00-06:00", "2026-01-15T05:45:00")
+                    verifiedPhotos.map { it.first },
+                    verifiedPhotos.map { it.second }
                 )
                 else -> if (month != null && month == incompatibleMonth) {
                     members(

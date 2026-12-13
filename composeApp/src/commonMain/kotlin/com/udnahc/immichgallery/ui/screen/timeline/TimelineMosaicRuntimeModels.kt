@@ -1414,6 +1414,7 @@ internal data class ActiveMosaicConfig(
 
 internal enum class TimelineMosaicRuntimeResetMode {
     PreservePublished,
+    ReprojectReady,
     ClearPublished
 }
 
@@ -1424,6 +1425,15 @@ internal fun timelineMosaicStatesAfterReset(
     when (mode) {
         TimelineMosaicRuntimeResetMode.PreservePublished ->
             states.filterValues { it !is RuntimeMosaicState.Partial }
+
+        // Assignments are width-independent. Pixel positions and partial chunks are not.
+        TimelineMosaicRuntimeResetMode.ReprojectReady -> buildMap {
+            states.forEach { (key, state) ->
+                if (state is RuntimeMosaicState.Ready) {
+                    put(key, RuntimeMosaicState.Ready(assignments = state.assignments))
+                }
+            }
+        }
 
         TimelineMosaicRuntimeResetMode.ClearPublished -> emptyMap()
     }
