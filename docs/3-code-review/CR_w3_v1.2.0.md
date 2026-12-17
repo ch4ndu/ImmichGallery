@@ -10,7 +10,7 @@
 
 - all 506 tracked files, including 367 files under `composeApp`, the Android and iOS hosts, Gradle/Xcode configuration, resources, scripts, and repository guidance;
 - all 326 Kotlin files (45,365 lines), including `commonMain`, Android, iOS, JVM, shared host tests, and the Android migration test;
-- all active architecture and feature contracts under `docs/ai`, `docs/ARCHI.md`, `docs/ARCHI-rules.md`, `docs/timeline.md`, release/history records, and project-local TRIP review instructions;
+- all active architecture and feature contracts under `docs/ai`, `docs/ARCHI.md`, `docs/ARCHI-rules.md`, `docs/timeline.md`, release/history records, and the review checklist in effect at the time;
 - the pinned Immich reference under `.local/immich` for consumed OpenAPI/server/web contracts, plus a focused comparison with current official Immich source;
 - resolved direct runtime/build dependencies and platform integration seams. Generated build output was not treated as source authority, and secret values in gitignored local configuration were deliberately not inspected.
 
@@ -63,8 +63,8 @@ governance.
 
 The review used four independent waves—data/security, UI/Compose, platform/build,
 and root-level docs/tests/upstream adjudication—and reconciled duplicates before
-classification. The project-local review checklist remains the severity and
-approval authority: `.agents/skills/trip-review/checklist.md`.
+classification. The review used the severity and approval criteria recorded
+with the original audit in `c2aa518`.
 
 ## Contract Matrix
 

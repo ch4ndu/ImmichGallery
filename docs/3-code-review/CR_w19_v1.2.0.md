@@ -114,8 +114,6 @@ The upstream development branch now applies the minimum face count before calcul
 
 ## Checklist
 
-[Project review checklist](../../.agents/skills/trip-review/checklist.md)
-
 - [ ] 1. Functional Requirements — open visibility, sync, ordering, and clean-build defects.
 - [x] 2. Code Quality — the inspected paths use typed models and named domain operations.
 - [x] 3. Architectural Compliance — the inspected screens use ViewModels and domain operations, with row packing and Mosaic projection outside composables.

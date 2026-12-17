@@ -248,11 +248,10 @@ No app compile/build, device/simulator test, branch-switch trial, multi-project
 selector-switch trial, second-IDE port-conflict trial, or current-stock-262 A/B
 benchmark is claimed. No architecture or feature rules changed.
 
-The project research workflow's independent source cross-check was completed
-with its pinned Terra runtime and verified persisted model/effort metadata.
-Its cautions about binary provenance, project selection, diagnostic reloads,
-inner error handling, and non-call relationships were incorporated; runtime
-observations above supersede its untested source hypotheses where applicable.
+An independent source cross-check identified caveats about binary provenance,
+project selection, diagnostic reloads, inner error handling, and non-call
+relationships. The analysis incorporates those caveats and gives runtime
+observations precedence over untested hypotheses.
 
 ## Evidence locations
 
@@ -262,7 +261,6 @@ observations above supersede its untested source hypotheses where applicable.
 - Verified facts: `.local/research/kotlin-psi-mcp-pilot-20261014/verified-results.json`
 - Harness/manifest: `.local/research/kotlin-psi-mcp-pilot-20261014/`
 - Source checkout: `/private/tmp/immichgallery-kotlin-psi-mcp-20261014`
-- Advisory: `.local/trip/runtime/invocations/ask/kotlin-psi-mcp-20261014-host/start/round-01/`
 - Earlier historical evaluation: `.local/research/android-studio-mcp-cmp-evaluation.md`
 
 ## Primary upstream references

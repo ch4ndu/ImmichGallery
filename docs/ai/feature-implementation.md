@@ -12,11 +12,13 @@ For photo/video viewing, asset information, slideshow, viewer gestures, or viewe
 
 ## Engineering baseline
 
-Use `~/.codex/skills/trip-explorer-workflow/references/engineering-baseline.md`
-for planning and verification. Only run the full workflow when explicitly
-requested. Its global entry point is `~/.codex/skills/trip-explorer-workflow/SKILL.md`.
-It supplies the roles and review rules. Use the affected feature guides and
-approved plan to determine verification. Release still requires explicit approval.
+- Define the expected behavior and verification criteria before implementation.
+- Keep planning, implementation, and verification proportional to the change.
+- Use the affected feature guides and any approved plan to determine verification.
+- Distinguish source inspection, compilation, automated tests, runtime checks,
+  and human acceptance.
+- Report any unverified behavior explicitly.
+- Release requires explicit approval.
 
 ## Before Editing
 
@@ -24,7 +26,7 @@ approved plan to determine verification. Release still requires explicit approva
 - Explore existing code for reusable UseCases, Actions, repositories, composables, utilities, strings, icons, and theme dimensions.
 - Identify whether the change belongs in `commonMain` or requires platform-specific code.
 - Keep the change minimal and aligned with existing architecture.
-- When a code change updates durable architecture, workflow, layout, or verification behavior, update the relevant `docs/ai/*` file in the same change.
+- When a code change updates durable architecture, development practices, layout, or verification behavior, update the relevant `docs/ai/*` file in the same change.
 
 ## Data Layer
 
@@ -118,9 +120,6 @@ For a new persisted cache entity or schema change:
 For changes to desktop image dependencies, check the JVM main and test runtime
 classpaths and the optimized package. Exercise a thumbnail and zoom in both
 directions using isolated synthetic media in that package.
-
-For delegated work, report meaningful progress, decisions and blockers. Keep
-results and completion receipts in the project's ignored task directory.
 
 - Run `./gradlew :composeApp:compileKotlinJvm` for normal shared code changes.
 - macOS packages use the display name `ImmichGallery` and preserve the

@@ -88,10 +88,9 @@ ImmichGallery/
 |       +-- androidDeviceTest/  # Instrumented Room migration verification
 |       +-- jvmTest/            # JVM-only settings and singleton-lifecycle tests
 +-- iosApp/                     # SwiftUI host and Xcode configuration
-+-- docs/ai/                    # Focused durable architecture/workflow contracts
++-- docs/ai/                    # Architecture and engineering guidelines
 +-- docs/timeline.md            # Timeline rendering and interaction contract
 +-- gradle/                     # Wrapper and version catalog
-+-- .agents/                    # Project-local TRIP skills and runtime
 ```
 
 The shared package is organized by dependency role:
@@ -842,8 +841,8 @@ behavior in its canonical focused document:
 | Mosaic overview/assignment/runtime | `docs/ai/mosaic-rendering.md`, `docs/ai/mosaic-assignment.md`, `docs/ai/mosaic-runtime.md` |
 | Media viewer | `docs/ai/media-viewer.md` |
 | UI/Compose rules | `docs/ai/ui.md` |
-| Implementation workflow | `docs/ai/feature-implementation.md` |
-| Audit workflow | `docs/ai/audit.md`, `docs/ai/compose-performance-audit.md` |
+| Implementation guidance | `docs/ai/feature-implementation.md` |
+| Audit guidance | `docs/ai/audit.md`, `docs/ai/compose-performance-audit.md` |
 
 Do not duplicate a feature's detailed algorithm here. Update this document when
 a change alters system ownership, dependency direction, module/source layout,

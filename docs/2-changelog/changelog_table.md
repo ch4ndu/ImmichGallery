@@ -1,10 +1,10 @@
 # Changelog Table
 
-| Version | Week | Commit Message |
+| Version | Week | Summary |
 | --- | --- | --- |
 | `1.2.0` | 2 | release: ImmichGallery 1.2.0 |
 | `1.1.0` | 2 | release: ImmichGallery 1.1.0 |
-| `1.0.1` | 1 | chore: initialize TRIP workflow |
+| `1.0.1` | 1 | Project setup and documentation |
 
 # Changelog Summary
 
@@ -34,14 +34,9 @@
     page progress with a segmented fallback for larger memories.
   - **Stacks**: Added read-only viewer-scoped stack discovery and nested stack
     browsing without modifying source grids, Timeline ordering, or Room.
-  - **Reliability**: Preserved base-viewer state under modal stack layers and
-    added observable delegated-runtime progress for the local TRIP workflow.
-- **v1.0.1 (trip-initialization - Week 1, 09-08-2026)**:
-  - **Setup**: Installed and adapted the project-local TRIP 1.0.0 workflow from
-    the verified OpenTasks base.
+  - **Reliability**: Preserved base-viewer state under modal stack layers.
+- **v1.0.1 (Project setup - Week 1, 09-08-2026)**:
   - **Documentation**: Added the system-level `docs/ARCHI.md`, architecture
     maintenance rules, changelog ledger, and testing guide.
-  - **Workflow**: Added project-specific planning, implementation, release,
-    review, testing, hotfix, research, compaction, and upgrade skills.
   - **Configuration**: Set ImmichGallery build, test, version, default-branch,
     platform-impact, and documentation gates.

@@ -34,13 +34,13 @@ Apply the [engineering baseline](docs/ai/feature-implementation.md#engineering-b
 - Never use Kotlin `!!`; use safe calls, early returns, defaults, or smart-cast locals.
 - Reuse existing UseCases, Actions, repositories, composables, utilities, strings, icons, and theme dimensions before creating new ones.
 - Keep changes scoped. Do not refactor unrelated code while implementing a feature or fix.
-- When durable architecture, workflow, or verification rules change, update the relevant `docs/ai/*` file. Do not duplicate those rules in tool-specific shims.
+- When durable architecture, development practices, or verification rules change, update the relevant `docs/ai/*` file. Do not duplicate those rules in tool-specific shims.
 - After running Gradle, stop Gradle daemons with `./gradlew --stop` before finishing the task to avoid orphaned processes.
 - At the end of every completed work item, create a local git commit with a message explaining what was addressed. Do not push changes unless explicitly requested.
 
 ## Documentation Update Rule
 
-When changing behavior, architecture, cache shape, scheduler policy, UI layout rules, or verification workflow:
+When changing behavior, architecture, cache shape, scheduler policy, UI layout rules, or verification requirements:
 
 1. Identify the feature area before editing.
 2. Load the matching `docs/ai/*` document from the table above.
@@ -64,7 +64,7 @@ Feature-specific routing:
 - Compose performance/correctness audits: `docs/ai/compose-performance-audit.md`
 - Architecture/layering/source ownership: `docs/ai/architecture.md`
 - Audit/review rules: `docs/ai/audit.md`
-- General implementation workflow: `docs/ai/feature-implementation.md`
+- General implementation guidance: `docs/ai/feature-implementation.md`
 
 ## Karpathy-Style Coding Discipline
 

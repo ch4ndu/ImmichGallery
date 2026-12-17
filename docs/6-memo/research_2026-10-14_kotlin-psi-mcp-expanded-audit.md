@@ -562,11 +562,10 @@ configuration was written and no changes were pushed.
 verify-expanded-results.py checked the twelve successful callbacks, failed
 MCP module control, successful manual import control, source/type observations,
 semantic path oracle, request guards, routing asymmetry, and tracked restoration
-against saved evidence. Completion receipts were verified and marked handled.
+against saved evidence.
 
-The project workflow's advisory follow-up ran in the existing verified thread
-with the pinned model/effort. Its distinction between resolution/import/VFS/
-indexing and its cautions about post-extraction bytes were incorporated.
+The follow-up distinguished resolution, import, VFS, and indexing and
+identified caveats about post-extraction bytes. Both points were incorporated.
 No application architecture or feature behavior rules changed.
 
 ## 23. Evidence inventory
@@ -590,8 +589,6 @@ All relative paths below are under .local/research/kotlin-psi-mcp-pilot-20261014
 - ExternalSystemUtil-upstream.java / ImportSpecBuilder-upstream.java: supporting
   public platform source, distinct from installed-bytecode proof.
 
-Advisory artifacts are under
-.local/trip/runtime/invocations/ask/kotlin-psi-mcp-20261014-host/follow-up/round-02.
 The historical stock-261 memo remains
 .local/research/android-studio-mcp-cmp-evaluation.md.
 
