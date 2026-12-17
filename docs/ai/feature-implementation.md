@@ -10,24 +10,17 @@ For login, startup routing, saved sessions, local-network permission, server sta
 For Album/People lists or Search, load `docs/ai/collection-lists-search.md`.
 For photo/video viewing, asset information, slideshow, viewer gestures, or viewer shortcuts, load `docs/ai/media-viewer.md`.
 
+## Engineering baseline
+
+Use `~/.codex/skills/trip-explorer-workflow/references/engineering-baseline.md`
+for planning and verification. Only run the full workflow when explicitly
+requested. Its global entry point is `~/.codex/skills/trip-explorer-workflow/SKILL.md`.
+It supplies the roles and review rules. Use the affected feature guides and
+approved plan to determine verification. Release still requires explicit approval.
+
 ## Before Editing
 
 - Read `AGENTS.md`, then load only the task-relevant focused docs.
-- Project-local TRIP workflows live under `.agents/skills/trip-*` and require
-  `.agents/trip/initialized.json`. Use `trip-1-plan` for feature planning,
-  `trip-2-implement` for an approved plan, `trip-review` for manual review,
-  `trip-test` for focused test work, and `trip-3-release` only after explicit
-  release confirmation. `docs/ARCHI.md` is their system-level prerequisite;
-  the focused `docs/ai/*` contracts remain authoritative for feature details.
-- When explicitly selected, the global `trip-explorer-workflow` uses
-  `.agents/trip-explorer/config.json` for this project's guidance, verification
-  commands, and reviewer selections. Its bundled runner supplies the role
-  profiles: Sol 6.1/high Explorer, Sol 6.1/medium implementer, and independent
-  Astra/high plan reviewer, code reviewer, and fresh final verifier. This
-  matches JellyScope's role configuration; project paths and Gradle tasks remain
-  ImmichGallery-specific. Keep the existing project-local TRIP suite independent.
-  Verification entries are starting points; the affected feature guides and
-  approved plan determine additional checks.
 - Explore existing code for reusable UseCases, Actions, repositories, composables, utilities, strings, icons, and theme dimensions.
 - Identify whether the change belongs in `commonMain` or requires platform-specific code.
 - Keep the change minimal and aligned with existing architecture.
@@ -126,19 +119,8 @@ For changes to desktop image dependencies, check the JVM main and test runtime
 classpaths and the optimized package. Exercise a thumbnail and zoom in both
 directions using isolated synthetic media in that package.
 
-### Delegated runtime visibility
-
-- TRIP runtime invocations write their live machine-readable stream to the
-  invocation's ignored `events.jsonl`. During implementation and code-review
-  delegation, monitor new agent messages, concise rationale summaries, todo
-  progress, and command lifecycle events at least once per minute and surface
-  meaningful checkpoints instead of reporting only that the process is active.
-- Use `.agents/skills/trip-2-implement/scripts/runtime_progress.py` with its
-  returned cursor to avoid replaying old events. Do not expose or request hidden
-  chain-of-thought; status, decisions, evidence, and blockers are sufficient.
-- After a release has consumed the promoted review and final-gate artifacts,
-  `trip-3-release` removes that target's transient invocation directories and
-  thread pointers. Keep the aggregate runtime ledger for usage accounting.
+For delegated work, report meaningful progress, decisions and blockers. Keep
+results and completion receipts in the project's ignored task directory.
 
 - Run `./gradlew :composeApp:compileKotlinJvm` for normal shared code changes.
 - macOS packages use the display name `ImmichGallery` and preserve the

@@ -4,7 +4,7 @@ ImmichGallery is a Kotlin Multiplatform Compose gallery client with permission-g
 
 Read this file first. Do not eagerly load every AI instruction document. Load only the files below that match the task.
 
-For every engineering task, follow the TRIP engineering baseline at `.agents/skills/trip-explorer-workflow/references/engineering-baseline.md`, proportionately to the task. This baseline does not activate the full TRIP workflow; invoke that workflow only when requested.
+Apply the [engineering baseline](docs/ai/feature-implementation.md#engineering-baseline) proportionately to every engineering task.
 
 ## Load Only When Needed
 
