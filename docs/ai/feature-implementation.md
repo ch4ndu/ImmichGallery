@@ -129,6 +129,12 @@ directions using isolated synthetic media in that package.
   desktop packaging changes. DMG tasks add an Applications shortcut directly
   after jpackage because its optional Finder script can fail without failing
   packaging. Validate the mounted image's app name and shortcut as well as its checksum.
+- On macOS, `jpackage` can reuse the same native launcher across unrelated apps.
+  After Compose builds the app image and before DMG creation, derive its Mach-O
+  UUID from the original launcher UUID and bundle ID. Preserve JVM entitlements
+  and hardened runtime when renewing the ad hoc signature. If certificate signing
+  is introduced, set the UUID before signing. Check the packaged launcher with
+  `dwarfdump --uuid` and the app with `codesign --verify --deep --strict`.
 - Desktop release ProGuard uses `composeApp/compose-desktop.pro` to retain
   ServiceLoader providers and reflection/JNI entry points for Ktor, Coil, Room,
   SQLite, and MediaMP. Check packaged service descriptors against their provider

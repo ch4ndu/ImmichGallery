@@ -84,6 +84,13 @@ on an h2c upgrade before anonymous ping or API-key validation completes. This
 also applies to the shared client used for desktop image fetching; TLS
 certificate validation and the no-redirect policy remain enabled.
 
+On macOS, the OS controls Local Network access when the packaged app connects.
+Keep `NSLocalNetworkUsageDescription` and an app-specific launcher UUID in the
+macOS package. A shared launcher UUID can misattribute another app's network
+policy even with distinct bundle IDs (Apple [TN3179](https://developer.apple.com/documentation/technotes/tn3179-understanding-local-network-privacy)).
+An anonymous ping from Terminal checks server reachability independently of
+the app's permission.
+
 The normalized server URL and key are stored by `multiplatform-settings`; they
 are configuration, not Room rows. Android declares `android:allowBackup="false"`
 and `android:dataExtractionRules="@xml/data_extraction_rules"` excluding

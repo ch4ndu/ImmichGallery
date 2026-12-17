@@ -338,6 +338,16 @@ tasks.withType<AbstractJPackageTask>().configureEach {
             )
         }
     }
+    if (targetFormat == TargetFormat.AppImage && runtimeId?.startsWith("macos-") == true) {
+        val launcherScript = layout.projectDirectory.file("packaging/macos/set-launcher-uuid.py").asFile
+        inputs.file(launcherScript)
+        doLast {
+            val app = destinationDir.get().asFile.resolve("${packageName.get()}.app")
+            val process = ProcessBuilder("python3", launcherScript.absolutePath, app.absolutePath)
+                .inheritIO().start()
+            check(process.waitFor() == 0) { "Could not set the macOS launcher UUID for $app" }
+        }
+    }
     if (targetFormat == TargetFormat.Dmg) {
         val shortcutScript = layout.projectDirectory.file("packaging/macos/add-applications-link.sh").asFile
         inputs.file(shortcutScript)
@@ -383,6 +393,12 @@ compose.desktop {
             modules("java.net.http")
             macOS {
                 bundleID = "com.udnahc.immichgallery"
+                infoPlist {
+                    extraKeysRawXml = """
+                        <key>NSLocalNetworkUsageDescription</key>
+                        <string>ImmichGallery connects to your self-hosted Immich server on the local network.</string>
+                    """.trimIndent()
+                }
             }
             linux {
                 packageName = "com.udnahc.immichgallery"
